@@ -1,10 +1,67 @@
-# Equity Lens v1.6.0
+# Equity Lens v2.0
 
-한국·미국 주식과 ETF로 포트폴리오를 구성하고 공시·시세·거시 자료를 함께 읽는 개인 리서치 도구입니다. 보유 종목을 직접 입력하거나 기존 토스·저장 포트폴리오를 연결할 수 있습니다. 모델은 Ollama와 OpenAI Responses API 중에서 선택합니다.
+**Evidence-Driven, Multi-Agent Investment Research Workspace**
+
+![Python](https://img.shields.io/badge/Python-backend-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React-frontend-61DAFB?logo=react&logoColor=black)
+![TypeScript](https://img.shields.io/badge/TypeScript-frontend-3178C6?logo=typescript&logoColor=white)
+![License](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue)
+
+Equity Lens is a personal investment research workspace with four specialized agents, evidence verification, and automated reporting. It supports local AI via Ollama and cloud-backed inference via Codex CLI or the OpenAI Responses API.
+
+개인 포트폴리오를 운용하면서 기업 뉴스, 공식 공시, 거시경제 지표, 보유 비중과 시장 가격을 여러 화면에서 따로 확인해야 했던 불편함에서 시작한 프로젝트입니다. 한국·미국 주식과 ETF의 데이터를 한곳에 모으고, 서로 다른 분석 관점과 근거를 함께 검토할 수 있도록 설계했습니다.
+
+v2.0에서는 기술적 분석 에이전트를 추가하고, 로컬·클라우드 모델 선택과 근거 전달 및 검증 구조를 강화했습니다. 증권사 계좌 없이 보유 종목을 직접 입력하거나 기존 토스 계좌·저장 포트폴리오를 연결할 수 있습니다.
+
+> 투자 판단을 대신하거나 자동 매매를 수행하는 시스템이 아닙니다. 투자자가 원자료와 분석 근거를 직접 검토할 수 있도록 돕는 개인 리서치 도구입니다.
+
+## 주요 기능 | Key Features
+
+| 기능 | 설명 |
+|---|---|
+| 포트폴리오 분석 | 한국·미국 주식 및 ETF, 수기 입력·저장 자료·토스 계좌 연동, 원화 평가액과 비중 확인 |
+| 멀티 에이전트 리서치 | 기업·포트폴리오, 거시경제, 종합 리서치, 기술적 분석의 네 가지 역할 |
+| 공식자료 기반 분석 | DART·SEC 공시와 재무자료, ETF 공식 상품 문서, FRED 거시 시계열 활용 |
+| 근거 검증 | 원문 인용, 수치·기간·출처 범위, 주장과 근거의 의미적 일치 여부 검토 |
+| 기술적 분석 | RSI, MACD, 이동평균 등 일별 가격 지표와 조회 출처·기준일 표시 |
+| 로컬·클라우드 AI | Ollama, Codex CLI(ChatGPT 계정 로그인), OpenAI Responses API 선택 |
+| 보고서 및 복구 | Markdown·JSON 보고서, 실행 상태·누락 항목·진단 기록, 선택적 재분석 |
+
+## 네 가지 분석 역할 | Research Agents
+
+| 에이전트 | 역할 |
+|---|---|
+| 01 · Company & Portfolio | 기업별 공식자료·재무·뉴스 및 포트폴리오 노출과 집중 위험 분석 |
+| 02 · Global Macro | 금리·환율·경기 등 독립적인 거시환경 분석 |
+| 03 · Integrated Research | 기업·거시 근거를 연결하고 조건부 전달 경로, 반대 설명, 재검토 조건 제시 |
+| 04 · Technical Analysis | 일별 가격 이력으로 기술적 지표를 계산하고 가격 자료 상태를 표시 |
+
+기본 보고서는 기업·거시·종합 분석이 끝나면 저장됩니다. 기술적 분석 결과는 별도의 04 탭에서 확인할 수 있습니다. 네 가지 역할을 제공하지만 기술적 분석 결과가 모든 종합 논점에 자동으로 반영된다는 의미는 아닙니다.
+
+## v2.0 업데이트 | What's New
+
+- **기술적 분석 에이전트 추가:** RSI, MACD, 이동평균 등 가격 기반 지표를 제공하고 Yahoo 조회 제한에 대비한 대체 데이터 경로를 추가했습니다.
+- **로컬·클라우드 분석 환경:** Ollama 기반 로컬 추론을 유지하면서 Codex CLI 및 OpenAI Responses API를 통한 외부 모델 분석을 지원합니다. 클라우드 추론은 로컬 하드웨어의 모델 실행 부담을 낮추고 더 높은 성능의 모델과 확장된 문맥을 활용할 수 있는 기반을 제공합니다.
+- **근거 전달 개선:** 첫 종합 분석에서 기업 분석의 채택 논점에 포함되지 않았던 종목별 공식 공시도 금리 관측과 함께 검토할 수 있도록 개선했습니다.
+- **부분 완료 대응:** URA와 삼성전자에서 발생한 사례를 재현해 수정 경로를 확인했으며, 인용과 의미 검사를 통과한 논점을 반영합니다. 사용량 제한이나 미완료 연결은 진단 및 선택 재분석 대상으로 관리합니다.
+- **검증 범위 확대:** 이번 작업 기록 기준 백엔드 테스트 **347개**, 프런트엔드 검사 **13개**를 통과했습니다.
+
+자동 테스트는 실제 모델의 분석 정확성이나 모든 외부 서비스에서의 성공을 보증하지 않습니다. 실제 모델을 사용한 새 보고서의 품질과 실행 안정성은 후속 검증 대상으로 관리합니다.
+
+## 기술 스택 | Tech Stack
+
+| 영역 | 기술 |
+|---|---|
+| Backend | Python · FastAPI |
+| Frontend | React · TypeScript · Vite |
+| AI | Ollama · Codex CLI · OpenAI Responses API |
+| Data | Toss Securities Open API · SEC · DART · FRED · 공개 시세 |
+| Outputs & Validation | Markdown · JSON · 백엔드 회귀 테스트 · 프런트엔드 데이터 계약 검사 |
 
 ## 처음 실행하기
 
-압축을 해제한 뒤 `backend`와 `frontend`가 보이는 폴더에서 터미널을 열고 실행하세요. ZIP에 빌드한 화면이 들어 있어 처음 사용할 때는 Python만 설치하면 됩니다. macOS와 Linux에서 실행합니다.
+저장소를 내려받거나 ZIP을 압축 해제한 뒤 `backend`와 `frontend`가 보이는 폴더에서 터미널을 열고 실행하세요. 빌드된 프런트엔드가 포함된 배포본은 별도 Node.js 빌드 없이 Python 환경으로 시작할 수 있습니다. 빌드 결과가 없는 경우 아래 프런트엔드 설치·빌드 절차를 먼저 진행하세요. 실행 안내는 macOS와 Linux 기준입니다.
 
 ```bash
 python3 -m venv .venv
@@ -23,13 +80,21 @@ python backend/server.py
 
 실행 시 공개 시세와 환율을 갱신합니다. 조회가 실패하면 해당 입력값과 기준 시각을 유지합니다. 수량과 입력값은 `backend/data/manual/portfolio.json`에, 보고서는 해당 저장본의 식별자로 구분한 하위 폴더에 보관합니다. `EQUITY_DATA_DIR`를 지정하면 그 폴더를 사용합니다. 보유 종목을 수정하면 새 내역에 맞춰 분석을 요청할 수 있습니다. 기존 계좌·저장 포트폴리오는 대시보드의 **계좌·저장 자료**에서 열 수 있습니다.
 
-## 로컬과 OpenAI 보고서 전환
+## 분석 모델 선택 | Local & Cloud AI
+
+| 실행 방식 | 설정 | 인증·실행 조건 |
+|---|---|---|
+| Ollama (로컬) | `LLM_BACKEND=ollama` | 로컬 Ollama 설치 및 모델 다운로드 |
+| Codex CLI (클라우드) | `LLM_BACKEND=codex` | Codex CLI 설치 및 ChatGPT 계정 로그인 |
+| OpenAI Responses API (클라우드) | `LLM_BACKEND=openai` | API 키 및 사용 가능한 API 모델 |
+
+Codex CLI 로그인 방식과 API 키를 사용하는 Responses API 방식은 별개의 연동 경로입니다. 클라우드 모델의 사용 가능 여부, 비용 및 사용량 제한은 선택한 계정과 실행 방식에 따라 달라집니다. 클라우드 추론을 사용해도 로컬 서버와 데이터 수집에는 실행 환경 및 네트워크가 필요합니다.
 
 `backend/.env`에서 예제에 이미 있는 키의 값을 수정한 뒤 서버를 다시 시작합니다. 일상 분석의 기본값은 `LLM_BACKEND=ollama`, `LLM_MODEL=qwen3:4b`입니다. Ollama 앱을 실행하고 `ollama pull qwen3:4b`로 모델을 한 번 내려받으면 됩니다.
 
 Codex CLI를 사용하려면 `LLM_BACKEND=codex`, `LLM_MODEL=default`로 설정하고 터미널에서 `codex login`으로 ChatGPT 계정에 로그인하세요. `codex login status`로 로그인 상태를 확인할 수 있습니다. 실행 파일을 찾지 못한다는 메시지가 나오면 `command -v codex`가 반환한 절대 경로를 `backend/.env`의 `EQUITY_CODEX_EXECUTABLE`에 넣고 서버를 다시 시작하세요. `default`를 사용하면 CLI가 모델을 선택합니다. `python backend/doctor.py --model`은 선택한 모델에 연결해 JSON 응답을 확인합니다.
 
-OpenAI로 일반 보고서를 만들 때는 다음처럼 설정하세요. 키는 자신의 컴퓨터에 있는 파일에 입력합니다. 모델 이름은 계정에서 사용할 수 있는 Responses API 및 구조화 출력 지원 모델로 바꿀 수 있습니다.
+OpenAI Responses API로 일반 보고서를 만들 때는 다음처럼 설정하세요. 키는 자신의 컴퓨터에 있는 파일에 입력합니다. 아래 모델 이름은 기존 프로젝트 설정 예시이며, 현재 계정에서 실제로 사용 가능한 Responses API 및 구조화 출력 지원 모델로 바꿔야 합니다.
 
 ```dotenv
 LLM_BACKEND=openai
@@ -72,7 +137,14 @@ python backend/compare_models.py run --bundle backend/data/comparison-input.json
 
 수기 입력 항목은 오픈소스 Ghostfolio의 종목·수량·통화·단가 구성을 참고하고 Equity Lens의 스냅숏에 맞춰 구현했습니다. [Ghostfolio 입력 처리](https://github.com/ghostfolio/ghostfolio/blob/main/apps/client/src/app/services/import-activities.service.ts) · [OpenAI 구조화 출력](https://developers.openai.com/api/docs/guides/structured-outputs) · [모델 단가](https://developers.openai.com/api/docs/pricing)
 
-## v1.5.0 변경 사항
+## 이전 버전 변경 사항 | Release History
+
+### v1.6.0
+
+- 수기 포트폴리오 입력·저장, 증권사 계좌 없이 분석하는 흐름 및 로컬·외부 모델 전환을 지원합니다.
+- 고정 입력을 활용한 모델 비교와 토큰·비용·검토 결과 기록을 제공합니다.
+
+### v1.5.0
 
 v1.4.0에서 추가한 저장 포트폴리오 분석·고정 보관·근거 검토를 바탕으로, 공식자료 수집과 종목별 분석을 확장했습니다.
 
@@ -95,13 +167,26 @@ v1.4.0에서 추가한 저장 포트폴리오 분석·고정 보관·근거 검�
 
 자동 테스트에는 모의 응답·고정 입력을 사용합니다. 위 결과는 모든 종목·외부 API·모델·실행 환경에서의 성공을 보장하지 않습니다. 실제 보고서에도 일부 인과 오류, 기업·펀드 유형 혼동, 기간 표현 혼용이 남아 있어 후속 개선 대상으로 관리합니다.
 
-## 구조
+## 분석 구조 | Research Workflow
 
-1. 직접 입력한 포트폴리오, 저장 파일 또는 토스 계좌에서 보유 내역을 확보합니다.
-2. 시세·뉴스·거시 지표와 DART·SEC 공식자료를 수집합니다.
-3. 재무수치 정규화와 비교 가능한 기간의 지표 계산을 수행합니다.
-4. 보유 내역을 입력받지 않는 독립 거시 분석과 종목별 기업 분석을 실행합니다.
-5. 기업·거시 근거를 연결하고, 검토 결과와 누락 항목을 Markdown·JSON에 저장합니다.
+```mermaid
+flowchart TD
+    A[수기 입력 / 저장 포트폴리오 / 토스 계좌] --> B[공개 시세 및 공식자료 수집]
+    B --> C[재무 정규화 및 근거 구성]
+    C --> D[01 기업·포트폴리오 분석]
+    C --> E[02 독립 거시 분석]
+    D --> F[03 기업·거시 근거 연결]
+    E --> F
+    C --> F
+    F --> G[인용·의미 검토 및 누락 진단]
+    G --> H[Markdown / JSON 기본 보고서]
+    B --> I[04 기술적 분석]
+    I --> J[기술적 지표 및 가격 이력 상태]
+    H --> K[React 리서치 워크스페이스]
+    J --> K
+```
+
+위 도식은 분석 역할과 주요 데이터 흐름을 나타냅니다. 실제 모델 호출 순서·병렬 실행·복구 여부는 설정과 실행 상태에 따라 달라질 수 있습니다. 독립 거시 분석에는 보유 내역을 입력하지 않습니다.
 
 같은 모델이 생성과 별도 검토를 수행할 수 있습니다. 원문에 해당 구절이 있어도 주장 전체가 그 구절에서 도출되는지 별도로 검토해야 합니다.
 
@@ -155,7 +240,7 @@ SEC_USER_AGENT="Equity Lens 본인의실제이메일주소"
 
 설정 누락·접근 거절·요청 제한·원문 형식 변화는 수집 경고와 누락으로 기록합니다. 모든 자료 확보를 보장하지 않습니다. 로컬 모델도 설치와 서버 실행이 필요하며, 8GB 메모리 환경에서는 문맥 크기와 동시 실행에 주의하세요.
 
-외부 모델을 선택하면 분석 입력이 해당 제공자에게 전송될 수 있고 API 비용이 발생할 수 있습니다. 기존 지원 경로는 `LLM_BACKEND=openai`, 해당 계정에서 사용 가능한 `LLM_MODEL`, `OPENAI_API_KEY`를 설정합니다. 아래 실제 모델 검증은 Qwen3:4b 기준입니다.
+외부 모델을 선택하면 분석 입력이 해당 제공자에게 전송될 수 있습니다. Responses API는 별도의 API 비용이 발생할 수 있으며 Codex CLI에도 계정별 사용량 제한이 적용될 수 있습니다. 설정 방법은 위의 분석 모델 선택 절을 참고하세요. 이전 v1.5.0의 실제 모델 검증 기록은 Qwen3:4b 기준입니다.
 
 ## 3. 보고서 생성 전 단계별 검사
 
@@ -269,7 +354,7 @@ APP_MODE=local EQUITY_DATA_DIR="$PWD/data" python3 backend/server.py
 
 서버 실행만으로 분석이 시작되지는 않습니다. 대시보드는 저장 결과를 주기적으로 읽습니다. CLI 분석 중에는 화면에서 추가 분석을 요청하지 마세요. 계좌·저장 자료 화면의 ANALYZE는 `EQUITY_HOLDINGS_MODE`를 따릅니다. 수기 화면의 ANALYZE는 방금 저장한 보유 내역을 사용합니다.
 
-React 화면은 기존 `portfolio`, `macro`, `synthesis` 요약을 표시하고 상세 `research_v2` 메타데이터를 보존합니다. 기업 탭에서도 재무표와 출처를 열 수 있습니다. 모든 상세 논점과 검토 기록은 Markdown·JSON에서 확인합니다. 실제 보고서의 Markdown 다운로드는 `/api/report/markdown`을 사용합니다.
+React 화면은 기존 `portfolio`, `macro`, `synthesis` 요약과 04 기술적 분석 탭을 제공하고 상세 `research_v2` 메타데이터를 보존합니다. 기업 탭에서도 재무표와 출처를 열 수 있습니다. 모든 상세 논점과 검토 기록은 Markdown·JSON에서 확인합니다. 실제 보고서의 Markdown 다운로드는 `/api/report/markdown`을 사용합니다.
 
 공개 시연용으로 다시 빌드할 때는 다음 명령을 사용합니다.
 
@@ -308,7 +393,13 @@ cd ..
 
 위 조각은 전체 config.json을 대체하는 파일이 아닙니다. 기존 갱신 간격·수집 설정에 합쳐 사용합니다. PDF·로그인·JavaScript 렌더링이 필요한 자료의 수집은 제한될 수 있습니다.
 
-## 8. 한계와 후속 과제
+## 8. 기술적 분석과 가격 데이터
+
+- 기술적 분석 에이전트(04)는 일별 종가와 거래량에서 RSI, MACD, 이동평균 등을 계산합니다. 기본 보고서는 기업·거시·종합 분석이 끝나면 저장되며, 기술적 분석 결과와 가격 이력 상태는 04 탭에서 확인할 수 있습니다.
+- Yahoo가 HTTP 429를 반환하면 한국 종목은 네이버페이 증권에서, 미국 종목·ETF는 네이버페이 증권 해외 일봉과 Nasdaq 순서로 일별 종가를 조회합니다. 공개 조회가 실패하면 최근 7일 이내의 종목별 CSV 또는 캐시를 사용합니다. 화면과 보고서에 출처와 마지막 거래일을 표시합니다.
+- CSV를 사용하려면 `backend/data/price_history_imports/005930.csv`처럼 종목 코드를 파일명으로 저장합니다. `EQUITY_DATA_DIR`를 설정했다면 그 폴더 안에 `price_history_imports`를 만듭니다. 첫 행은 `date,close,volume`이고 날짜는 `YYYY-MM-DD` 형식입니다. 거래량은 선택이며 MA200은 200거래일 이상의 종가가 필요합니다. 각 파일에는 같은 통화와 조정 기준의 종가를 사용하세요.
+
+## 9. 한계와 후속 과제
 
 - 공시 목록·일부 본문·표준 재무계정을 수집하며, 모든 공시·주석·첨부·어닝콜을 전수 분석하지 않습니다.
 - SEC 기업 확장 태그, 사업부·고객·계약별 수치는 완전히 정규화하지 않습니다. DART 문서 형식·호출 제한 등으로 자료가 누락될 수 있습니다.
@@ -317,12 +408,9 @@ cd ..
 - 동일 모델의 검토는 잘못된 인과·상품 분류·기간 표현을 통과시킬 수 있습니다. 단일 시점 수치로 증가·감소를 단정하지 않아야 합니다.
 - ETF의 일반 위험 문구만으로 새로운 호재·악재나 현재 편입 비중을 확인했다고 볼 수 없습니다.
 - 저장 포트폴리오는 저장 수량 기준 연구 모드입니다. 과거 시점에 알 수 있었던 정보만 사용하는 백테스트가 아닙니다.
-- 기술적 분석 에이전트(04)는 일별 종가와 거래량에서 RSI, MACD, 이동평균 등을 계산합니다. 기본 보고서는 기업·거시·종합 분석이 끝나면 저장되며, 기술적 분석 결과와 가격 이력 상태는 04 탭에서 확인할 수 있습니다.
-- Yahoo가 HTTP 429를 반환하면 한국 종목은 네이버페이 증권에서, 미국 종목·ETF는 네이버페이 증권 해외 일봉과 Nasdaq 순서로 일별 종가를 조회합니다. 공개 조회가 실패하면 최근 7일 이내의 종목별 CSV 또는 캐시를 사용합니다. 화면과 보고서에 출처와 마지막 거래일을 표시합니다.
-- CSV를 사용하려면 `backend/data/price_history_imports/005930.csv`처럼 종목 코드를 파일명으로 저장합니다. `EQUITY_DATA_DIR`를 설정했다면 그 폴더 안에 `price_history_imports`를 만듭니다. 첫 행은 `date,close,volume`이고 날짜는 `YYYY-MM-DD` 형식입니다. 거래량은 선택이며 MA200은 200거래일 이상의 종가가 필요합니다. 각 파일에는 같은 통화와 조정 기준의 종가를 사용하세요.
 - 검증된 컨센서스·목표주가·자동 매매·개인 투자 가설 추적은 제공 범위 밖입니다.
 
-다음 실측 과제는 같은 근거 자료로 생성한 두 모델의 보고서를 대조해 부족한 주제와 검토 누락을 찾는 것입니다.
+다음 실측 과제는 실제 모델을 사용한 v2.0 보고서의 실행 안정성을 점검하고, 같은 근거 자료로 생성한 두 모델의 보고서를 대조해 부족한 주제와 검토 누락을 찾는 것입니다. 기술적 지표는 과거 가격에 기반하며 미래 수익률이나 매매 신호의 유효성을 보장하지 않습니다.
 
 ## 주요 파일
 
@@ -342,6 +430,12 @@ cd ..
 | `backend/repair_saved_links.py` | 저장 보고서의 오류 연결 선택 복구 |
 | `backend/doctor.py`, `backend/tests/` | 오프라인 설치 진단과 회귀 검사 |
 | `frontend/src/`, `frontend/tests/` | 대시보드와 데이터 계약 검사 |
+
+## 개인정보 및 데이터 처리
+
+- Ollama를 사용하면 AI 추론은 로컬 환경에서 수행합니다. 다만 공개 공시·시세 수집에는 외부 데이터 제공자와의 통신이 필요할 수 있습니다.
+- Codex CLI 또는 Responses API를 사용하는 경우 분석에 필요한 입력이 외부 모델 제공자에게 전달될 수 있습니다. 기존 설계는 모델로 보내는 보유 자료를 종목·시장·비중·가격 품질 등으로 제한하고 계좌번호·보유 수량·평가금액을 제외합니다.
+- 공개 시연에는 가상 데이터를 사용하고 실제 보유 내역, 개인 보고서, 로그와 인증정보는 공개 저장소에 포함하지 마세요.
 
 ## 저장소와 라이선스
 
