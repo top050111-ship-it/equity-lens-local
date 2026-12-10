@@ -1,0 +1,359 @@
+# Copyright (C) 2026 Seungbeom Hong
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Daily price history with independent sources and timestamped local data."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import tempfile
+import time
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from pathlib import Path
+from urllib.parse import quote
+
+from common import NetworkError
+from price_history_sources import NASDAQ, NAVER_KR, NAVER_US, alternate_sources, fetch_alternate, read_import
+
+# --- Policy constants -----------------------------------------------------
+CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart/"
+DEFAULT_CHART_RANGE = "1y"
+INTERVAL = "1d"
+TIMEOUT_SECONDS = 15
+MAX_ATTEMPTS = 3
+BACKOFF_BASE_SECONDS = 1.0
+BACKOFF_FACTOR = 2.0
+CACHE_TTL_SECONDS = 86400  # 1 day
+FALLBACK_CACHE_DAYS = 7
+CACHE_DIR_NAME = "price_history_cache"
+CACHE_VERSION = 2
+YAHOO_SOURCE = "Yahoo Finance chart"
+# A session this far in the future is a clock/data error, not a quote.
+_FUTURE_TOLERANCE_SECONDS = 300
+
+_SYMBOL_RE = re.compile(r"^[A-Za-z0-9.^=\-]+$")
+
+
+# --- Pure parsing ---------------------------------------------------------
+
+def chart_url(yahoo_symbol: str, chart_range: str = DEFAULT_CHART_RANGE) -> str:
+    """Yahoo v8 chart URL for one symbol (same host/path as ``collectors``)."""
+    return (CHART_BASE + quote(yahoo_symbol, safe="")
+            + "?interval=" + INTERVAL + "&range=" + quote(chart_range, safe="")
+            + "&includePrePost=false")
+
+
+def parse_yahoo_chart(payload) -> dict:
+    """Parse Yahoo v8 chart JSON into ``{dates, closes, volumes}``.
+
+    Pure function: no network, clock, or disk. Raises ``ValueError`` with
+    a short reason when the payload is malformed or carries no usable
+    close. Sessions whose close is null/non-finite/<=0 are dropped
+    (their date is dropped with them, so the three lists stay aligned);
+    volume is unavailable when a retained session lacks a valid volume.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Yahoo chart 응답이 JSON 객체가 아닙니다.")
+    chart = payload.get("chart")
+    if not isinstance(chart, dict):
+        raise ValueError("Yahoo chart 응답에 chart가 없습니다.")
+    error = chart.get("error")
+    if error:
+        if isinstance(error, dict):
+            detail = str(error.get("description") or error.get("code") or error)[:120]
+        else:
+            detail = str(error)[:120]
+        raise ValueError("Yahoo chart 오류: " + detail)
+    results = chart.get("result")
+    if not isinstance(results, list) or not results:
+        raise ValueError("Yahoo chart 결과 없음")
+    result = results[0]
+    if not isinstance(result, dict):
+        raise ValueError("Yahoo chart 결과 형식 오류")
+    timestamps = result.get("timestamp")
+    indicators = result.get("indicators") or {}
+    quote_rows = indicators.get("quote") if isinstance(indicators, dict) else None
+    quotes = quote_rows[0] if isinstance(quote_rows, list) and quote_rows else None
+    if not isinstance(timestamps, list) or not timestamps:
+        raise ValueError("Yahoo chart 타임스탬프 없음")
+    if not isinstance(quotes, dict):
+        raise ValueError("Yahoo chart 시세(quote) 없음")
+    closes_raw = quotes.get("close")
+    if not isinstance(closes_raw, list) or not closes_raw:
+        raise ValueError("Yahoo chart 종가 없음")
+    volumes_raw = quotes.get("volume")
+    if not isinstance(volumes_raw, list):
+        volumes_raw = []
+
+    meta = result.get("meta")
+    zone_name = meta.get("exchangeTimezoneName") if isinstance(meta, dict) else None
+    try:
+        zone = ZoneInfo(zone_name) if isinstance(zone_name, str) else timezone.utc
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = timezone.utc
+    sessions = {}
+    for i in range(min(len(timestamps), len(closes_raw))):
+        close = closes_raw[i]
+        if (not isinstance(close, (int, float)) or isinstance(close, bool)
+                or not math.isfinite(close) or close <= 0):
+            continue  # missing/invalid session: drop it, do not invent a close
+        timestamp = timestamps[i]
+        if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
+            continue
+        try:
+            day = datetime.fromtimestamp(timestamp, zone).date().isoformat()
+        except (TypeError, ValueError, OverflowError, OSError):
+            continue
+        volume = volumes_raw[i] if i < len(volumes_raw) else None
+        if (not isinstance(volume, (int, float)) or isinstance(volume, bool)
+                or not math.isfinite(volume) or volume < 0):
+            volume = None
+        previous = sessions.get(day)
+        if previous is None or timestamp >= previous[0]:
+            sessions[day] = (timestamp, float(close), float(volume) if volume is not None else None)
+    if not sessions:
+        raise ValueError("Yahoo chart 유효 종가 없음")
+    dates = sorted(sessions)
+    closes = [sessions[day][1] for day in dates]
+    volumes = [sessions[day][2] for day in dates]
+    return {"dates": dates, "closes": closes,
+            "volumes": volumes if all(v is not None for v in volumes) else None}
+
+
+# --- Cache ----------------------------------------------------------------
+
+def _data_dir() -> Path:
+    data = os.getenv("EQUITY_DATA_DIR")
+    return Path(data).expanduser().resolve() if data else Path(__file__).resolve().parent / "data"
+
+
+def default_cache_dir() -> Path:
+    """``<data>/price_history_cache``, following the repo's data-dir layout.
+
+    ``<data>`` is ``$EQUITY_DATA_DIR`` when set, else ``backend/data``
+    (same resolution as ``server.py``/``app.py``). ``$EQUITY_PRICE_HISTORY_CACHE``
+    overrides the full cache directory (mirrors ``$EQUITY_PUBLIC_CACHE``).
+    """
+    override = os.getenv("EQUITY_PRICE_HISTORY_CACHE")
+    if override:
+        return Path(override).expanduser().resolve()
+    return _data_dir() / CACHE_DIR_NAME
+
+
+def _cache_path(cache_dir: Path, yahoo_symbol: str, chart_range: str) -> Path:
+    key = hashlib.sha256(
+        ("price-history-v1:" + yahoo_symbol + ":" + chart_range).encode("utf-8")
+    ).hexdigest()
+    return Path(cache_dir) / (key + ".json")
+
+
+def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
+                ttl: int, now_epoch: float):
+    """Return a cached ``{dates, closes, volumes}`` dict, or ``None`` on any miss."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(record, dict) or record.get("version") != CACHE_VERSION:
+            return None
+        if record.get("yahoo_symbol") != yahoo_symbol or record.get("chart_range") != chart_range:
+            return None
+        fetched_at = record.get("fetched_at")
+        if not isinstance(fetched_at, (int, float)) or isinstance(fetched_at, bool):
+            return None
+        age = now_epoch - float(fetched_at)
+        if not math.isfinite(age) or age < -_FUTURE_TOLERANCE_SECONDS or age >= ttl:
+            return None
+        dates, closes, volumes = record.get("dates"), record.get("closes"), record.get("volumes")
+        if (not isinstance(dates, list) or not isinstance(closes, list)
+                or not closes or len(dates) != len(closes)):
+            return None
+        if dates != sorted(set(dates)) or any(date.fromisoformat(day).isoformat() != day for day in dates):
+            return None
+        if volumes is not None and (not isinstance(volumes, list) or len(volumes) != len(closes)
+                                   or any(not isinstance(v, (int, float)) or isinstance(v, bool)
+                                          or not math.isfinite(v) or v < 0 for v in volumes)):
+            return None
+        if any(not isinstance(c, (int, float)) or isinstance(c, bool)
+               or not math.isfinite(c) or c <= 0 for c in closes):
+            return None
+        provider = record.get("provider", YAHOO_SOURCE)
+        if provider not in (YAHOO_SOURCE, NAVER_KR, NAVER_US, NASDAQ):
+            return None
+        return {"dates": list(dates), "closes": [float(c) for c in closes], "provider": provider,
+                "volumes": [float(v) for v in volumes] if volumes is not None else None}
+    except (OSError, ValueError, TypeError):
+        return None  # corrupt/unreadable cache is a miss, never an error
+
+
+def _write_cache(path: Path, symbol: str, yahoo_symbol: str, chart_range: str,
+                 parsed: dict, now_epoch: float, provider: str) -> None:
+    """Atomically write one cache record (best effort; cache failure is ignored)."""
+    try:
+        record = {"version": CACHE_VERSION, "symbol": symbol,
+                  "yahoo_symbol": yahoo_symbol, "chart_range": chart_range,
+                  "fetched_at": now_epoch, "provider": provider, "dates": parsed["dates"],
+                  "closes": parsed["closes"], "volumes": parsed["volumes"]}
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp",
+                                    dir=str(path.parent))
+        temp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chmod(temp, 0o600)
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError):
+        pass  # a failed cache write must never fail the collection itself
+
+
+# --- Fetching --------------------------------------------------------------
+
+def _default_fetch(yahoo_symbol: str, chart_range: str, timeout: int):
+    """Fetch one Yahoo chart payload via the repo's ``collectors.request``.
+
+    ``collectors.request`` returns ``None`` (instead of raising) on
+    HTTP/network failure, so ``None`` is converted to an error here for
+    the retry loop. ``attempts=1``: the outer retry policy owns retries.
+    Imported lazily so unit tests with a stubbed fetcher never import
+    the collectors stack.
+    """
+    from collectors import request as collectors_request, request_error_label
+    payload = collectors_request(chart_url(yahoo_symbol, chart_range),
+                                 timeout=timeout, attempts=1)
+    if payload is None:
+        detail = request_error_label() or "네트워크/HTTP 오류"
+        if re.match(r"HTTP 4[0-9]{2}\b", detail):
+            raise PriceHistoryUnavailable(detail)
+        raise RuntimeError("Yahoo chart 응답 없음 (" + detail + ")")
+    return payload
+
+
+class PriceHistoryUnavailable(RuntimeError):
+    """The current request was denied or rate-limited."""
+
+
+def _fetch_with_retry(fetch, yahoo_symbol, chart_range, timeout, attempts, sleep):
+    total = max(1, attempts)
+    for attempt in range(1, total + 1):
+        try:
+            payload = fetch(yahoo_symbol, chart_range, timeout)
+            if payload is None:
+                raise RuntimeError("Yahoo chart 응답 없음 (네트워크/HTTP 오류)")
+            return payload, attempt, None
+        except PriceHistoryUnavailable as exc:
+            return None, attempt, exc
+        except Exception as exc:
+            if attempt == total:
+                return None, attempt, exc
+            sleep(BACKOFF_BASE_SECONDS * BACKOFF_FACTOR ** (attempt - 1))
+
+
+def _missing(symbol: str, yahoo_symbol: str, reason: str, attempts: int) -> dict:
+    return {"status": "missing", "symbol": symbol, "yahoo_symbol": yahoo_symbol,
+            "reason": reason, "data_points": 0, "as_of": None,
+            "cached": False, "attempts": attempts}
+
+
+def _history(symbol, yahoo_symbol, parsed, provider, attempts, *, cached=False, note=None):
+    result = {"status": "ok", "symbol": symbol, "yahoo_symbol": yahoo_symbol,
+              "dates": parsed["dates"], "closes": parsed["closes"], "volumes": parsed["volumes"],
+              "data_points": len(parsed["closes"]), "as_of": parsed["dates"][-1],
+              "cached": cached, "attempts": attempts, "source": provider}
+    if note:
+        result["reason"] = note
+    return result
+
+
+def _recent(series, today):
+    if series is None:
+        return False
+    age = (today - date.fromisoformat(series["dates"][-1])).days
+    return 0 <= age <= FALLBACK_CACHE_DAYS
+
+
+def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
+                      chart_range: str = DEFAULT_CHART_RANGE,
+                      cache_dir=None, ttl: int = CACHE_TTL_SECONDS,
+                      attempts: int = MAX_ATTEMPTS,
+                      timeout: int = TIMEOUT_SECONDS,
+                      fetch=None, sleep=None, asset_type=None, market=None, import_dir=None) -> dict:
+    """Use one price series per ticker. Record its source and last session."""
+    yahoo_sym = yahoo_symbol or symbol
+    attempts_used = 0
+    try:
+        if (not isinstance(symbol, str) or len(symbol) > 40 or not _SYMBOL_RE.fullmatch(symbol)
+                or not _SYMBOL_RE.fullmatch(yahoo_sym or "")):
+            return _missing(symbol, yahoo_sym, "잘못된 심볼", 0)
+        directory = Path(cache_dir) if cache_dir is not None else default_cache_dir()
+        path = _cache_path(directory, yahoo_sym, chart_range)
+        now_epoch = time.time()
+        today = datetime.fromtimestamp(now_epoch, timezone.utc).date()
+        cached = _read_cache(path, yahoo_sym, chart_range, ttl, now_epoch)
+        if cached is not None:
+            return _history(symbol, yahoo_sym, cached, cached['provider'], 0, cached=True)
+
+        payload, attempts_used, error = _fetch_with_retry(
+            fetch or _default_fetch, yahoo_sym, chart_range, timeout, attempts, sleep or time.sleep)
+        if error is None:
+            try:
+                parsed = parse_yahoo_chart(payload)
+            except ValueError as exc:
+                error = exc
+            else:
+                _write_cache(path, symbol, yahoo_sym, chart_range, parsed, time.time(), YAHOO_SOURCE)
+                return _history(symbol, yahoo_sym, parsed, YAHOO_SOURCE, attempts_used)
+
+        detail = str(error)[:200] or type(error).__name__
+        limited = isinstance(error, PriceHistoryUnavailable) and re.match(r"HTTP 429\b", detail)
+        providers = alternate_sources(symbol, yahoo_sym) if limited and chart_range == DEFAULT_CHART_RANGE else ()
+        for provider in providers:
+            try:
+                parsed = fetch_alternate(provider, symbol, yahoo_sym, market, asset_type, timeout)
+                if not _recent(parsed, today):
+                    raise ValueError('최근 거래일 자료 없음')
+            except NetworkError as exc:
+                detail += f' · {provider}: ' + (f'HTTP {exc.status}' if exc.status else exc.category or '연결 실패')
+            except ValueError as exc:
+                detail += f' · {provider}: ' + str(exc)[:100]
+            except Exception as exc:
+                detail += f' · {provider}: ' + type(exc).__name__
+            else:
+                _write_cache(path, symbol, yahoo_sym, chart_range, parsed, time.time(), provider)
+                return _history(symbol, yahoo_sym, parsed, provider, attempts_used,
+                                note='Yahoo HTTP 429로 대체 출처에서 수집했습니다.')
+
+        if chart_range == DEFAULT_CHART_RANGE:
+            imports = Path(import_dir) if import_dir is not None else _data_dir() / 'price_history_imports'
+            file = imports / (symbol + '.csv')
+            if file.is_file():
+                try:
+                    parsed = read_import(file, today)
+                    if not _recent(parsed, today):
+                        raise ValueError('최근 7일 내 거래일 자료가 없습니다.')
+                except (OSError, ValueError) as exc:
+                    detail += ' · CSV: ' + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
+                else:
+                    return _history(symbol, yahoo_sym, parsed, '사용자 CSV', attempts_used,
+                                    note='공개 조회 실패로 사용자가 저장한 종가를 사용했습니다.')
+
+        cached = _read_cache(path, yahoo_sym, chart_range, FALLBACK_CACHE_DAYS * 86400, now_epoch)
+        if _recent(cached, today):
+            return _history(symbol, yahoo_sym, cached, cached['provider'], attempts_used, cached=True,
+                            note='공개 조회 실패로 최근에 저장한 종가를 사용했습니다.')
+        return _missing(symbol, yahoo_sym, detail, attempts_used)
+    except Exception as exc:
+        return _missing(symbol, yahoo_sym, str(exc)[:200] or type(exc).__name__, attempts_used)
+
+
+def get_price_histories(symbols, **kwargs) -> dict:
+    """Fetch history for several symbols; a failure in one never blocks others."""
+    results = {}
+    for symbol in symbols or []:
+        results[symbol] = get_price_history(symbol, **kwargs)
+    return results

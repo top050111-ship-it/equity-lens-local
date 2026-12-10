@@ -10,6 +10,8 @@ from typing import Literal
 from evidence_grounding import observation_choices, numeric_tokens, numeric_issues, interpretation_issues, evidence_scope_issues, QualitativeText
 from common import now, stamp
 from broker import analysis_positions
+from model_runtime import CODEX_USAGE_LIMIT, codex_usage_limited
+from remaining_fixes import equity_fund_rate_candidate, overseas_financing_rate_candidate
 
 TOPICS=('growth','profitability','cashflow','balance_sheet','business','capital_allocation','catalyst','risk','valuation','fund_structure')
 TOPIC_LABELS={'growth':'성장과 수요','profitability':'수익성과 이익의 질','cashflow':'현금흐름과 투자지출',
@@ -197,7 +199,7 @@ def review_draft(model,draft,payload):
     return kept,numeric_audit+audit,checked
 
 
-def analyze_issuer(model,position,dossier,sources,settings):
+def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False):
     from agents import failure, Report, to_dict
     symbol=position['symbol']
     pool=[s for s in sources if symbol in s.get('symbols',[]) or s['id'] in dossier.get('source_ids',[])]
@@ -211,11 +213,15 @@ def analyze_issuer(model,position,dossier,sources,settings):
     payload['sector_questions'] = [q for q in payload['sector_questions'] if not evidence_scope_issues(q,selected)]
     if dossier.get('repair_notes'):payload['repair_notes']=copy.deepcopy(dossier['repair_notes'])
     notes=[];accepted=[];audit=[];diagnostic_draft=None
-    if not selected or not observation_choices(selected):
+    if usage_limited:
+        notes.append('Codex 사용량 제한으로 이 종목의 모델 처리를 보류했습니다.')
+        stage=failure(notes[-1],code=CODEX_USAGE_LIMIT)
+    elif not selected or not observation_choices(selected):
         notes.append('시세·공시 접수 목록만으로 사업/상품 구조를 분석할 수 없습니다. 공식 본문 또는 재무자료가 필요합니다.')
         stage=failure(notes[-1])
     else:
         try:
+            first_call = len(getattr(model, 'telemetry', [])) if getattr(model, 'backend', None) == 'codex' else 0
             print('  - 종목 심층 분석:',symbol,flush=True)
             payload['observation_choices'] = observation_choices(selected)
             draft=model.research(payload)
@@ -224,7 +230,8 @@ def analyze_issuer(model,position,dossier,sources,settings):
             from agents import Model
             prefixes=('원문에 없는 수치','원문에 없는 날짜','관측 수치','누적·연간','출처 기간','사업용어 근거','표준 금리 전달','촉매의 선행 조건')
             repair=[a['reason'] for a in audit if not a['accepted'] and a['reason'].startswith(prefixes)]
-            if not accepted and repair and isinstance(model,Model) and not payload.get('repair_notes'):
+            if (not accepted and repair and isinstance(model,Model) and not payload.get('repair_notes')
+                    and not codex_usage_limited(model, first_call)):
                 print('  - 근거 오류 보정:',symbol,'1/1 (수집·거시는 반복하지 않음)',flush=True)
                 first_draft=diagnostic_draft
                 prior_audit=[{**a,'item_id':'A0_'+a['item_id']} for a in audit]
@@ -234,11 +241,14 @@ def analyze_issuer(model,position,dossier,sources,settings):
                 accepted,audit,report=review_draft(model,draft,payload)
                 audit=prior_audit+[{**a,'item_id':'A1_'+a['item_id']} for a in audit]
             stage={'status':'ok' if accepted else 'failed','report':to_dict(report),'quality_audit':audit}
+            if not accepted and codex_usage_limited(model, first_call):
+                stage['failure_code'] = CODEX_USAGE_LIMIT
+                notes.append('Codex 사용량 제한으로 원문 검토가 중단됐습니다.')
         except Exception as exc:
             from agents import error_code
             code=error_code(exc)
             notes.append('심층 생성/근거 검토 실패 ['+code+']; 미검토 초안은 공개 결과에서 제외')
-            stage=failure(notes[-1])
+            stage=failure(notes[-1],code=code)
     if budget['omitted']:
         notes.append(f"문맥 예산으로 {budget['omitted']}개 출처를 AI 입력에서 제외; 재무표·전체 근거 목록에는 보존")
     if not accepted:notes.append('검토를 통과한 심층 논점이 없습니다.')
@@ -247,6 +257,8 @@ def analyze_issuer(model,position,dossier,sources,settings):
             'diagnostic_draft':diagnostic_draft,
             'coverage':coverage(dossier,accepted),'macro_links':[],
             'warnings':list(dict.fromkeys(dossier.get('warnings',[])+notes+stage['report'].get('limitations',[])))}
+    if stage.get('failure_code'):
+        result['failure_code'] = stage['failure_code']
     return result,stage
 
 
@@ -263,9 +275,8 @@ def aggregate(stages,limit=8):
     return {'status':'ok' if findings else 'failed','report':to_dict(report)}
 
 
-def run_deep_research(model,snapshot,portfolio,macro):
-    from agents import (checked_sources,safe_analyze,failure,to_dict)
-    settings = dict(portfolio.get('research_settings',{}))
+def research_settings(model, config):
+    settings = dict(config)
     backend = getattr(model,'backend','ollama')
     settings.setdefault('profile','openai' if backend == 'codex' else backend)
     if settings['profile'] == 'openai':
@@ -274,6 +285,47 @@ def run_deep_research(model,snapshot,portfolio,macro):
                         evidence_char_budget=cloud.get('evidence_char_budget',58000),
                         macro_char_budget=cloud.get('macro_char_budget',46000),
                         link_char_budget=cloud.get('link_char_budget',48000))
+    return settings
+
+
+def analyze_synthesis(model, payload, issuer_sources, macro_sources):
+    """Review directly documented exposures before asking the model to infer a link."""
+    from agents import failure, safe_analyze
+
+    symbol = payload['positions'][0]['symbol']
+    official = [s for s in issuer_sources if s.get('primary') is True
+                and s.get('kind') in ('filing_excerpt', 'fund_document') and symbol in s.get('symbols', [])]
+    indicators = [s for s in macro_sources if s.get('provider') == 'FRED' and s.get('kind') == 'indicator']
+    direct = {**payload, 'sources': [*official, *indicators],
+              'source_groups': {'portfolio': [s['id'] for s in official], 'macro': [s['id'] for s in indicators]}}
+    candidate = equity_fund_rate_candidate(direct)
+    method = 'equity_fund_rate_candidate'
+    if candidate is None:
+        candidate = overseas_financing_rate_candidate(direct)
+        method = 'overseas_financing_rate_candidate'
+    if not all(payload['source_groups'].values()):
+        original = failure('문맥 예산 내 기업·거시 양쪽 근거 확보 불가')
+    else:
+        original = None
+    if candidate is None:
+        return original if original is not None else safe_analyze(model, 'synthesis', payload)
+
+    _, scoped = candidate
+    reviewed = safe_analyze(model, 'synthesis', scoped, source_candidate=(method, *candidate))
+    if reviewed['status'] == 'ok' or reviewed.get('failure_code') == CODEX_USAGE_LIMIT or original is not None:
+        return reviewed
+    generated = safe_analyze(model, 'synthesis', payload, allow_fund_recheck=False)
+    audits = [{**entry, 'item_id': 'SOURCE_' + entry['item_id']}
+              for entry in reviewed.get('quality_audit', [])]
+    generated['quality_audit'] = audits + generated.get('quality_audit', [])
+    if reviewed.get('diagnostic_draft') and generated.get('diagnostic_draft'):
+        generated['diagnostic_draft']['source_candidate'] = reviewed['diagnostic_draft']
+    return generated
+
+
+def run_deep_research(model,snapshot,portfolio,macro):
+    from agents import checked_sources, safe_analyze, failure
+    settings = research_settings(model, portfolio.get('research_settings', {}))
     link_count = 4 if settings['profile']=='openai' else 2
     positions=sorted(analysis_positions(snapshot),key=lambda p:p['weight_pct'],reverse=True)
     sources=checked_sources(portfolio['sources']+macro['sources'])
@@ -281,7 +333,9 @@ def run_deep_research(model,snapshot,portfolio,macro):
     macro_sources,macro_budget=source_budget(macro['sources'],32,int(settings.get('macro_char_budget',18000)),profile=settings.get('profile'))
     macro_payload={k:copy.deepcopy(v) for k,v in macro.items() if k in ('warnings','coverage','collected_at')}
     macro_payload['sources']=macro_sources
+    first_call = len(getattr(model, 'telemetry', [])) if getattr(model, 'backend', None) == 'codex' else 0
     second=safe_analyze(model,'macro',macro_payload)
+    usage_limited = second.get('failure_code') == CODEX_USAGE_LIMIT or codex_usage_limited(model, first_call)
     m_ids={eid for f in second['report']['findings'] for eid in f['evidence_ids']}
     warnings=list(dict.fromkeys(portfolio.get('warnings',[])+macro.get('warnings',[])))
     if macro_budget['omitted']:warnings.append(f"거시 문맥 예산으로 {macro_budget['omitted']}개 출처를 AI 입력에서 제외")
@@ -290,13 +344,17 @@ def run_deep_research(model,snapshot,portfolio,macro):
     for p in positions:
         symbol=p['symbol']
         dossier=dossiers.get(symbol,dict(symbol=symbol,asset_type='company',sector='general',records=[],metrics=[],warnings=['공식자료 수집 결과 없음'],source_ids=[]))
-        detail,stage=analyze_issuer(model,p,dossier,portfolio['sources'],settings)
+        detail,stage=analyze_issuer(model,p,dossier,portfolio['sources'],settings,usage_limited=usage_limited)
         company_stages.append(stage)
+        usage_limited = (usage_limited or stage.get('failure_code') == CODEX_USAGE_LIMIT
+                         or codex_usage_limited(model, first_call))
         company_links = stage['report']['findings'][:link_count]
         macro_links = second['report']['findings'][:link_count]
         p_ids={eid for f in company_links for eid in f['evidence_ids']}
         link_m_ids={eid for f in macro_links for eid in f['evidence_ids']}
-        if stage['status']=='ok' and second['status']=='ok' and p_ids and m_ids:
+        if usage_limited:
+            final = failure('Codex 사용량 제한으로 기업·거시 연결을 보류했습니다.', code=CODEX_USAGE_LIMIT)
+        elif stage['status']=='ok' and second['status']=='ok' and p_ids and m_ids:
             payload={'as_of':settings.get('analysis_as_of') or now(),'portfolio_as_of':snapshot['as_of'],'asset_type':dossier.get('asset_type','company'),'positions':[p],'compact_contract':True,
                      'portfolio_agent':{'findings':[{k:f[k] for k in ('subject','claim','kind','evidence_ids','counterpoint','revisit_when')} for f in company_links]},
                      'macro_agent':{'findings':[{k:f[k] for k in ('subject','claim','kind','evidence_ids','counterpoint','revisit_when')} for f in macro_links]},
@@ -307,14 +365,19 @@ def run_deep_research(model,snapshot,portfolio,macro):
             payload['sources'],link_budget=source_budget(payload['sources'],28,int(settings.get('link_char_budget',22000)),profile=settings.get('profile'))
             retained={s['id'] for s in payload['sources']}
             payload['source_groups']={k:[eid for eid in ids if eid in retained] for k,ids in payload['source_groups'].items()}
-            if all(payload['source_groups'].values()):final=safe_analyze(model,'synthesis',payload)
-            else:final=failure('문맥 예산 내 기업·거시 양쪽 근거 확보 불가')
-            detail['macro_links']=final['report']['findings']
-            detail['macro_audit']=final.get('quality_audit',[])
-            detail['macro_status']=final['status']
+            final = analyze_synthesis(model, payload, portfolio['sources'], macro['sources'])
         else:
             final=failure('해당 종목 또는 독립 거시 분석의 검토 통과 자료 부족; 기업 분석은 별도 보존')
-            detail['macro_status']='failed'
+        usage_limited = (usage_limited or final.get('failure_code') == CODEX_USAGE_LIMIT
+                         or codex_usage_limited(model, first_call))
+        detail['macro_links'] = final['report']['findings']
+        detail['macro_audit'] = final.get('quality_audit', [])
+        detail['macro_status'] = final['status']
+        if final.get('failure_code'):
+            detail['macro_failure_code'] = final['failure_code']
+        diagnostic = final.get('diagnostic_draft') or {}
+        if diagnostic.get('method'):
+            detail['macro_review_method'] = diagnostic['method']
         detail['macro_warnings'] = list(final['report'].get('limitations', []))
         if len(stage['report']['findings']) > link_count or len(second['report']['findings']) > link_count:
             detail['macro_warnings'].append(f'연결 단계는 기업·거시 각각 앞선 대표 논점 최대 {link_count}개를 사용했습니다. 나머지 검토 결과는 개별 분석에 보존합니다.')

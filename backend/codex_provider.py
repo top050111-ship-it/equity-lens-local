@@ -8,26 +8,47 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
-from model_runtime import ModelOutputError, ModelSettingsError
+from model_runtime import CODEX_USAGE_LIMIT, ModelOutputError, ModelSettingsError
 
 
 def command():
-    configured = os.getenv('EQUITY_CODEX_EXECUTABLE')
-    executable = shutil.which(str(Path(configured).expanduser())) if configured else shutil.which('codex')
-    if not executable:
-        raise ModelSettingsError('Codex CLI 실행 파일을 찾지 못했습니다. EQUITY_CODEX_EXECUTABLE을 확인하세요.')
-    return [executable]
+    configured = os.getenv('EQUITY_CODEX_EXECUTABLE', '').strip()
+    if configured:
+        executable = shutil.which(str(Path(configured).expanduser()))
+        if not executable:
+            raise ModelSettingsError('backend/.env의 EQUITY_CODEX_EXECUTABLE을 실행할 수 없습니다. codex의 절대 경로를 확인하세요.')
+        return [os.path.abspath(executable)]
+
+    candidates = ['codex', str(Path.home() / '.local/bin/codex')]
+    if sys.platform == 'darwin':
+        bundled_cli = Path('Applications/Codex.app/Contents/Resources/codex')
+        candidates.extend(('/opt/homebrew/bin/codex', '/usr/local/bin/codex',
+                           str(Path('/') / bundled_cli), str(Path.home() / bundled_cli)))
+    for candidate in candidates:
+        executable = shutil.which(candidate)
+        if executable:
+            return [os.path.abspath(executable)]
+    raise ModelSettingsError('Codex CLI 실행 파일을 찾지 못했습니다. Codex CLI를 설치하거나 '
+                             'backend/.env의 EQUITY_CODEX_EXECUTABLE에 codex의 절대 경로를 지정하세요.')
 
 
-def child_environment():
+def child_environment(executable):
     # Keep account discovery and TLS configuration; drop API keys, provider URL overrides,
     # brokerage credentials and data-source credentials from the app environment.
     names = ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'CODEX_HOME',
              'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'SSL_CERT_FILE',
              'SSL_CERT_DIR', 'CODEX_CA_CERTIFICATE')
-    return {key: os.environ[key] for key in names if key in os.environ}
+    env = {key: os.environ[key] for key in names if key in os.environ}
+    # A Homebrew/npm launcher can need the Node executable next to it even
+    # when a GUI-launched Python server lacks that directory on PATH.
+    directory = str(Path(executable).parent)
+    path = env.get('PATH') or os.defpath
+    if directory not in path.split(os.pathsep):
+        env['PATH'] = directory + os.pathsep + path
+    return env
 
 
 def response_error(log):
@@ -35,7 +56,7 @@ def response_error(log):
     if 'ollama.com/plans' in log:
         return ModelOutputError('CODEX_OLLAMA_ROUTE', 'Codex 요청에 Ollama 결제 안내가 반환됐습니다.')
     if any(value in log for value in ('usage limit', 'rate limit', 'usage credits', 'out of credits')):
-        return ModelOutputError('CODEX_USAGE_LIMIT', 'ChatGPT/Codex 사용량 상태를 확인하세요.')
+        return ModelOutputError(CODEX_USAGE_LIMIT, 'ChatGPT/Codex 사용량 상태를 확인하세요.')
     if 'unexpected argument' in log and 'ignore-user-config' in log:
         return ModelOutputError('CODEX_CLI_VERSION', '설정 격리 옵션이 지원되는 Codex CLI 버전이 필요합니다.')
     if any(value in log for value in ('websocket', 'stream disconnected', 'timed out', 'connection')):
@@ -43,21 +64,30 @@ def response_error(log):
     return ModelOutputError('CODEX_EXEC_FAILED', 'Codex CLI 실행이 실패했습니다.')
 
 
-def run_codex(model, instructions, serialized, schema, timeout, diagnostic):
+def check_codex_ready():
+    """Check the local CLI and its login without submitting a model request."""
     prefix = command()
-    env = child_environment()
+    env = child_environment(prefix[0])
     with TemporaryDirectory(prefix='equity-lens-codex-') as folder:
-        work = Path(folder)
         try:
-            login = subprocess.run(prefix + ['login', 'status'], cwd=work, env=env,
+            login = subprocess.run(prefix + ['login', 'status'], cwd=Path(folder), env=env,
                                    capture_output=True, text=True, encoding='utf-8', errors='replace',
                                    timeout=15, check=False)
         except subprocess.TimeoutExpired:
-            raise TimeoutError('Codex login status time limit') from None
-        status = (login.stdout + '\n' + login.stderr).casefold()
-        if login.returncode != 0 or 'logged in using chatgpt' not in status:
-            raise ModelOutputError('CODEX_CHATGPT_LOGIN_REQUIRED',
-                                   'Codex CLI에서 ChatGPT 계정으로 로그인하세요.')
+            raise ModelOutputError('MODEL_TIMEOUT', 'Codex 로그인 상태 확인 시간이 초과됐습니다. 터미널에서 codex login status를 확인하세요.') from None
+        except OSError:
+            raise ModelSettingsError('Codex CLI를 실행할 수 없습니다. 설치 상태와 실행 권한을 확인하세요.') from None
+    status = (login.stdout + '\n' + login.stderr).casefold()
+    if login.returncode != 0 or 'logged in using chatgpt' not in status:
+        raise ModelOutputError('CODEX_CHATGPT_LOGIN_REQUIRED',
+                               '터미널에서 codex login을 실행해 ChatGPT 계정으로 로그인하세요.')
+    return prefix, env
+
+
+def run_codex(model, instructions, serialized, schema, timeout, diagnostic):
+    prefix, env = check_codex_ready()
+    with TemporaryDirectory(prefix='equity-lens-codex-') as folder:
+        work = Path(folder)
 
         schema_file = work / 'schema.json'
         answer_file = work / 'answer.json'

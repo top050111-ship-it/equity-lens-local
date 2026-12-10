@@ -38,6 +38,34 @@ def evidence_ref(eid):
     return '['+eid+'](#'+eid.lower()+')'
 
 
+IMPACT_LABELS = {'positive': '긍정적일 가능성(조건부)', 'negative': '부정적일 가능성(조건부)',
+                 'mixed': '방향이 엇갈림(조건부)', 'uncertain': '불확실'}
+
+
+def conclusion_text(c):
+    """One plain-language conclusion per company: what passed review, and its limits."""
+    n = len(c.get('insights', []))
+    missing = [row['label'] for row in c.get('coverage', []) if row.get('status') != '검토 통과']
+    if c.get('status') != 'ok' or not n:
+        return '검토를 통과한 논점이 없어 결론을 내릴 수 없습니다. 아래 누락 항목의 자료가 확보되면 다시 검토합니다.'
+    base = f'검토를 통과한 논점 {n}개에 근거한 조건부 해석입니다. 확정적 결론이 아니며, 반대 설명과 재확인 조건을 함께 봐야 합니다.'
+    if missing:
+        base += f' 미충족 주제 {len(missing)}개({", ".join(missing)})가 있어 결론의 범위가 제한됩니다.'
+    return base
+
+
+def recheck_conditions(c):
+    """Deduplicated re-check conditions from accepted insights and macro links."""
+    seen = []
+    for item in c.get('insights', []):
+        if item.get('monitor'):
+            seen.append(item['monitor'])
+    for f in c.get('macro_links', []):
+        if f.get('revisit_when'):
+            seen.append(f['revisit_when'])
+    return list(dict.fromkeys(seen))
+
+
 def update_changes(result,output,*,persist=True):
     deep=result.get('research_v2')
     if not deep:return
@@ -55,6 +83,35 @@ def update_changes(result,output,*,persist=True):
     state={'at':result['created_at'],'events':sorted(current|old)[-5000:]} if current else None
     if state and persist:write_private(state_path,state)
     return state
+
+
+def technical_summary(result):
+    technical = result.get('technical_analysis') or {}
+    if not technical:
+        return []
+    histories = result.get('price_history_status') or {}
+    lines = ['## 에이전트 4 · 기술적 분석', '',
+             '기준일은 가격 이력의 마지막 거래일입니다. 종가 조정 기준은 출처마다 다를 수 있습니다.', '',
+             '| 종목 | 거래일 | 거래일 수 | RSI(14) | MA20 | MA50 | MA200 | 상태 · 출처 |',
+             '|---|---|---:|---:|---:|---:|---:|---|']
+    for symbol, item in technical.items():
+        if not isinstance(item, dict):
+            continue
+        history = histories.get(symbol) or {}
+        indicators = item.get('indicators') or {}
+        moving = indicators.get('ma') or {}
+        if item.get('status') == 'ok':
+            note = history.get('source') or '지표 계산 완료'
+            if history.get('reason'):
+                note += ' · ' + str(history['reason'])
+        else:
+            note = item.get('reason') or history.get('reason') or '가격 이력 부족'
+        cells = [symbol, item.get('as_of') or history.get('as_of') or '—',
+                 item.get('data_points', history.get('data_points', '—')),
+                 indicators.get('rsi_14'), moving.get('ma20'), moving.get('ma50'),
+                 moving.get('ma200'), note]
+        lines.append('| ' + ' | '.join(esc(cell if cell is not None else '—') for cell in cells) + ' |')
+    return lines + ['']
 
 
 def render_deep_report(result,snapshot):
@@ -89,9 +146,13 @@ def render_deep_report(result,snapshot):
             for row in data.get('observations', [])[:3]:
                 lines.append('| ' + ' | '.join([esc(FRED_LABELS.get(data.get('series_id'), source['title'])),
                     esc(row['date']), esc(row['value']), esc(data.get('units')), evidence_ref(source['id'])]) + ' |')
-        lines += ['', '### 근거 검토를 통과한 거시 해석', '']
-    for f in result['macro']['report']['findings']:
-        lines+=['### '+esc(f['subject']),'',esc(f['claim'].partition('\n조건부 해석: ')[2] or f['claim']),'',
+    else:
+        lines += ['표로 정리할 정량 지표 관측이 없습니다.', '']
+    macro_findings = result['macro']['report']['findings']
+    lines += ['', '### 근거 검토를 통과한 거시 해석', '',
+              f'검토 통과 논점 {len(macro_findings)}개', '']
+    for f in macro_findings:
+        lines+=['### '+esc(f['subject']),'',esc(f['claim']),'',
             '- 반대 설명: '+esc(f['counterpoint']),'- 재검토 조건: '+esc(f['revisit_when']),
             '- 근거: '+', '.join(evidence_ref(e) for e in f['evidence_ids']),'']
     if not result['macro']['report']['findings']:lines+=['검토를 통과한 거시 논점 없음. 기업 분석과 구분해 보존합니다.','']
@@ -107,7 +168,9 @@ def render_deep_report(result,snapshot):
         symbol=c['symbol']
         is_fund = c.get('asset_type') == 'fund'
         lines+=['','## '+esc(symbol)+' · '+esc(by_symbol[symbol].get('name','')),'',
-                ('ETF·펀드' if is_fund else '기업 주식')+' · '+esc(c['sector']),'']
+                ('ETF·펀드' if is_fund else '기업 주식')+' · '+esc(c['sector']),'',
+                '### 결론','',esc(conclusion_text(c)),'',
+                '불확실성: 단일 시점 수치만으로 방향을 단정하지 않습니다. 각 논점의 영향은 조건부이며, 아래 재확인 조건이 충족되지 않으면 해석을 유지할 수 없습니다. 이 보고서는 매수·매도 권고가 아닙니다.','']
         if is_fund:
             fund_docs = [s for s in result['sources'] if s['id'] in c.get('source_ids',[])
                          and s.get('kind') in ('filing_excerpt','fund_document')]
@@ -151,17 +214,14 @@ def render_deep_report(result,snapshot):
                 lines+=['','FCF 참고치는 영업현금흐름에서 유형자산 취득 현금유출만 차감합니다. 회사가 발표한 FCF와 다를 수 있습니다. 금융업 해석에는 별도 검토가 필요합니다.']
         elif not is_fund:lines+=['기간·통화·계정 조건이 맞는 계산 입력이 부족하거나 계산 적용 대상이 아닙니다.']
         lines+=['','### 검토를 통과한 투자 논점','']
-        structured = {s['id'] for s in result['sources'] if s.get('kind') in ('financial','financial_summary','calculation')}
         for item in c['insights']:
             refs = ', '.join(evidence_ref(e) for e in item['evidence_ids'])
             lines+=['#### '+esc(item['title']),'']
-            if (c.get('records') or c.get('metrics')) and set(item['evidence_ids']) <= structured:
-                lines+=['재무 관측 · '+refs,'']
-            else:
-                lines+=['**관측 사실**  ',esc(item['observation'])+' '+refs,'']
+            lines+=['**관측 사실**  ',esc(item['observation'])+' '+refs,'']
             prose = ' '.join(dict.fromkeys(esc(item[k]) for k in ('interpretation','mechanism') if item[k]))
             lines+=['**'+('조건부 시나리오' if item['kind']=='scenario' else '해석')+'**  ',prose,'',
                     '**영향 시점**  ',esc(item['horizon']),'',
+                    '**영향 방향(조건부)**  ',esc(IMPACT_LABELS.get(item.get('impact'), item.get('impact', '불확실')))+' — 매수·매도 권고가 아닙니다.','',
                     '**반대 설명**  ',esc(item['countercase']),'',
                     '**다음 확인**  ',esc(item['monitor']),'']
         if not c['insights']:lines+=['검토 통과 논점 없음. 재무표가 있다는 이유만으로 해석을 채우지 않았습니다.','']
@@ -183,10 +243,22 @@ def render_deep_report(result,snapshot):
             lines+=['- 반대 설명 · '+esc(f['counterpoint']),'- 다음 확인 · '+esc(f['revisit_when']),
                     '- 근거 · '+', '.join(evidence_ref(e) for e in f['evidence_ids']),'']
         if not c['macro_links']:lines+=['실제 연결을 뒷받침하는 검토 통과 논점 없음.','']
+        lines+=['### 재확인 조건','']
+        checks = recheck_conditions(c)
+        if checks:
+            lines+=['- '+esc(x) for x in checks]
+        else:
+            lines+=['재확인 조건이 없습니다. 검토 통과 논점이 없어 다음 확인할 항목을 정할 수 없습니다.']
+        lines+=['']
         for note in c.get('macro_warnings', []):
             lines += ['- ' + esc(note)]
         if c.get('macro_warnings'):lines.append('')
-        lines+=['<details><summary>누락 점검 및 분석 범위</summary>','','### 누락 점검','', '| 검토 주제 | 상태 | 이유 |','|---|---|---|']
+        missing_rows = [row for row in c['coverage'] if row.get('status') != '검토 통과']
+        passed = len(c['coverage']) - len(missing_rows)
+        lines+=['<details><summary>누락 점검 및 분석 범위</summary>','',
+                f"섹션 상태: 검토 통과 {passed}/{len(c['coverage'])}개 주제 · 누락 {len(missing_rows)}개" +
+                (f" — {', '.join(esc(r['label']) for r in missing_rows)}" if missing_rows else ' — 누락 없음'),'',
+                '### 누락 점검','', '| 검토 주제 | 상태 | 이유 |','|---|---|---|']
         for row in c['coverage']:lines.append('| '+' | '.join(esc(row[k]) for k in ('label','status','reason'))+' |')
         b=c['source_budget']
         lines+=['',f"AI 입력 출처: {b['selected']}/{b['available']}개. 재무표와 전체 근거 목록은 별도 보존.",'',
@@ -197,6 +269,7 @@ def render_deep_report(result,snapshot):
                 text = quote['quote']
                 lines+=['  - '+evidence_ref(quote['evidence_id'])+' / '+esc(quote['field'])+': '+esc(text[:240])+(' … (전문은 보고서 JSON)' if len(text)>240 else '')]
         lines+=['','</details>','']
+    lines += technical_summary(result)
     lines+=['## 수집·분석 한계','',*('- '+esc(w) for w in list(dict.fromkeys(result['warnings']+deep.get('limits',[])))),'',
             '## 전체 근거 목록','', '공시 접수 목록은 본문 분석 근거와 구분됩니다. 전체 원문 발췌와 계산 입력은 동일 실행의 reports/*.json에 보존됩니다. 아래는 출처 색인입니다.','']
     for s in result['sources']:

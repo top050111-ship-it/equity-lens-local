@@ -19,7 +19,8 @@ from urllib.request import Request, urlopen
 from urllib.parse import urlencode, quote, urlsplit
 from zipfile import ZipFile
 from defusedxml.ElementTree import fromstring as parse_safe_xml
-from common import evidence, now, write_private, decimal
+from common import evidence, now, write_private, decimal, verified_ssl_context
+from remaining_fixes import FUND_EQUITY_EXPOSURE, OVERSEAS_FINANCING_EXPOSURE
 from financials import (
     sec_records,
     dart_records,
@@ -32,13 +33,12 @@ from financials import (
 SEC_BASE = "https://data.sec.gov"
 DART_BASE = "https://opendart.fss.or.kr/api/"
 
-
 def request(url, *, headers=None, raw=False, timeout=45, attempts=1, max_bytes=40_000_000):
     """Fetch a bounded HTTP response, returning bytes or decoded JSON."""
     for attempt in range(max(1, attempts)):
         try:
             req = Request(url, headers=headers or {})
-            with urlopen(req, timeout=timeout) as response:
+            with urlopen(req, timeout=timeout, context=verified_ssl_context()) as response:
                 payload = response.read(max_bytes + 1)
             if len(payload) > max_bytes:
                 raise ValueError("response exceeds size limit")
@@ -188,8 +188,14 @@ class PublicCache:
                         full, headers=headers, raw=raw, timeout=45, attempts=1, max_bytes=40_000_000
                     )
                 except Exception as exc:
+                    # Keep the exception type: a bare "HTTP_0" hid whether
+                    # the 2026-12-11 SEC/DART failures were a timeout, a
+                    # refused connection, or a TLS/DNS error. HTTPError
+                    # carries .status (e.g. 403/429); URLError does not,
+                    # so "HTTP_0/URLError" now means "no HTTP response".
                     raise OfficialError(
                         provider, "HTTP_" + str(getattr(exc, "status", 0))
+                        + "/" + type(exc).__name__
                     ) from None
                 finally:
                     _LAST[provider] = time.monotonic()
@@ -369,8 +375,17 @@ def excerpt_sources(payload, *, symbol, provider, title, url, filed, event_key, 
         if off not in used:
             selected.append(("context", off, chunk))
             used.add(off)
+    selected = selected[:limit]
+    pattern = (FUND_EQUITY_EXPOSURE if topics == FUND_TOPICS else
+               OVERSEAS_FINANCING_EXPOSURE if provider == 'DART' else None)
+    if pattern is not None and not any(pattern.search(chunk) for _, _, chunk in selected):
+        match = pattern.search(text)
+        if match:
+            start = max(0, match.start() - 200)
+            end = min(len(text), match.end() + 600)
+            selected.append(('거시 연결 근거', start, text[start:end]))
     sources = []
-    for topic, off, chunk in selected[:limit]:
+    for topic, off, chunk in selected:
         sources.append(
             evidence(
                 provider,

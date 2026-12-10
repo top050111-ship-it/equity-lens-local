@@ -43,6 +43,15 @@ class ModelOutputError(ValueError):
         super().__init__(message)
 
 
+CODEX_USAGE_LIMIT = 'CODEX_USAGE_LIMIT'
+
+
+def codex_usage_limited(model, since):
+    return getattr(model, 'backend', None) == 'codex' and any(
+        event.get('error_code') == CODEX_USAGE_LIMIT for event in getattr(model, 'telemetry', [])[since:]
+    )
+
+
 def safe_code(exc):
     if isinstance(exc,ModelSettingsError):return 'MODEL_SETTINGS_INVALID'
     if isinstance(exc, ContextBudgetError):return 'MODEL_CONTEXT_BUDGET'

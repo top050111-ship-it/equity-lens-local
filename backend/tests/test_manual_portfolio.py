@@ -155,3 +155,13 @@ class ManualPortfolioTests(unittest.TestCase):
         with patch.dict(os.environ,{'LLM_BACKEND':'openai','OPENAI_API_KEY':''}):
             self.assertEqual(self.post({'revision':saved['revision']}).status_code,409)
         self.assertFalse((self.directory/'manual'/saved['revision']/'holdings.json').is_file())
+
+    def test_missing_codex_executable_is_reported_before_scheduling(self):
+        saved = self.save()
+        with patch.dict(os.environ, {'LLM_BACKEND': 'codex', 'EQUITY_CODEX_EXECUTABLE': '/missing/codex'}), \
+             patch.object(server.threading, 'Thread') as thread:
+            response = self.post()
+        self.assertEqual(response.status_code, 409)
+        self.assertIn('EQUITY_CODEX_EXECUTABLE', response.json()['error'])
+        self.assertFalse((self.directory/'manual'/saved['revision']/'holdings.json').exists())
+        thread.assert_not_called()

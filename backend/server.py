@@ -19,9 +19,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 from broker import value_snapshot
 from common import load_env, now, write_private, output_lock
+from codex_provider import check_codex_ready
 from manual_portfolio import ManualInput, edit_values, read_manual, save_manual
 from agents import Report
 from holdings_cache import research_file, read_snapshot_file, HoldingsCacheError
+from model_runtime import ModelOutputError, ModelSettingsError
 
 ROOT = Path(__file__).resolve().parent
 load_env(ROOT / '.env')
@@ -115,6 +117,58 @@ def snapshot(raw):
     return result
 
 
+def _technical_analysis_list(raw):
+    """Expose symbol-keyed technical sections to clients as an array."""
+    _STATUS_MAP = {'ok': 'completed', 'insufficient_data': 'failed', 'missing': 'failed'}
+    _FRONTEND_STATUSES = {'completed', 'partial', 'failed'}
+
+    def _normalise(entry):
+        entry = dict(entry)
+        status = entry.get('status')
+        if isinstance(status, str):
+            if status in _STATUS_MAP:
+                entry['status'] = _STATUS_MAP[status]
+            elif status not in _FRONTEND_STATUSES:
+                del entry['status']
+        return entry
+
+    if isinstance(raw, dict):
+        if any(isinstance(v, dict) for v in raw.values()):
+            entries = []
+            for symbol in sorted(raw):
+                entry = raw[symbol]
+                if not isinstance(entry, dict):
+                    continue
+                if 'symbol' not in entry:
+                    entry = {'symbol': symbol, **entry}
+                entries.append(_normalise(entry))
+            return entries[:100]
+        return [_normalise(raw)] if raw else []
+    return [_normalise(entry) for entry in raw if isinstance(entry, dict)][:100]
+
+
+def _missing_item_strings(raw):
+    """Return main-report diagnostics as reason strings.
+
+    v2/v3 ``build_section_status`` writes dicts of the shape
+    ``{'section': ..., 'symbol'?: ..., 'reason': ...}``, but the frontend
+    diagnostics / report schemas expect ``string[]`` with no ``.catch``,
+    so raw dicts would fail whole-report parsing. Dicts become their
+    ``reason`` string; plain strings pass through; anything else is
+    dropped. Used for both the top-level and the diagnostics copies.
+    """
+    items = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, str):
+            items.append(item[:300])
+        elif (isinstance(item, dict) and isinstance(item.get('reason'), str)
+              and item.get('section') not in ('technical_analysis', 'price_history')):
+            symbol = item.get('symbol')
+            reason = f"{symbol}: {item['reason']}" if isinstance(symbol, str) and symbol else item['reason']
+            items.append(reason[:300])
+    return items
+
+
 def report(raw):
     if not isinstance(raw, dict):
         raise ValueError('analysis_status.json is not a report')
@@ -144,6 +198,14 @@ def report(raw):
         audit = stage.get('quality_audit')
         if isinstance(audit, list) and len(audit) <= 12:
             result[key]['quality_audit'] = audit
+        # v2/v3 per-stage diagnostics, passed through only when present;
+        # stages without them are unaffected.
+        if stage.get('section_status') in ('completed', 'partial', 'failed'):
+            result[key]['section_status'] = stage['section_status']
+        if isinstance(stage.get('reason'), str):
+            result[key]['reason'] = stage['reason'][:1000]
+        if isinstance(stage.get('missing_items'), list):
+            result[key]['missing_items'] = [item for item in stage['missing_items'] if isinstance(item, str)][:100]
     if result['complete'] and any(result[k]['status']!='ok' or not result[k]['report']['findings'] for k in ('portfolio','macro','synthesis')):
         raise ValueError('inconsistent completion')
     if isinstance(raw.get('research_v2'), dict):
@@ -160,7 +222,46 @@ def report(raw):
     if isinstance(raw.get('run_id'), str):
         result['run_id'] = raw['run_id'][:100]
     if isinstance(raw.get('diagnostics'),dict):
-        result['diagnostics']={k:raw['diagnostics'][k] for k in ('runtime','pipeline_error','model_calls') if k in raw['diagnostics']}
+        diag = {}
+        for k in ('runtime','pipeline_error','model_calls','section_status'):
+            if k in raw['diagnostics']:
+                diag[k] = raw['diagnostics'][k]
+        # v3 alignment fix: diagnostics.missing_items is written by
+        # build_section_status as dicts ({section, symbol?, reason}), but
+        # the frontend diagnostics schema expects string[] with no .catch,
+        # so dicts would fail whole-report parsing. Normalise to reason
+        # strings here, the same as the top-level missing_items below.
+        if isinstance(raw['diagnostics'].get('missing_items'), list):
+            diag['missing_items'] = _missing_item_strings(raw['diagnostics']['missing_items'])[:200]
+        result['diagnostics'] = diag
+    # v2/v3 diagnostics and technical analysis. Pass-through only: values
+    # are copied as stored, never recomputed. v2 research_runtime writes
+    # top-level section_status (dict of sections), partial_reasons (list of
+    # strings), diagnostics.section_status / diagnostics.missing_items, and
+    # technical_analysis (dict keyed by symbol, normalised above to a list).
+    # research_v2.section_status / research_v2.missing_items already survive
+    # via validate_deep_result, which returns a deep copy of the raw dict.
+    if isinstance(raw.get('section_status'), dict):
+        result['section_status'] = dict(raw['section_status'])
+    if isinstance(raw.get('partial_reasons'), list):
+        result['partial_reasons'] = [reason for reason in raw['partial_reasons'] if isinstance(reason, str)][:100]
+    if isinstance(raw.get('missing_items'), list):
+        result['missing_items'] = _missing_item_strings(raw['missing_items'])[:200]
+    if isinstance(raw.get('technical_analysis'), (dict, list)):
+        result['technical_analysis'] = _technical_analysis_list(raw['technical_analysis'])
+    # v3: top-level price_history_status (written by research_runtime as a
+    # dict keyed by symbol, values are summaries only — no price series).
+    # Passed through as a shallow copy of known summary fields, capped at
+    # 100 symbols. Note the frontend reportSchema does not yet declare this
+    # field, so it is stripped on parse (no breakage); it is preserved here
+    # for API readers and for a future frontend display.
+    if isinstance(raw.get('price_history_status'), dict):
+        _ph_fields = ('status', 'symbol', 'yahoo_symbol', 'data_points', 'as_of',
+                      'cached', 'attempts', 'reason', 'source')
+        result['price_history_status'] = {
+            symbol: {k: entry[k] for k in _ph_fields if k in entry}
+            for symbol, entry in list(raw['price_history_status'].items())[:100]
+            if isinstance(entry, dict)}
     return result
 
 
@@ -325,8 +426,11 @@ def run_job(current):
         if current.get('source') == 'manual':
             directory = DATA / 'manual' / current['revision']
             cmd += ['--holdings', str(directory/'holdings.json')]
-        result = subprocess.run(cmd + ['--output', str(directory)],
-                                cwd=ROOT, env=run_env, timeout=timeout)
+        try:
+            result = subprocess.run(cmd + ['--output', str(directory)],
+                                    cwd=ROOT, env=run_env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            result = None
         status = read_json(directory/'analysis_status.json')
         name = status.get('report')
         if not isinstance(name, str) or Path(name).name != name:
@@ -334,9 +438,9 @@ def run_job(current):
         state = report(read_json(directory/'reports'/Path(name).with_suffix('.json')))
         if state.get('run_id') != current['id']:
             raise ValueError('report belongs to a previous run')
-        current['status'] = 'complete' if result.returncode == 0 and state['complete'] else 'partial' if result.returncode == 0 else 'failed'
-        if result.returncode:
-            current['error'] = '분석 프로세스 실패. 터미널을 확인하세요.'
+        if result is None or result.returncode:
+            current['technical_error'] = '기술적 분석을 끝내지 못했습니다. 터미널을 확인하세요.'
+        current['status'] = 'complete' if state['complete'] else 'partial'
     except Exception as exc:
         current.update(status='failed', error='새 보고서 생성 실패 (' + type(exc).__name__ + '). 터미널과 진단 결과를 확인하세요.')
     finally:
@@ -360,8 +464,14 @@ def analyze(source: Literal['default','manual']='default', revision: str | None=
         required = ['LLM_MODEL'] + (['TOSS_CLIENT_ID', 'TOSS_CLIENT_SECRET'] if mode == 'live' else [])
         if not all(os.getenv(k) for k in required):
             fail('해당 모드의 인증정보와 LLM_MODEL을 설정하세요. cached 모드에는 토스 인증이 필요 없습니다.', 409)
-        if os.getenv('LLM_BACKEND', 'ollama') == 'openai' and not os.getenv('OPENAI_API_KEY'):
+        backend = os.getenv('LLM_BACKEND', 'ollama')
+        if backend == 'openai' and not os.getenv('OPENAI_API_KEY'):
             fail('backend/.env의 OPENAI_API_KEY를 설정하고 서버를 다시 시작하세요.', 409)
+        if backend == 'codex':
+            try:
+                check_codex_ready()
+            except (ModelSettingsError, ModelOutputError) as exc:
+                fail(str(exc), 409)
         if envelope:
             write_private(source_directory(source, envelope)/'holdings.json', envelope)
         elif mode == 'cached':

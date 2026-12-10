@@ -5,9 +5,12 @@ from __future__ import annotations
 import calendar
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 from pathlib import Path
+from threading import local
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -15,21 +18,107 @@ from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from defusedxml import ElementTree as ET
-from common import evidence, plain, now, stamp, age_seconds, decimal, freshness
+from common import evidence, plain, now, stamp, age_seconds, decimal, freshness, verified_ssl_context
 from broker import yahoo_symbol
 
+# Yahoo rejects the previous bare ``User-Agent: EquityLens/1.0`` far more
+# aggressively than a normal browser request (2026-12-11 run: every Yahoo
+# chart/RSS call failed, and a bare curl got HTTP 429 minutes later). The
+# headers below identify a browser, not a person; SEC/DART keep using
+# their own credentialled User-Agent in official_sources.py.
+_BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+# Cap for honouring a server-sent Retry-After on HTTP 429. The Yahoo
+# worker subprocess is bounded by EQUITY_YAHOO_TIMEOUT (default 30s), so
+# a single wait must stay well below that.
+_RATE_LIMIT_WAIT_CAP_SECONDS = 15.0
 
-def request(url, *, raw=False, timeout=25, attempts=3):
-    """Fetch JSON or raw bytes without depending on a missing common symbol."""
-    for attempt in range(max(1, attempts)):
+# Collectors run concurrently. The diagnostic belongs to the current request thread.
+_request_state = local()
+
+
+def request_error_label():
+    """Short label for this thread's last request failure."""
+    err = getattr(_request_state, 'error', None)
+    if not isinstance(err, dict):
+        return None
+    status = err.get("status")
+    kind = err.get("kind") or "request failed"
+    if isinstance(status, int) and status:
+        if status == 429:
+            return "HTTP 429 (rate limit)"
+        return "HTTP %d (%s)" % (status, kind)
+    return kind
+
+
+def _retry_after_seconds(exc):
+    """Seconds from a Retry-After header, capped, or None when unusable."""
+    try:
+        headers = getattr(exc, "headers", None)
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:
+        return None
+    try:
+        value = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    if value is None or value < 0:
+        return None
+    return min(value, _RATE_LIMIT_WAIT_CAP_SECONDS)
+
+
+def request(url, *, raw=False, timeout=25, attempts=3, sleep=None):
+    """Fetch JSON or raw bytes without depending on a missing common symbol.
+
+    HTTP 429/5xx are retried with backoff (Retry-After honoured, capped
+    at 15s); connection failures are retried once with a short pause.
+    Returns None on final failure and records the cause in
+    thread-local state (see request_error_label()). ``sleep`` is
+    injectable for tests; no URL is ever logged (FRED URLs carry an API
+    key in the query string).
+    """
+    _request_state.error = None
+    sleep_fn = sleep or time.sleep
+    total = max(1, attempts)
+    for attempt in range(1, total + 1):
         try:
-            req = Request(url, headers={'User-Agent': 'EquityLens/1.0'})
-            with urlopen(req, timeout=timeout) as response:
+            req = Request(url, headers=_BROWSER_HEADERS)
+            with urlopen(req, timeout=timeout, context=verified_ssl_context()) as response:
                 payload = response.read()
-            return payload if raw else json.loads(payload)
-        except (HTTPError, URLError, TimeoutError, OSError, ValueError):
-            if attempt + 1 == max(1, attempts):
-                return None
+            result = payload if raw else json.loads(payload)
+            _request_state.error = None
+            return result
+        except HTTPError as exc:
+            _request_state.error = {"status": exc.code, "kind": "HTTPError"}
+            if attempt < total and (exc.code == 429 or exc.code >= 500):
+                delay = _retry_after_seconds(exc)
+                if delay is None:
+                    delay = min(5.0 * (2 ** (attempt - 1)), _RATE_LIMIT_WAIT_CAP_SECONDS)
+                sleep_fn(delay)
+                continue
+            return None
+        except (URLError, TimeoutError, OSError) as exc:
+            proxy_status = re.fullmatch(r"Tunnel connection failed: (\d{3})(?: [^\n]*)?",
+                                        str(exc.reason)) if isinstance(exc, URLError) else None
+            if proxy_status:
+                status = int(proxy_status[1])
+                _request_state.error = {"status": status, "kind": "proxy tunnel"}
+                if status < 500:
+                    return None
+            else:
+                _request_state.error = {"status": None, "kind": type(exc).__name__}
+            if attempt < total:
+                sleep_fn(1.0)
+                continue
+            return None
+        except ValueError:
+            _request_state.error = {"status": None, "kind": "ValueError"}
+            return None
 
 
 def news_time(value):
@@ -89,7 +178,9 @@ def _yahoo_fetch(symbol, news_count=8, *, news_only=False):
     if not news_only:
         try:
             url = 'https://query1.finance.yahoo.com/v8/finance/chart/' + quote(symbol, safe='') + '?interval=1d&range=5d'
-            payload = request(url, timeout=8, attempts=1)
+            # attempts=2: one Retry-After-aware retry when Yahoo answers 429.
+            # A bare attempts=1 turned every rate limit into "ValueError".
+            payload = request(url, timeout=8, attempts=2)
             rows = ((payload or {}).get('chart') or {}).get('result') or []
             info = rows[0]['meta'] if rows else {}
             price, at = info.get('regularMarketPrice'), news_time(info.get('regularMarketTime'))
@@ -102,7 +193,7 @@ def _yahoo_fetch(symbol, news_count=8, *, news_only=False):
                 json.dumps(details, ensure_ascii=False), at, kind='quote', symbols=[symbol],
                 quality=freshness(at), content_scope='Yahoo 공개 chart 관측값; 실시간·제공 지속성 보장 없음'))
         except Exception as exc:
-            errors.append(f'{symbol}: Yahoo chart 시세 실패 ({type(exc).__name__})')
+            errors.append(f'{symbol}: Yahoo chart 시세 실패 ({request_error_label() or type(exc).__name__})')
     if news_count > 0:
         try:
             # RSS failure must not discard a quote already received.
@@ -112,7 +203,7 @@ def _yahoo_fetch(symbol, news_count=8, *, news_only=False):
                 item['symbols'] = [symbol]
             results.extend(items)
         except Exception as exc:
-            errors.append(f'{symbol}: Yahoo RSS 뉴스 실패 ({type(exc).__name__})')
+            errors.append(f'{symbol}: Yahoo RSS 뉴스 실패 ({request_error_label() or type(exc).__name__})')
     return results, errors
 
 
@@ -244,7 +335,7 @@ def portfolio_bundle(snapshot, config):
                 sources.extend(items)
                 warnings.extend(errs)
             except Exception as exc:
-                warnings.append(jobs[future][0] + ': 수집 실패 (' + type(exc).__name__ + ')')
+                warnings.append(jobs[future][0] + ': 수집 실패 (' + (request_error_label() or type(exc).__name__) + ')')
     from official_sources import collect_official
     official = collect_official(snapshot, config)
     sources.extend(official['sources'])
@@ -279,7 +370,7 @@ def macro_bundle(config):
                 else:
                     sources.extend(value)
             except Exception as exc:
-                warnings.append(name + ': 수집 실패 (' + type(exc).__name__ + ')')
+                warnings.append(name + ': 수집 실패 (' + (request_error_label() or type(exc).__name__) + ')')
     return dict(sources=filter_evidence(sources, config['news_lookback_hours']), warnings=warnings,
                 collected_at=now(), coverage='미국·유로존·한국·일본 공식 피드 및 글로벌 시장 지표. 모든 국가를 망라하지 않음.')
 
