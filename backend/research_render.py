@@ -3,6 +3,7 @@
 """Detailed Markdown output with financial tables, missing-topic checklist and audit trail."""
 from __future__ import annotations
 from common import decimal, now, write_private
+from datetime import date
 from financials import LABELS
 from deep_research import TOPIC_LABELS
 import json
@@ -20,6 +21,17 @@ def amount(value):
         if v==v.to_integral_value():return f'{v:,.0f}'
         return f'{v:,.2f}'
     except ValueError:return esc(value)
+
+
+def period_name(row):
+    labels = {'annual':'연간','quarter':'단일분기','instant':'기말 시점','ytd':'누적'}
+    if row.get('basis') == 'ytd' and row.get('start') and row.get('end'):
+        days = (date.fromisoformat(row['end'])-date.fromisoformat(row['start'])).days+1
+        if 150 <= days <= 205:
+            return '반기 누적'
+        if 240 <= days <= 300:
+            return '9개월 누적'
+    return labels.get(row.get('basis'),row.get('basis',''))
 
 
 def evidence_ref(eid):
@@ -79,7 +91,7 @@ def render_deep_report(result,snapshot):
                     esc(row['date']), esc(row['value']), esc(data.get('units')), evidence_ref(source['id'])]) + ' |')
         lines += ['', '### 근거 검토를 통과한 거시 해석', '']
     for f in result['macro']['report']['findings']:
-        lines+=['### '+esc(f['subject']),'',esc(f['claim']),'',
+        lines+=['### '+esc(f['subject']),'',esc(f['claim'].partition('\n조건부 해석: ')[2] or f['claim']),'',
             '- 반대 설명: '+esc(f['counterpoint']),'- 재검토 조건: '+esc(f['revisit_when']),
             '- 근거: '+', '.join(evidence_ref(e) for e in f['evidence_ids']),'']
     if not result['macro']['report']['findings']:lines+=['검토를 통과한 거시 논점 없음. 기업 분석과 구분해 보존합니다.','']
@@ -93,11 +105,23 @@ def render_deep_report(result,snapshot):
         lines += ['', '</details>', '']
     for c in deep['companies']:
         symbol=c['symbol']
+        is_fund = c.get('asset_type') == 'fund'
         lines+=['','## '+esc(symbol)+' · '+esc(by_symbol[symbol].get('name','')),'',
-                '분석 경로: '+esc(c['asset_type'])+' / 분야: '+esc(c['sector']),'',
-                '### 공식 재무수치','']
-        if not c.get('records'):lines+=['정규화 가능한 공식 재무자료가 없거나 기업 재무 적용 대상이 아닙니다.','']
+                ('ETF·펀드' if is_fund else '기업 주식')+' · '+esc(c['sector']),'']
+        if is_fund:
+            fund_docs = [s for s in result['sources'] if s['id'] in c.get('source_ids',[])
+                         and s.get('kind') in ('filing_excerpt','fund_document')]
+            lines+=['### 상품 자료','']
+            if fund_docs:
+                lines+=['| 공식 상품 자료 | 문서 기준일 | 근거 |','|---|---|---|']
+                for source in fund_docs:
+                    lines.append('| '+' | '.join((esc(source['title']),esc(source.get('document_date') or source.get('observed_at') or '미확인'),evidence_ref(source['id'])))+' |')
+            else:
+                lines+=['공식 상품 자료가 확보되지 않았습니다.']
         else:
+            lines+=['### 공식 재무수치','']
+        if not is_fund and not c.get('records'):lines+=['정규화 가능한 공식 재무자료가 없거나 기업 재무 적용 대상이 아닙니다.','']
+        elif not is_fund:
             lines+=['금액은 원 통화 기본단위. 단일분기·누적·연간·시점 값을 구분하며 통화 변환·연율화를 하지 않았습니다.','',
                 '| 계정 | 시작 | 종료 | 기간 유형 | 범위 | 값 | 단위 | 근거 |',
                 '|---|---|---|---|---|---:|---|---|']
@@ -105,46 +129,68 @@ def render_deep_report(result,snapshot):
             for r in sorted(c['records'],key=lambda r:(r['end'],r['start']),reverse=True):
                 latest.setdefault((r['metric'],r['basis'],r['unit'],r['scope']),r)
             for r in latest.values():
-                lines.append('| '+' | '.join([esc(LABELS.get(r['metric'],r['metric'])),esc(r['start'] or '시점'),r['end'],r['basis'],esc(r['scope']),amount(r['value']),r['unit'],evidence_ref(r['evidence_id'])])+' |')
-        lines+=['','### 코드로 계산한 지표','']
-        if c.get('metrics'):
+                lines.append('| '+' | '.join([esc(LABELS.get(r['metric'],r['metric'])),esc(r['start'] or '시점'),r['end'],esc(period_name(r)),esc(r['scope']),amount(r['value']),r['unit'],evidence_ref(r['evidence_id'])])+' |')
+        # Retain source material for qualitative analysis even when a model abstains.
+        # Never turn an issuer's plan or guidance into an achieved milestone.
+        if not is_fund:
+            already_used={eid for i in c['insights'] for eid in i['evidence_ids']}
+            excerpts=[s for s in result['sources'] if s.get('kind')=='filing_excerpt' and s.get('primary')
+                      and s['id'] in c.get('source_ids',[]) and s['id'] not in already_used and s.get('content')]
+            if excerpts:
+                lines+=['','### 공시·회사 발표 원문','']
+                for source in excerpts[:3]:
+                    original=source['content'].strip()
+                    excerpt=original[:520]+('…' if len(original)>520 else '')
+                    lines+=[esc(source['title'])+' · '+evidence_ref(source['id']),'','> '+esc(excerpt),'']
+            lines+=['','### 코드로 계산한 지표','']
+        if not is_fund and c.get('metrics'):
             lines+=['| 지표 | 기간 | 유형 | 값 | 단위 | 근거 |','|---|---|---|---:|---|---|']
             for r in c['metrics']:
-                lines.append('| '+' | '.join([esc(r['label']),esc((r['start']+' ~ ' if r['start'] else '')+r['end']),r['basis'],amount(r['value']),esc(r['unit']),evidence_ref(r['evidence_id'])])+' |')
-            lines+=['','FCF 참고치는 영업현금흐름에서 유형자산 취득 현금유출만 차감합니다. 회사가 발표한 FCF와 다를 수 있습니다. 금융업 해석에는 별도 검토가 필요합니다.']
-        else:lines+=['기간·통화·계정 조건이 맞는 계산 입력이 부족하거나 계산 적용 대상이 아닙니다.']
-        data_sources = [s for s in result['sources'] if symbol in s.get('symbols', []) and
-                        s.get('kind') in ('financial_summary', 'calculation')]
-        if data_sources:
-            lines += ['', '### 자료에서 코드로 정리한 관측', '',
-                      '아래는 수집값·계산값의 정리이며 AI 근거 검토를 통과한 해석으로 세지 않습니다.', '']
-            # Keep distinct latest-period facts accessible even when an LLM fails.
-            for choice in observation_choices(data_sources)[:8]:
-                lines.append('- ' + esc(choice['text']) + ' ' + evidence_ref(choice['evidence_id']))
+                lines.append('| '+' | '.join([esc(r['label']),esc((r['start']+' ~ ' if r['start'] else '')+r['end']),esc(period_name(r)),amount(r['value']),esc(r['unit']),evidence_ref(r['evidence_id'])])+' |')
+            if any('fcf' in r.get('name','').lower() for r in c['metrics']):
+                lines+=['','FCF 참고치는 영업현금흐름에서 유형자산 취득 현금유출만 차감합니다. 회사가 발표한 FCF와 다를 수 있습니다. 금융업 해석에는 별도 검토가 필요합니다.']
+        elif not is_fund:lines+=['기간·통화·계정 조건이 맞는 계산 입력이 부족하거나 계산 적용 대상이 아닙니다.']
         lines+=['','### 검토를 통과한 투자 논점','']
-        for i,item in enumerate(c['insights'],1):
-            lines+=['#### '+str(i)+'. '+esc(item['title']),'',
-                esc(TOPIC_LABELS[item['topic']])+' / '+esc(item['kind'])+' / 조건부 영향: '+esc(item['impact']),'',
-                '**관측 사실:** '+esc(item['observation']),'', '**해석:** '+esc(item['interpretation']),'',
-                '**전달 경로:** '+esc(item['mechanism']),'', '**시간축:** '+esc(item['horizon']),'',
-                '**반대 설명:** '+esc(item['countercase']),'', '**다음 확인 조건:** '+esc(item['monitor']),'',
-                '근거: '+', '.join(evidence_ref(e) for e in item['evidence_ids']),'']
+        structured = {s['id'] for s in result['sources'] if s.get('kind') in ('financial','financial_summary','calculation')}
+        for item in c['insights']:
+            refs = ', '.join(evidence_ref(e) for e in item['evidence_ids'])
+            lines+=['#### '+esc(item['title']),'']
+            if (c.get('records') or c.get('metrics')) and set(item['evidence_ids']) <= structured:
+                lines+=['재무 관측 · '+refs,'']
+            else:
+                lines+=['**관측 사실**  ',esc(item['observation'])+' '+refs,'']
+            prose = ' '.join(dict.fromkeys(esc(item[k]) for k in ('interpretation','mechanism') if item[k]))
+            lines+=['**'+('조건부 시나리오' if item['kind']=='scenario' else '해석')+'**  ',prose,'',
+                    '**영향 시점**  ',esc(item['horizon']),'',
+                    '**반대 설명**  ',esc(item['countercase']),'',
+                    '**다음 확인**  ',esc(item['monitor']),'']
         if not c['insights']:lines+=['검토 통과 논점 없음. 재무표가 있다는 이유만으로 해석을 채우지 않았습니다.','']
         lines+=['### 기업·거시 연결','']
         if c['macro_links']:
             lines+=['**조건부 시나리오:** 해당 기업의 노출·전달 조건이 성립할 때의 가능성입니다. 아래 영향이 실제 발생했다고 확인한 것은 아닙니다.','']
         for f in c['macro_links']:
-            lines+=[esc(f['claim']),'','- 반대 설명: '+esc(f['counterpoint']),'- 재검토: '+esc(f['revisit_when']),
-                    '- 근거: '+', '.join(evidence_ref(e) for e in f['evidence_ids']),'']
+            claim = f['claim']
+            if '기업 관측: ' in claim and '\n전달 경로: ' in claim:
+                facts,_,scenario = claim.partition('\n전달 경로: ')
+                parts = facts.split('\n거시 관측: ',1)
+                left = parts[0].partition('기업 관측: ')[2]
+                right = parts[1] if len(parts)>1 else ''
+                lines+=['| 확인된 종목 관측 | 확인된 거시 관측 |','|---|---|',
+                        '| '+esc(left)+' | '+esc(right)+' |','',
+                        '**조건부 전달 경로**  ',esc(scenario.replace('\n시간축: ',' · ')),'']
+            else:
+                lines+=[esc(claim),'']
+            lines+=['- 반대 설명 · '+esc(f['counterpoint']),'- 다음 확인 · '+esc(f['revisit_when']),
+                    '- 근거 · '+', '.join(evidence_ref(e) for e in f['evidence_ids']),'']
         if not c['macro_links']:lines+=['실제 연결을 뒷받침하는 검토 통과 논점 없음.','']
         for note in c.get('macro_warnings', []):
             lines += ['- ' + esc(note)]
         if c.get('macro_warnings'):lines.append('')
-        lines+=['### 누락 점검','', '| 검토 주제 | 상태 | 이유 |','|---|---|---|']
+        lines+=['<details><summary>누락 점검 및 분석 범위</summary>','','### 누락 점검','', '| 검토 주제 | 상태 | 이유 |','|---|---|---|']
         for row in c['coverage']:lines.append('| '+' | '.join(esc(row[k]) for k in ('label','status','reason'))+' |')
         b=c['source_budget']
         lines+=['',f"AI 입력 출처: {b['selected']}/{b['available']}개. 재무표와 전체 근거 목록은 별도 보존.",'',
-                *('- '+esc(w) for w in c['warnings'] if not re.match(r'^[FC]\d+ 제외:', w)),'', '<details><summary>논점별 근거 검토 기록</summary>','']
+                *('- '+esc(w) for w in c['warnings'] if not re.match(r'^[FC]\d+ 제외:', w)),'', '</details>','', '<details><summary>논점별 근거 검토 기록</summary>','']
         for a in c['quality_audit']:
             lines+=['- '+esc(a['item_id'])+' '+('통과' if a['accepted'] else '제외')+': '+esc(a['reason'])]
             for quote in a.get('quotes',[]):

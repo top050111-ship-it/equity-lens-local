@@ -12,10 +12,14 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlsplit
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
-from common import load_env, now, write_private
+from pydantic import ValidationError
+from broker import value_snapshot
+from common import load_env, now, write_private, output_lock
+from manual_portfolio import ManualInput, edit_values, read_manual, save_manual
 from agents import Report
 from holdings_cache import research_file, read_snapshot_file, HoldingsCacheError
 
@@ -166,35 +170,59 @@ def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'))
 
 
-def selected_report_file():
-    candidates=list((DATA/'reports').glob('*.json'))
+def selected_report_file(directory=None):
+    directory = DATA if directory is None else directory
+    candidates=list((directory/'reports').glob('*.json'))
     rfile=max(candidates,key=lambda p:p.stat().st_mtime_ns) if candidates else None
-    status=DATA/'analysis_status.json'
+    status=directory/'analysis_status.json'
     if status.exists():
         value=read_json(status)
         name=value.get('report') if isinstance(value,dict) else None
         if isinstance(name,str) and Path(name).name==name:
-            candidate=DATA/'reports'/Path(name).with_suffix('.json')
+            candidate=directory/'reports'/Path(name).with_suffix('.json')
             # An explicit commit pointer must not fall back to another run.
             if not candidate.exists():raise ValueError('committed report missing')
             rfile=candidate
-    imported=DATA/'imported_report.json'
+    imported=directory/'imported_report.json'
     if imported.exists() and (rfile is None or imported.stat().st_mtime>rfile.stat().st_mtime):
         rfile=imported
     return rfile
 
 
-def current_workspace():
-    sfile=DATA/'latest_portfolio.json'
+def manual_context():
     try:
-        rfile=selected_report_file()
+        return read_manual(DATA)
+    except (ValueError, OSError):
+        fail('수기 포트폴리오 저장 파일을 확인하세요.', 422)
+
+
+def source_directory(source, envelope):
+    if source == 'manual':
+        return DATA / 'manual' / (envelope['checksum'] if envelope else 'empty')
+    return DATA
+
+
+def current_workspace(source='default'):
+    envelope = manual_context() if source == 'manual' else None
+    directory = source_directory(source, envelope)
+    sfile=directory/'latest_portfolio.json'
+    try:
+        rfile=selected_report_file(directory)
         s=snapshot(read_json(sfile)) if sfile.exists() else None
+        if s is None and envelope:
+            s = snapshot(value_snapshot(envelope['snapshot']))
         r=report(read_json(rfile)) if rfile else None
     except (ValueError, KeyError, TypeError, AttributeError, OSError):
         fail('자료 형식을 확인하세요. 상태 파일 대신 reports 폴더의 보고서 JSON을 사용하세요.',422)
     times=[p.stat().st_mtime for p in (sfile,rfile) if p and p.exists()]
-    return dict(snapshot=s, report=r, updated_at=datetime.fromtimestamp(max(times)).astimezone().isoformat() if times else None,
-                heartbeat=now(), worker_status='local_server', has_token=False, job=job)
+    if envelope:
+        times.append(datetime.fromisoformat(envelope['snapshot']['as_of']).timestamp())
+    visible_job = job if job and job.get('source', 'default') == source else None
+    if visible_job and envelope and visible_job.get('revision') != envelope['checksum']:
+        visible_job = None
+    return dict(source=source, revision=envelope['checksum'] if envelope else None, snapshot=s,
+                report=r, updated_at=datetime.fromtimestamp(max(times)).astimezone().isoformat() if times else None,
+                heartbeat=now(), worker_status='local_server', has_token=False, job=visible_job)
 
 
 @api.get('/api/config')
@@ -208,16 +236,46 @@ def health():
 
 
 @api.get('/api/workspace')
-def workspace():
-    return current_workspace()
+def workspace(source: Literal['default','manual']='default'):
+    return current_workspace(source)
+
+
+@api.get('/api/portfolio/manual')
+def manual_form():
+    return edit_values(manual_context())
+
+
+@api.put('/api/portfolio/manual')
+async def update_manual(request: Request):
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > 80_000:
+            fail('보유 종목은 최대 100개까지 입력할 수 있습니다.', 413)
+    try:
+        form = ManualInput.model_validate_json(raw)
+    except ValidationError as exc:
+        error = exc.errors(include_input=False, include_url=False)[0]
+        field = '.'.join(map(str, error['loc']))
+        fail((field + ' · ' if field else '') + error['msg'].removeprefix('Value error, '), 422)
+    with job_lock:
+        try:
+            with output_lock(DATA/'manual'):
+                saved = save_manual(DATA, form, manual_context())
+        except FileExistsError as exc:
+            fail(str(exc), 409)
+        except ValueError:
+            fail('수기 포트폴리오가 저장 중입니다. 잠시 후 다시 시도하세요.', 409)
+    return edit_values(saved)
 
 
 @api.get('/api/report/markdown')
-def detailed_markdown():
-    try:rfile=selected_report_file()
+def detailed_markdown(source: Literal['default','manual']='default'):
+    directory = source_directory(source, manual_context() if source == 'manual' else None)
+    try:rfile=selected_report_file(directory)
     except (OSError,ValueError):fail('현재 보고서 저장본을 확인하세요.',409)
     if rfile is None:
-        legacy=DATA/'latest_report.md'
+        legacy=directory/'latest_report.md'
         if legacy.is_file():return FileResponse(legacy,media_type='text/markdown; charset=utf-8',filename='equity_lens_report.md')
         fail('생성된 Markdown 보고서가 없습니다.',404)
     if rfile.name=='imported_report.json':
@@ -262,13 +320,18 @@ def run_job(current):
         timeout = int(os.getenv('EQUITY_JOB_TIMEOUT', '7200'))
         if not 120 <= timeout <= 21600:
             raise ValueError('invalid job timeout')
-        result = subprocess.run([sys.executable, str(ROOT/'app.py'), mode, '--output', str(DATA)],
+        directory = DATA
+        cmd = [sys.executable, str(ROOT/'app.py'), mode]
+        if current.get('source') == 'manual':
+            directory = DATA / 'manual' / current['revision']
+            cmd += ['--holdings', str(directory/'holdings.json')]
+        result = subprocess.run(cmd + ['--output', str(directory)],
                                 cwd=ROOT, env=run_env, timeout=timeout)
-        status = read_json(DATA/'analysis_status.json')
+        status = read_json(directory/'analysis_status.json')
         name = status.get('report')
         if not isinstance(name, str) or Path(name).name != name:
             raise ValueError('no report created')
-        state = report(read_json(DATA/'reports'/Path(name).with_suffix('.json')))
+        state = report(read_json(directory/'reports'/Path(name).with_suffix('.json')))
         if state.get('run_id') != current['id']:
             raise ValueError('report belongs to a previous run')
         current['status'] = 'complete' if result.returncode == 0 and state['complete'] else 'partial' if result.returncode == 0 else 'failed'
@@ -281,30 +344,40 @@ def run_job(current):
 
 
 @api.post('/api/jobs', status_code=202)
-def analyze():
+def analyze(source: Literal['default','manual']='default', revision: str | None=None):
     global job
     with job_lock:
         if job and job['status'] == 'running':
             fail('이미 분석 중입니다.', 409)
-        mode = os.getenv('EQUITY_HOLDINGS_MODE', 'live')
+        envelope = manual_context() if source == 'manual' else None
+        if source == 'manual' and not envelope:
+            fail('먼저 보유 종목을 입력하고 저장하세요.', 409)
+        if envelope and revision is not None and revision != envelope['checksum']:
+            fail('포트폴리오가 변경됐습니다. 새로고침 후 분석하세요.', 409)
+        mode = 'cached' if envelope else os.getenv('EQUITY_HOLDINGS_MODE', 'live')
         if mode not in ('live', 'cached'):
             fail('EQUITY_HOLDINGS_MODE는 live 또는 cached여야 합니다.', 409)
         required = ['LLM_MODEL'] + (['TOSS_CLIENT_ID', 'TOSS_CLIENT_SECRET'] if mode == 'live' else [])
         if not all(os.getenv(k) for k in required):
             fail('해당 모드의 인증정보와 LLM_MODEL을 설정하세요. cached 모드에는 토스 인증이 필요 없습니다.', 409)
-        if mode == 'cached':
+        if os.getenv('LLM_BACKEND', 'ollama') == 'openai' and not os.getenv('OPENAI_API_KEY'):
+            fail('backend/.env의 OPENAI_API_KEY를 설정하고 서버를 다시 시작하세요.', 409)
+        if envelope:
+            write_private(source_directory(source, envelope)/'holdings.json', envelope)
+        elif mode == 'cached':
             try:
                 read_snapshot_file(research_file(DATA, os.getenv('EQUITY_RESEARCH_FILE')))
             except HoldingsCacheError:
                 fail('cached 모드에서 사용할 고정 보관본 또는 정상 캐시를 준비하세요.', 409)
-        job = dict(id=uuid.uuid4().hex, mode=mode, status='running', created_at=now(), updated_at=now(), error=None)
+        job = dict(id=uuid.uuid4().hex, mode=mode, source=source, revision=envelope['checksum'] if envelope else None,
+                   status='running', created_at=now(), updated_at=now(), error=None)
         threading.Thread(target=run_job, args=(job,), daemon=True).start()
         return job
 
 
 @api.get('/{path:path}')
 def ui(path:str):
-    if path in ('','dashboard','connect','project'):
+    if path in ('','dashboard','connect','project','portfolio/manual'):
         target=DIST/'index.html'
     elif path=='favicon.svg' or path.startswith('assets/'):
         target=(DIST/path).resolve()

@@ -24,7 +24,7 @@ def positive_snapshot(raw):
             raise ValueError('demo data is not a real portfolio')
         rows, symbols = [], set()
         allowed = ('symbol', 'name', 'market', 'currency', 'quantity', 'average_price',
-                   'price', 'price_at', 'price_source', 'price_url', 'broker_value')
+                   'price', 'price_at', 'price_source', 'price_url', 'broker_value', 'asset_type')
         for p in raw['positions']:
             if not isinstance(p, dict):
                 raise ValueError('position must be an object')
@@ -95,7 +95,11 @@ def snapshot_digest(snapshot):
 
 
 def research_snapshot(path, *, reason='저장 포트폴리오 연구 모드', checked_at=None):
-    result, _ = read_snapshot_file(path)
+    result, envelope = read_snapshot_file(path)
+    if envelope and envelope.get('version') == 2 and envelope['snapshot'].get('holdings_source') == 'manual':
+        result.update(holdings_source='manual', account_checked_at=None, broker_equity_value_krw=None,
+                      snapshot_warnings=['수기 입력 수량 기준. 공개 시세를 확보하면 평가가격과 환율을 갱신합니다.'])
+        return result
     original_time = result['as_of']
     age = max(0, age_seconds(original_time) or 0) / 86400
     result.update(holdings_source='research', account_checked_at=checked_at, fallback_reason=reason,

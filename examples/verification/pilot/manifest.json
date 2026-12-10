@@ -1,0 +1,23 @@
+{
+  "signature": "cfa10e369cf1031bdc769f1df2df645145fb2033ace867e4c7cacde7a5c8a641",
+  "bundle_sha256": "53052547d1b4522e787d0cce2d2c453ec3f24b59b6c6d1ce98ffbcb80e945a7f",
+  "selected_sha256": "83023d596b326ad02845c7ad63b8b9235faeaece2adb180eda9cb24e28020c38",
+  "symbols": [
+    "RKLB"
+  ],
+  "models": {
+    "ollama": "qwen3:4b",
+    "openai": "gpt-6.2-astra"
+  },
+  "settings": {
+    "OLLAMA_NUM_CTX": "16384",
+    "OLLAMA_NUM_PREDICT": "4800",
+    "OLLAMA_NUM_BATCH": "128",
+    "OLLAMA_TEMPERATURE": "0.7",
+    "OLLAMA_TOP_P": "0.8",
+    "OPENAI_MAX_OUTPUT_TOKENS": "32768",
+    "OPENAI_REASONING_EFFORT": "",
+    "OPENAI_PRICE_MODEL": "",
+    "OPENAI_STANDARD_PRICES": ""
+  }
+}

@@ -1,0 +1,86 @@
+{
+  "model": "qwen3:4b",
+  "complete": false,
+  "quality": {
+    "at": "2026-12-07T03:03:51.123878+00:00",
+    "structural_errors": [],
+    "companies": 1,
+    "verified_companies": 0,
+    "linked_companies": 0,
+    "reviewed_items": 5,
+    "accepted_items": 0,
+    "rejected_items": 5,
+    "company_coverage": [
+      {
+        "symbol": "RKLB",
+        "accepted_insights": 0,
+        "unmet_topics": [
+          "성장과 수요",
+          "수익성과 이익의 질",
+          "현금흐름과 투자지출",
+          "재무안정성",
+          "사업·경쟁·고객",
+          "자본배분과 희석",
+          "향후 확인할 이정표",
+          "하방 위험",
+          "가격과 가치평가"
+        ],
+        "ai_source_selection": {
+          "available": 10,
+          "selected": 6,
+          "omitted": 4,
+          "characters": 5440,
+          "character_limit": 15000,
+          "utf8_bytes": 5985,
+          "byte_limit": 13168
+        }
+      }
+    ],
+    "limits": [
+      "통과율은 정확도 점수가 아닙니다. 실제 의미·인과·중요도는 원문과 사람이 재검토해야 합니다.",
+      "이 진단은 JSON 구조·인용 구절 존재·주제 누락을 점검하며 투자 성과를 검증하지 않습니다."
+    ],
+    "observations": {
+      "numeric_or_subject_flags": 5,
+      "matched_quotes": 0,
+      "checked_quotes": 0,
+      "period_or_direction_flags": 2,
+      "causal_flags": 0,
+      "paragraphs": 0,
+      "duplicate_paragraphs": 0,
+      "longest_paragraph_characters": null,
+      "established_business_topics": {
+        "RKLB": []
+      }
+    }
+  },
+  "usage": {
+    "calls": 4,
+    "failed_calls": 0,
+    "input_tokens": 4232,
+    "output_tokens": 1046,
+    "cached_input_tokens": null,
+    "reasoning_tokens": null,
+    "cache_write_tokens": null,
+    "provider_cost_usd": "0",
+    "accounted_cost_usd": null,
+    "unpriced_calls": 0,
+    "reported_input_tokens": 4232,
+    "reported_output_tokens": 1046,
+    "calls_with_token_counts": 4,
+    "cost_basis": "local_provider_fee_only"
+  },
+  "issuer_inputs": {
+    "RKLB": [
+      "E06a795f2104a",
+      "E6f8534e52ebe",
+      "E248845aaab47",
+      "E0aacd34776aa",
+      "Ea7ade023b1c5",
+      "Eb7cb2c73d306"
+    ]
+  },
+  "macro_inputs": [
+    "E8641c607f960"
+  ]
+}

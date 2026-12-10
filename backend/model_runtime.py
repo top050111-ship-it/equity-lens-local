@@ -15,8 +15,10 @@ from pathlib import Path
 from typing import TypeVar
 from pydantic import BaseModel, ValidationError
 from common import now
+from model_usage import record_openai_usage
 
 Output = TypeVar('Output', bound=BaseModel)
+CLOUD_BACKENDS = ('openai', 'codex')
 
 
 def runtime_info():
@@ -76,6 +78,50 @@ def transport_schema(schema):
     return result
 
 
+def openai_schema(schema):
+    """Use a strict object grammar, enforcing application bounds after decoding."""
+    def visit(node):
+        if not isinstance(node,dict):
+            return node
+        result = {k:v for k,v in node.items() if k not in
+                  ('default','title','minLength','maxLength','pattern','format','minItems','maxItems')}
+        for key in ('properties','$defs'):
+            if key in result:
+                result[key] = {name:visit(child) for name,child in result[key].items()}
+        if 'items' in result:
+            result['items'] = visit(result['items'])
+        for key in ('anyOf','oneOf'):
+            if key in result:
+                result[key] = [visit(child) for child in result[key]]
+        if result.get('type') == 'object':
+            result.update(required=list(result.get('properties',{})), additionalProperties=False)
+        return result
+    return visit(schema)
+
+
+def openai_answer(response):
+    if not isinstance(response,dict):
+        raise ModelOutputError('MODEL_RESPONSE_INCOMPLETE','missing response')
+    status = response.get('status')
+    if status != 'completed':
+        reason = (response.get('incomplete_details') or {}).get('reason')
+        code = 'MODEL_OUTPUT_TRUNCATED' if reason == 'max_output_tokens' else (
+            'MODEL_RESPONSE_FAILED' if status == 'failed' else 'MODEL_RESPONSE_INCOMPLETE')
+        raise ModelOutputError(code,'model did not complete')
+    texts = []
+    for item in response.get('output') or []:
+        if not isinstance(item,dict) or item.get('type','message') != 'message' or item.get('role','assistant') != 'assistant':
+            continue
+        for part in item.get('content') or []:
+            if not isinstance(part,dict):
+                continue
+            if part.get('type') == 'refusal':
+                raise ModelOutputError('MODEL_REFUSAL','model declined the request')
+            if part.get('type') == 'output_text' and isinstance(part.get('text'),str):
+                texts.append(part['text'])
+    return ''.join(texts)
+
+
 def sampling_options(model_name, think):
     # Qwen3's model card explicitly warns against greedy decoding. Other models
     # retain conservative sampling. Overrides are validated, never silently capped.
@@ -100,6 +146,10 @@ def check_selections(value,schema):
         if '$ref' in node:
             name=node['$ref'].rsplit('/',1)[-1]
             node=schema.get('$defs',{}).get(name,{})
+        if isinstance(item,str) and not node.get('minLength',0) <= len(item) <= node.get('maxLength',len(item)):
+            raise ModelOutputError('MODEL_SELECTION_INVALID','invalid field length at '+path)
+        if isinstance(item,dict) and not set(node.get('required',[])) <= set(item):
+            raise ModelOutputError('MODEL_SCHEMA_INVALID','missing required field at '+path)
         if 'enum' in node and item not in node['enum']:
             raise ModelOutputError('MODEL_SELECTION_INVALID','invalid selection at '+path)
         if isinstance(item,list):
@@ -109,6 +159,73 @@ def check_selections(value,schema):
         elif isinstance(item,dict):
             for key,child in item.items():visit(child,node.get('properties',{}).get(key,{}),path+'/'+key)
     visit(value,schema,'')
+
+
+def codex_issuer_selections(draft, schema, event):
+    """Keep individually valid issuer candidates for the ordinary evidence review."""
+    items = draft['insights']
+    outer = schema['properties']['insights']
+    if len(items) > outer['maxItems'] or not items:
+        return draft  # Validate the envelope through the usual path below.
+    accepted, rejected = [], []
+    for index, item in enumerate(items):
+        try:
+            check_selections({'insights':[item]}, schema)
+        except ModelOutputError as exc:
+            if exc.code != 'MODEL_SELECTION_INVALID':
+                raise
+            rejected.append({'index':index,'reason':str(exc)})
+        else:
+            accepted.append(item)
+    if rejected:
+        event['rejected_model_items'] = rejected
+    if not accepted:
+        raise ModelOutputError('MODEL_SELECTION_INVALID', 'No issuer candidate satisfies the selection rules')
+    return {**draft, 'insights':accepted}
+
+
+def validated_review_output(raw, output_type, schema, wire, event):
+    """A malformed row must never stand in for an independent review of another item."""
+    expected = schema['$defs']['SpanDecision']['properties']['item_id']['enum']
+    rows = raw.get('decisions') if isinstance(raw, dict) else None
+    if not isinstance(rows, list) or set(raw) != {'decisions'} or len(rows) > 6:
+        raise ModelOutputError('MODEL_SCHEMA_INVALID', 'Invalid review response envelope')
+
+    by_id = {key: [] for key in expected}
+    rejected = []
+    for row in rows:
+        key = row.get('item_id') if isinstance(row, dict) else None
+        if not isinstance(key, str) or key not in by_id:
+            rejected.append({'reason': 'unexpected_item_id'})
+            continue
+        by_id[key].append(row)
+    # Enforce field constraints per row. The outer list is rebuilt from trusted IDs.
+    row_schema = {
+        '$defs':schema['$defs'],
+        'properties':{'decisions':{'type':'array','items':{'$ref':'#/$defs/SpanDecision'}}},
+    }
+    validated = []
+    for key, candidates in by_id.items():
+        if len(candidates) != 1:
+            reason = 'missing_decision' if not candidates else 'duplicate_item_id'
+        else:
+            one = {'decisions':candidates}
+            try:
+                output_type.model_validate(one, strict=True)
+                check_selections(one, row_schema)
+            except (ValidationError, ModelOutputError) as exc:
+                reason = safe_code(exc)
+            else:
+                validated.append(candidates[0])
+                continue
+        rejected.append({'item_id':key,'reason':reason})
+        validated.append(dict(item_id=key,supported=False,portfolio_linked=False,duplicate_of='',
+                              reason='원문 검토 응답 미확인 ['+reason+']',span_ids=[]))
+    if rejected:
+        event['rejected_review_decisions'] = rejected
+    normalized = {'decisions':validated}
+    check_selections(normalized,wire)
+    return output_type.model_validate(normalized)
 
 
 def generate(model, system, payload, output_type: type[Output], role, request_fn, schema_override=None) -> Output:
@@ -123,19 +240,31 @@ def generate(model, system, payload, output_type: type[Output], role, request_fn
         if len(serialized)>180_000:raise ContextBudgetError('Evidence bundle exceeds context budget')
         schema=schema_override or output_type.model_json_schema()
         if model.backend=='openai':
-            response=request_fn(role,'https://api.openai.com/v1/responses',timeout=180,attempts=1,
-                headers={'Authorization':'Bearer '+os.environ['OPENAI_API_KEY']},
-                body={'model':model.model,'store':False,'instructions':system,'input':serialized,'max_output_tokens':8000,
-                      'text':{'format':{'type':'json_schema','name':'research_report','strict':True,'schema':schema}}})
+            max_output = bounded_int('OPENAI_MAX_OUTPUT_TOKENS', 32768, 16, 128000)
+            timeout = bounded_int('OPENAI_TIMEOUT', 600, 10, 3600)
+            wire = openai_schema(schema)
+            body = dict(model=model.model, store=False, instructions=system, input=serialized,
+                        max_output_tokens=max_output, service_tier='default',
+                        text={'format':{'type':'json_schema','name':output_type.__name__,'strict':True,'schema':wire}})
+            effort = os.getenv('OPENAI_REASONING_EFFORT','').strip()
+            if effort:
+                body['reasoning'] = {'effort':effort}
+            event['settings'] = dict(max_output_tokens=max_output,timeout=timeout,reasoning_effort=effort or None)
+            response = request_fn(role,'https://api.openai.com/v1/responses',timeout=timeout,attempts=1,capture_error=True,
+                                  headers={'Authorization':'Bearer '+os.environ['OPENAI_API_KEY']},body=body)
             if isinstance(response,dict):
-                rows=response.get('output')
-                rows=rows if isinstance(rows,list) else []
-                output=''.join(part['text'] for item in rows if isinstance(item,dict)
-                    for part in (item.get('content') or []) if isinstance(part,dict)
-                    and part.get('type')=='output_text' and isinstance(part.get('text'),str))
-                event['response_status']=response.get('status')
-            if not isinstance(response,dict) or response.get('status')!='completed':
-                raise ModelOutputError('MODEL_RESPONSE_INCOMPLETE','model did not complete')
+                event['response_status'] = response.get('status')
+                event['incomplete_reason'] = (response.get('incomplete_details') or {}).get('reason')
+                record_openai_usage(event,response)
+            output = openai_answer(response)
+
+        elif model.backend == 'codex':
+            from codex_provider import run_codex
+            timeout = bounded_int('EQUITY_CODEX_TIMEOUT', 480, 10, 3600)
+            wire = openai_schema(schema)
+            event['settings'] = {'timeout': timeout, 'auth': 'chatgpt'}
+            output = run_codex(model.model, system, serialized, wire, timeout, event)
+
         else:
             num_predict=bounded_int('OLLAMA_NUM_PREDICT',4800,512,16384)
             num_ctx=bounded_int('OLLAMA_NUM_CTX',16384,4096,131072)
@@ -168,14 +297,31 @@ def generate(model, system, payload, output_type: type[Output], role, request_fn
                 raise ModelOutputError('MODEL_RESPONSE_INCOMPLETE','local model did not complete')
         if not isinstance(output,str) or not output.strip():
             raise ModelOutputError('MODEL_EMPTY_OUTPUT','model returned no answer text')
+        if (model.backend == 'codex' and role.endswith('_review') and schema_override
+                and 'SpanDecision' in schema.get('$defs',{})):
+            try:
+                raw_review = json.loads(output)
+            except ValueError:
+                raise ModelOutputError('MODEL_SCHEMA_INVALID', 'Could not decode review JSON') from None
+            parsed = validated_review_output(raw_review,output_type,schema,wire,event)
+            event['status']='validated'
+            return parsed
+
         parsed=output_type.model_validate_json(output)
+        if model.backend in CLOUD_BACKENDS:
+            raw = json.loads(output)
+            if model.backend == 'codex' and role == 'issuer_research' and schema_override and 'insights' in schema['properties']:
+                raw = codex_issuer_selections(raw, schema, event)
+                if event.get('rejected_model_items'):
+                    parsed = output_type.model_validate(raw)
+            check_selections(raw,wire)
         check_selections(parsed.model_dump(mode='json'),schema)
         event['status']='validated'
         return parsed
     except BaseException as exc:
         event.update(status='cancelled' if isinstance(exc,KeyboardInterrupt) else 'failed',error_code=safe_code(exc))
         if isinstance(exc,ModelSettingsError):event['configuration_error']=str(exc)
-        if isinstance(getattr(exc,'detail',None),str):event['local_server_error']=exc.detail
+        if isinstance(getattr(exc,'detail',None),str):event['provider_error' if model.backend=='openai' else 'local_server_error']=exc.detail
         if isinstance(exc,ValidationError):
             event['validation_errors']=[{'path':list(e['loc']),'type':e['type']} for e in exc.errors(include_input=False,include_url=False)[:12]]
         raise

@@ -1,8 +1,74 @@
-# Equity Lens v1.5.0 — 공시 기반 종목별 심층 리서치
+# Equity Lens v1.6.0
 
-개인 포트폴리오와 공개자료를 수집하고, 기업 분석·독립 거시 분석·기업–거시 연결을 생성하는 로컬 투자 리서치 보조 도구입니다. Python·FastAPI 백엔드와 React·TypeScript 대시보드, Ollama 기반 로컬 추론을 사용합니다.
+한국·미국 주식과 ETF로 포트폴리오를 구성하고 공시·시세·거시 자료를 함께 읽는 개인 리서치 도구입니다. 보유 종목을 직접 입력하거나 기존 토스·저장 포트폴리오를 연결할 수 있습니다. 모델은 Ollama와 OpenAI Responses API 중에서 선택합니다.
 
-보고서에서는 수집한 관측, 코드로 계산한 지표, 모델의 해석을 구분합니다. 자동 매매나 투자 판단의 정확성을 보장하는 시스템은 아닙니다.
+## 처음 실행하기
+
+압축을 해제한 뒤 `backend`와 `frontend`가 보이는 폴더에서 터미널을 열고 실행하세요. ZIP에 빌드한 화면이 들어 있어 처음 사용할 때는 Python만 설치하면 됩니다. macOS와 Linux에서 실행합니다.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r backend/requirements.txt
+test -f backend/.env || cp backend/env.example backend/.env
+python backend/server.py
+```
+
+서버를 켜 둔 상태에서 [포트폴리오 직접 입력](http://127.0.0.1:8000/portfolio/manual)을 여세요.
+
+1. 거래소, 종목 코드, 보유 수량, 주당 평가가격을 입력합니다. 미국 종목은 달러, 국내 종목은 원화로 입력합니다. 미국 종목이 하나라도 있으면 1달러당 원화 환율도 필요합니다.
+2. ETF는 자산 유형에서 **ETF·펀드**를 선택하세요. **설정에 따름**은 프로그램의 상품 목록과 종목 설정을 사용합니다. 종목명과 가격 기준 시각은 선택 사항입니다.
+3. **저장하고 포트폴리오 보기**를 누르면 원화 평가액과 비중이 표시됩니다. **ANALYZE · 분석 요청**을 누르면 저장한 종목과 공개 자료로 보고서를 작성합니다. 수기 입력과 분석에는 증권사 계좌가 필요 없습니다. [수기 포트폴리오 대시보드](http://127.0.0.1:8000/dashboard?source=manual)
+4. 다음 실행부터는 같은 폴더에서 `source .venv/bin/activate`와 `python backend/server.py`만 실행하세요. 입력한 종목과 결과는 서버를 껐다 켜도 남습니다.
+
+실행 시 공개 시세와 환율을 갱신합니다. 조회가 실패하면 해당 입력값과 기준 시각을 유지합니다. 수량과 입력값은 `backend/data/manual/portfolio.json`에, 보고서는 해당 저장본의 식별자로 구분한 하위 폴더에 보관합니다. `EQUITY_DATA_DIR`를 지정하면 그 폴더를 사용합니다. 보유 종목을 수정하면 새 내역에 맞춰 분석을 요청할 수 있습니다. 기존 계좌·저장 포트폴리오는 대시보드의 **계좌·저장 자료**에서 열 수 있습니다.
+
+## 로컬과 OpenAI 보고서 전환
+
+`backend/.env`에서 예제에 이미 있는 키의 값을 수정한 뒤 서버를 다시 시작합니다. 일상 분석의 기본값은 `LLM_BACKEND=ollama`, `LLM_MODEL=qwen3:4b`입니다. Ollama 앱을 실행하고 `ollama pull qwen3:4b`로 모델을 한 번 내려받으면 됩니다.
+
+OpenAI로 일반 보고서를 만들 때는 다음처럼 설정하세요. 키는 자신의 컴퓨터에 있는 파일에 입력합니다. 모델 이름은 계정에서 사용할 수 있는 Responses API 및 구조화 출력 지원 모델로 바꿀 수 있습니다.
+
+```dotenv
+LLM_BACKEND=openai
+LLM_MODEL=gpt-6.2-astra
+OPENAI_API_KEY=
+OPENAI_MAX_OUTPUT_TOKENS=32768
+OPENAI_REASONING_EFFORT=high
+```
+
+추론 강도 지정이 필요 없는 모델은 `OPENAI_REASONING_EFFORT`를 비워 두세요. 로컬과 클라우드는 같은 재무·출처 검사를 거칩니다. 일반 클라우드 보고서는 종목당 최대 60개 출처와 58,000자 예산에서 최대 다섯 논점을 살피며 사업부, 경쟁 근거, 촉매의 선행 조건, 대안 설명과 다음 확인 사항을 요청합니다. 모델로 보내는 보유 자료는 종목·시장·비중과 가격 품질 등으로 제한합니다. 계좌번호·보유 수량·평가금액은 입력에서 제외합니다. 공개자료 수집에 필요한 SEC 연락처, DART·FRED 설정은 아래 2절에 있습니다.
+
+## 같은 자료로 모델 비교하기
+
+첫 비교용으로 **2025년 11월 10일 기준 로켓랩(RKLB)**의 분기·9개월 누적 매출, 사업부 공시, 뉴트론 시험 조건과 미국 10년물 국채금리 관측을 담았습니다. 보고서에 표시되는 실행 시각과 자료 기준일을 구별하세요. 실제 계좌 정보가 들어 있지 않습니다. [고정 입력](examples/rklb_pilot.json) · [동봉한 실측 및 평가표](examples/verification/pilot/comparison.md) · [검증 기록](docs/VALIDATION.md)
+
+평소에 쓰는 `LLM_BACKEND=ollama`, `LLM_MODEL=qwen3:4b` 설정을 유지하고 `backend/.env`의 `OPENAI_API_KEY`에 개인 키를 넣으세요. 동봉한 실측에서 이어갈 때는 `COMPARE_OPENAI_MODEL=gpt-6.2-astra`, `OPENAI_MAX_OUTPUT_TOKENS=32768`, `OPENAI_REASONING_EFFORT=`를 사용합니다. 비교용 입력·모델 설정이 바뀌면 새로운 결과 폴더에서 두 모델을 실행합니다.
+
+```bash
+python backend/compare_models.py run --only openai --output examples/verification
+```
+
+각 모델의 `report.md`와 `report.json`에는 결과와 사용한 근거가, `calls.jsonl`에는 실패와 보정 시도를 포함한 실제 응답 사용량이 있습니다. `pilot/comparison.md`에서 입력·출력·캐시·추론 토큰, 비용과 검토 통계를 비교하세요. 추론 토큰은 출력에 포함하며, 요금은 각 응답의 사용량에 모델 표준 단가를 적용한 추정액입니다. 로컬의 0달러는 제공자 요금입니다. Ollama가 별도로 전달하지 않는 세부 토큰, 미호출 모델, 자동 단가가 없는 모델은 미측정으로 표시합니다. 사용자 단가 설정은 `backend/env.example`에 있습니다.
+
+양쪽 원문을 대조하고 `pilot/review.json`의 사실, 인용, 기간, 인과관계, 가독성에 0~2점과 근거를 기록하세요. 같은 명령을 다시 실행하면 저장한 결과와 평가를 읽어 판정을 갱신합니다. `partial`은 분석 또는 검토 단계의 일부가 보류되었음을 뜻하며 종료 코드는 2입니다. 완료된 모델 호출을 재실행하려면 새 출력 폴더를 지정하세요. 실행 중 중단된 유료 호출은 기록을 보존하므로 같은 폴더에서 자동으로 다시 과금되지 않습니다.
+
+본인의 6종목으로 확대할 때는 한 번 수집한 전체 자료에서 첫 종목을 먼저 평가합니다. 아래 명령의 `RKLB`는 보유한 종목 코드로 바꾸세요. 자료를 직접 입력하고 저장한 경우의 예시입니다.
+
+```bash
+python backend/compare_models.py prepare --holdings backend/data/manual/portfolio.json --output backend/data/comparison-input.json
+python backend/compare_models.py run --bundle backend/data/comparison-input.json --symbol RKLB --output backend/data/my-comparison
+# 양쪽 보고서 대조 후 backend/data/my-comparison/pilot/review.json 편집
+python backend/compare_models.py run --bundle backend/data/comparison-input.json --symbol RKLB --six --output backend/data/my-comparison
+```
+
+같은 번들에 6종목이 있고, 첫 종목의 양쪽 실행·사용량과 API 비용이 기록되어야 합니다. 기업·거시 입력 출처가 같고 API 결과가 완료되어야 하며, 핵심 네 항목이 악화되지 않고 다섯 항목의 총점이 향상되어야 확대됩니다. 비교 실행에서는 양쪽이 읽는 원자료와 판단 기준을 고정합니다. 일반 클라우드 보고서에서는 클라우드용 문맥 예산을 사용합니다.
+
+## 보고서 읽기
+
+재무표에서 기간 시작·종료, 분기·반기 누적·9개월 누적·연간·기말 시점, 단위, 연결 범위를 확인하세요. 기업의 사업·경쟁·촉매 설명은 인용한 본문에 연결합니다. ETF는 확인한 공식 상품 문서를 표시합니다. 종합 보고서는 확인된 기업 노출과 거시 관측을 먼저 두고, 두 근거가 뒷받침하는 조건부 경로와 반대 설명을 제시합니다. 원문 대조에서 보류된 논점은 검토 기록에서 확인할 수 있습니다. 원시 자료의 날짜와 버전을 유지하므로 새 공시를 반영하려면 다시 수집하세요.
+
+수기 입력 항목은 오픈소스 Ghostfolio의 종목·수량·통화·단가 구성을 참고하고 Equity Lens의 스냅숏에 맞춰 구현했습니다. [Ghostfolio 입력 처리](https://github.com/ghostfolio/ghostfolio/blob/main/apps/client/src/app/services/import-activities.service.ts) · [OpenAI 구조화 출력](https://developers.openai.com/api/docs/guides/structured-outputs) · [모델 단가](https://developers.openai.com/api/docs/pricing)
 
 ## v1.5.0 변경 사항
 
@@ -19,7 +85,7 @@ v1.4.0에서 추가한 저장 포트폴리오 분석·고정 보관·근거 검�
 | 진단 | 모델 호출 상태·토큰 사용량·검토 탈락·자료 생략·주제 누락 기록 |
 | 화면 | 기존 요약 계약과 상세 메타데이터 보존, 공개용 재빌드의 시연 전용 설정 보완 |
 
-### 검증한 범위
+### v1.5.0 당시 검증 범위
 
 - 백엔드 회귀 테스트 **280개** 통과. v1.4.0에 기록된 83개에서 검증 범위를 확대했습니다.
 - 프런트엔드 타입 검사, 데이터 계약 테스트 **5개**, 로컬·공개용 빌드 통과.
@@ -29,13 +95,13 @@ v1.4.0에서 추가한 저장 포트폴리오 분석·고정 보관·근거 검�
 
 ## 구조
 
-1. 저장 포트폴리오 또는 토스 계좌에서 보유 내역을 확보합니다.
+1. 직접 입력한 포트폴리오, 저장 파일 또는 토스 계좌에서 보유 내역을 확보합니다.
 2. 시세·뉴스·거시 지표와 DART·SEC 공식자료를 수집합니다.
 3. 재무수치 정규화와 비교 가능한 기간의 지표 계산을 수행합니다.
 4. 보유 내역을 입력받지 않는 독립 거시 분석과 종목별 기업 분석을 실행합니다.
 5. 기업·거시 근거를 연결하고, 검토 결과와 누락 항목을 Markdown·JSON에 저장합니다.
 
-같은 모델이 생성과 별도 검토를 수행할 수 있습니다. 원문 구절이 존재한다는 사실과 해석의 정확성은 구분해야 합니다.
+같은 모델이 생성과 별도 검토를 수행할 수 있습니다. 원문에 해당 구절이 있어도 주장 전체가 그 구절에서 도출되는지 별도로 검토해야 합니다.
 
 ## 1. 실행 환경과 설치
 
@@ -57,7 +123,7 @@ python3 -m pip install -r backend/requirements.txt -r backend/requirements-dev.t
 `.env`가 없는 새 설치에서만 예제 파일을 복사합니다. 기존 인증정보 파일을 덮어쓰지 마세요.
 
 ```bash
-cp backend/env.example backend/.env
+test -f backend/.env || cp backend/env.example backend/.env
 ```
 
 ## 2. 모델·수집 설정
@@ -199,9 +265,9 @@ APP_MODE=local EQUITY_DATA_DIR="$PWD/data" python3 backend/server.py
 - [데이터 연결](http://127.0.0.1:8000/connect): 경로 안내와 JSON 가져오기.
 - [시연 첫 화면](http://127.0.0.1:8000/): 가상 데이터 시연.
 
-서버 실행만으로 분석이 시작되지는 않습니다. 대시보드는 저장 결과를 주기적으로 읽습니다. CLI 분석 중에는 화면에서 추가 분석을 요청하지 마세요. 화면의 ANALYZE 모드는 `EQUITY_HOLDINGS_MODE`와 저장 파일 설정을 확인합니다.
+서버 실행만으로 분석이 시작되지는 않습니다. 대시보드는 저장 결과를 주기적으로 읽습니다. CLI 분석 중에는 화면에서 추가 분석을 요청하지 마세요. 계좌·저장 자료 화면의 ANALYZE는 `EQUITY_HOLDINGS_MODE`를 따릅니다. 수기 화면의 ANALYZE는 방금 저장한 보유 내역을 사용합니다.
 
-React 화면은 기존 `portfolio`, `macro`, `synthesis` 요약을 표시하고 상세 `research_v2` 메타데이터를 보존합니다. 재무표·모든 상세 논점과 검토 기록은 Markdown·JSON에서 확인합니다. 실제 보고서의 Markdown 다운로드는 `/api/report/markdown`을 사용합니다.
+React 화면은 기존 `portfolio`, `macro`, `synthesis` 요약을 표시하고 상세 `research_v2` 메타데이터를 보존합니다. 기업 탭에서도 재무표와 출처를 열 수 있습니다. 모든 상세 논점과 검토 기록은 Markdown·JSON에서 확인합니다. 실제 보고서의 Markdown 다운로드는 `/api/report/markdown`을 사용합니다.
 
 공개 시연용으로 다시 빌드할 때는 다음 명령을 사용합니다.
 
@@ -251,12 +317,14 @@ cd ..
 - 저장 포트폴리오는 저장 수량 기준 연구 모드입니다. 과거 시점에 알 수 있었던 정보만 사용하는 백테스트가 아닙니다.
 - 기술적 분석 에이전트, 검증된 컨센서스·목표주가·자동 매매·개인 투자 가설 추적은 이번 구현 범위에 포함하지 않습니다.
 
-후속 개선은 의미·인과 검증, 기업·펀드 유형 일치, 기간 표현, 사업·경쟁·촉매·가치평가의 근거와 분석 깊이에 집중합니다.
+다음 실측 과제는 같은 근거 자료로 생성한 두 모델의 보고서를 대조해 부족한 주제와 검토 누락을 찾는 것입니다.
 
 ## 주요 파일
 
 | 파일 | 역할 |
 |---|---|
+| `backend/manual_portfolio.py` | 수기 보유 내역 입력·검증·저장 |
+| `backend/compare_models.py`, `backend/model_usage.py` | 고정 입력 비교와 토큰·비용 집계 |
 | `backend/official_sources.py` | SEC·DART, 발행회사 매핑·캐시·본문 발췌 |
 | `backend/financials.py` | 재무 정규화·기간 비교·계산·입력 연결 |
 | `backend/deep_research.py` | 종목별 분석·검토·거시 연결·누락 점검 |

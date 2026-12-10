@@ -137,7 +137,14 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
                 if capture_error:
                     try:
                         problem=json.loads(exc.read(4096))
-                        if isinstance(problem,dict) and isinstance(problem.get('error'),str):detail=problem['error'][:2000]
+                        if isinstance(problem,dict):
+                            error = problem.get('error')
+                            if isinstance(error,str):
+                                detail = error[:2000]
+                            elif isinstance(error,dict):
+                                fields = [error.get(k) for k in ('code','param')]
+                                detail = ' / '.join(v for v in fields if isinstance(v,str) and
+                                                    re.fullmatch(r'[A-Za-z0-9_.\[\]-]{1,100}',v)) or None
                     except (OSError,ValueError,TypeError):pass
                 raise NetworkError(exc.code,detail=detail) from None
         except (URLError, TimeoutError, OSError) as exc:

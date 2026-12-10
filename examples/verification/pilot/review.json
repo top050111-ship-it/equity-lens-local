@@ -1,0 +1,55 @@
+{
+  "signature": "cfa10e369cf1031bdc769f1df2df645145fb2033ace867e4c7cacde7a5c8a641",
+  "scale": "0 오류·누락, 1 일부 충족, 2 충족. 각 항목에 출처 ID와 판정 근거를 적습니다.",
+  "rubric": {
+    "facts": "사실의 주체·수치·부호를 원자료와 대조한다. 기업과 ETF를 구분한다.",
+    "citations": "각 핵심 주장 전체를 연결한 원문 구절이 뒷받침하는지 확인한다.",
+    "periods": "단일분기·누적·연간·시점, 전년·전분기 비교 기준이 맞는지 확인한다.",
+    "causality": "관측과 조건부 경로를 구분하고 대안 설명과 재검토 조건을 검증한다.",
+    "readability": "표와 해석을 나누고 사업·촉매의 의미를 반복 없이 읽을 수 있는지 확인한다."
+  },
+  "ollama": {
+    "facts": {
+      "score": 1,
+      "evidence_note": "Ec6cce09aceb7 · E919be587213d. SEC 원문의 연결 매출을 표에서 확인했다. 근거가 부족한 사업 해석은 빠졌다."
+    },
+    "citations": {
+      "score": 0,
+      "evidence_note": "Ec6cce09aceb7 · E919be587213d · Eb7cb2c73d306. 관측·자료 출처는 맞으나 의미 검토를 통과한 해석이 없어 핵심 주장과 근거 수준의 비교 자료가 부족하다."
+    },
+    "periods": {
+      "score": 2,
+      "evidence_note": "Ec6cce09aceb7 · E919be587213d · E8641c607f960. 분기·9개월 누적을 각각 표시했다. 관측 횟수에서 달력상 일수를 추정한 문장을 제외했다."
+    },
+    "causality": {
+      "score": 0,
+      "evidence_note": "Eb7cb2c73d306 · E8641c607f960. 자격시험과 첫 발사의 선후를 뒤집은 문장을 제외했고, 확인 가능한 기업·거시 연결은 결과에 없다."
+    },
+    "readability": {
+      "score": 1,
+      "evidence_note": "Ec6cce09aceb7 · E919be587213d · E0aacd34776aa. 금리와 매출이 읽기 쉬운 표로 제시됐으나 검토를 통과한 사업 해석을 읽을 수 없다."
+    }
+  },
+  "openai": {
+    "facts": {
+      "score": null,
+      "evidence_note": ""
+    },
+    "citations": {
+      "score": null,
+      "evidence_note": ""
+    },
+    "periods": {
+      "score": null,
+      "evidence_note": ""
+    },
+    "causality": {
+      "score": null,
+      "evidence_note": ""
+    },
+    "readability": {
+      "score": null,
+      "evidence_note": ""
+    }
+  }
+}

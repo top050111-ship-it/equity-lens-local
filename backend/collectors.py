@@ -223,12 +223,14 @@ def portfolio_bundle(snapshot, config):
     jobs = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         for p in snapshot['positions']:
-            provider = 'Yahoo Finance' if p.get('price_source', '').startswith('Yahoo') else 'Toss Securities · 관측 시각 기준'
-            source_url = p.get('price_url') or ('https://openapi.tossinvest.com/api/v1/prices?symbols=' + quote(p['symbol']))
-            sources.append(evidence(provider, p['symbol'] + ' 시세', source_url,
-                                    f"{p['price']} {p['currency']}; {p['price_source']}",
-                                    p.get('price_at'), kind='quote', symbols=[p['symbol']],
-                                    quality=p['price_quality']))
+            # A manually keyed price is a valuation input, not a broker observation.
+            if p.get('price_source') != '사용자 입력':
+                provider = 'Yahoo Finance' if p.get('price_source', '').startswith('Yahoo') else 'Toss Securities · 관측 시각 기준'
+                source_url = p.get('price_url') or ('https://openapi.tossinvest.com/api/v1/prices?symbols=' + quote(p['symbol']))
+                sources.append(evidence(provider, p['symbol'] + ' 시세', source_url,
+                                        f"{p['price']} {p['currency']}; {p['price_source']}",
+                                        p.get('price_at'), kind='quote', symbols=[p['symbol']],
+                                        quality=p['price_quality']))
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
                 jobs[pool.submit(yahoo, symbol)] = (symbol, p['symbol'])
