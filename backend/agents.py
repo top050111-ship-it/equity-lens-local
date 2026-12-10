@@ -52,11 +52,13 @@ except ImportError:
 request = getattr(common, 'request')
 now = getattr(common, 'now')
 
-from model_runtime import CLOUD_BACKENDS, ContextBudgetError, ModelOutputError, ModelSettingsError, generate
+from model_runtime import (CLOUD_BACKENDS, CODEX_USAGE_LIMIT, ContextBudgetError, ModelOutputError,
+                           ModelSettingsError, codex_usage_limited, generate)
 from broker import analysis_positions
 from evidence_grounding import (observation_choices, numeric_issues, indicator_issues, interpretation_issues, financial_period_issues, evidence_scope_issues,
                                 review_contradicts_support, QualitativeText, followup_for)
-from remaining_fixes import repair_cross_citations, linkage_issues, repair_synthesis, linkage_repair_instructions, linkage_repair_schema  # EQUITY_LENS_SELECTIVE_FIX_V1
+from remaining_fixes import (equity_fund_rate_candidate, repair_cross_citations, linkage_issues,
+                             repair_synthesis, linkage_repair_instructions, linkage_repair_schema)
 
 
 ModelOutput = TypeVar('ModelOutput', bound=PydanticBaseModel)
@@ -744,6 +746,14 @@ claim은 선택한 두 근거가 보유 종목에 어떻게 연결되는지 조�
         items = payload['items']
         batch_size = 2 if self.backend == 'ollama' else 6
         decisions = []
+        first_call = len(self.telemetry) if self.backend == 'codex' else 0
+
+        def unreviewed(remaining, code):
+            return [ReviewDecision(**{
+                'item_id': item['item_id'], 'supported': False, 'portfolio_linked': False,
+                'duplicate_of': '', 'reason': '원문 검토 응답 미확인 [' + code + ']', 'quotes': []
+            }) for item in remaining]
+
         total = (len(items) + batch_size - 1) // batch_size
         for start in range(0, len(items), batch_size):
             batch = items[start:start + batch_size]
@@ -769,14 +779,14 @@ claim은 선택한 두 근거가 보유 종목에 어떻게 연결되는지 조�
                 code = error_code(exc)
                 batch_failure = code in ('MODEL_SELECTION_INVALID','MODEL_SCHEMA_INVALID','MODEL_CONTEXT_BUDGET')
                 skipped = batch if batch_failure else items[start:]
-                decisions.extend(ReviewDecision(**{
-                    'item_id': item['item_id'], 'supported': False, 'portfolio_linked': False,
-                    'duplicate_of': '', 'reason': '원문 검토 응답 미확인 [' + code + ']', 'quotes': []
-                }) for item in skipped)
+                decisions.extend(unreviewed(skipped, code))
                 if not batch_failure:
                     break
             else:
                 decisions.extend(reviewed.decisions)
+                if codex_usage_limited(self, first_call):
+                    decisions.extend(unreviewed(items[start + batch_size:], CODEX_USAGE_LIMIT))
+                    break
         return EvidenceReview(**{'decisions': decisions})
 
     def _review_batch(self, role, payload, all_item_ids) -> EvidenceReview:
@@ -1038,10 +1048,13 @@ def review_report(model, role, draft, payload):
     return rebuild_summary(report), audit
 
 
-def failure(reason):
-    return {'status': 'failed', 'report': to_dict(cast(Any, Report)(
+def failure(reason, *, code=None):
+    result = {'status': 'failed', 'report': to_dict(cast(Any, Report)(
         summary='분석을 완료하지 못했습니다.', findings=[], conflicts=[], watchlist=[],
         limitations=[reason]))}
+    if code is not None:
+        result['failure_code'] = code
+    return result
 
 
 def error_code(exc):
@@ -1067,23 +1080,46 @@ def error_code(exc):
     return type(exc).__name__
 
 
-def safe_analyze(model, role, payload):
+def safe_analyze(model, role, payload, *, source_candidate=None, allow_fund_recheck=True):
     if not payload['sources']:
         return failure('분석할 출처가 없습니다.')
+    first_call = len(getattr(model, 'telemetry', [])) if getattr(model, 'backend', None) == 'codex' else 0
     try:
-        # Deep copies protect the next stage from backend or test-double mutation.
-        draft = Report(**to_dict(model.analyze(role, copy.deepcopy(payload))))
-        diagnostic_draft = to_dict(draft)
+        fallback = source_candidate
+        may_recheck = role == 'synthesis' and allow_fund_recheck
+        if fallback is None and may_recheck and payload.get('prior_empty_link'):
+            candidate = equity_fund_rate_candidate(payload)
+            if candidate is not None:
+                fallback = ('equity_fund_rate_candidate', *candidate)
+        previous_draft = None
+        if fallback is None:
+            # Deep copies protect the next stage from backend or test-double mutation.
+            draft = Report(**to_dict(model.analyze(role, copy.deepcopy(payload))))
+            if may_recheck and not draft.findings and not draft.conflicts:
+                candidate = equity_fund_rate_candidate(payload)
+                if candidate is not None:
+                    fallback = ('equity_fund_rate_candidate', *candidate)
+                    previous_draft = {'verified': False, 'report': to_dict(draft)}
+        if fallback is not None:
+            method, draft, payload = fallback
+        diagnostics = {'verified': False, 'report': to_dict(draft)}
+        if fallback is not None:
+            diagnostics['method'] = method
+        if previous_draft is not None:
+            diagnostics['previous_attempt'] = previous_draft
         # Apply the promised output limits BEFORE expensive semantic review.
         draft.findings = draft.findings[:4 if role == 'macro' else 6 if role == 'synthesis' else 8]
         if role == 'macro':
             draft.conflicts = []
         # Model-written limitations can themselves invent data-availability facts.
         draft.limitations = trusted_limitations(role, payload)
-        draft = repair_synthesis(model, role, draft, payload)
+        if fallback is None:
+            draft = repair_synthesis(model, role, draft, payload)
+        if codex_usage_limited(model, first_call):
+            return failure('Codex 사용량 제한으로 원문 검토를 보류했습니다.', code=CODEX_USAGE_LIMIT)
         report, audit = review_report(model, role, draft, payload)
-        diagnostics = {'verified':False,'report':diagnostic_draft}
         if (role=='macro' and isinstance(model,Model) and not report.findings and
+                not codex_usage_limited(model, first_call) and
                 any(re.search(r'원문에 없는 수치|경과 일수|관측값이 일치|증감 방향',a['reason']) for a in audit)):
             prior = audit
             correction = ' 이전 해석에 수치 또는 기간 오류가 있었다. 관측값·기간·숫자를 다시 쓰지 말고, 해당 지표의 가능한 조건부 경로만 쓰거나 생략한다.'
@@ -1094,17 +1130,25 @@ def safe_analyze(model, role, payload):
             report, audit = review_report(model,role,revised,payload)
             diagnostics={'verified':False,'report':to_dict(revised),'previous_attempt':diagnostics}
             audit=[{**a,'item_id':'A0_'+a['item_id']} for a in prior]+[{**a,'item_id':'A1_'+a['item_id']} for a in audit]
-        if not report.findings:
+        if fallback is not None:
+            report.limitations.append('종목의 공식 공시와 금리 관측으로 조건부 연결 후보를 구성하고 원문을 검토했습니다.')
+        status = 'ok' if report.findings else 'failed'
+        result = {'status': status, 'report': to_dict(report), 'quality_audit': audit,
+                  'diagnostic_draft': diagnostics}
+        if status == 'failed':
             report.limitations.append('통과한 주장이 없어 이 단계를 실패로 표시합니다.')
-        return {'status': 'ok' if report.findings else 'failed',
-                'report': to_dict(report), 'quality_audit': audit,
-                'diagnostic_draft': diagnostics}
+            if codex_usage_limited(model, first_call):
+                result['failure_code'] = CODEX_USAGE_LIMIT
+            elif role == 'synthesis' and not diagnostics['report']['findings']:
+                result['failure_code'] = 'EMPTY_SYNTHESIS'
+            result['report'] = to_dict(report)
+        return result
     except Exception as exc:
         # Avoid exposing credentials or model request bodies in exception text.
         print('  - ' + role + ' 분석/근거 검토 실패: ' + type(exc).__name__, flush=True)
         code = error_code(exc)
         return failure('모델 호출 또는 근거 검토 실패 [' + code + '] (' + type(exc).__name__ +
-                       '). 검토하지 못한 주장은 보고서에 포함하지 않았습니다.')
+                       '). 검토하지 못한 주장은 보고서에 포함하지 않았습니다.', code=code)
 
 
 def run_legacy_agents(model, snapshot, portfolio, macro):

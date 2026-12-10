@@ -20,10 +20,12 @@ if str(ROOT) not in sys.path:
 
 from common import now, write_private, load_env, load_config, output_lock, evidence, decimal
 from broker import LiveQuotes, value_snapshot
+from codex_provider import check_codex_ready
 from holdings_cache import CachedToss, HoldingsCacheError
 from collectors import portfolio_bundle, macro_bundle
 from agents import (Model, Report, Finding, Conflict, run_agents, validate_references,
                     EvidenceReview, ReviewDecision, EvidenceQuote)
+from model_runtime import ModelOutputError, ModelSettingsError
 
 _research_runtime = import_module('research_runtime')
 ResearchPortfolio = _research_runtime.ResearchPortfolio
@@ -59,7 +61,7 @@ def render_report(result, snapshot, demo=False):
              '포트폴리오 기준: ' + snapshot['as_of'], '',
              '**실제 투자 판단에 사용하는 보고서가 아닌 기능 시연입니다.**' if demo else
              '**자동 생성 초안입니다. 원문 구절 대조·의미 검토를 거쳤어도 주장의 사실성을 보장하지 않습니다.**', '',
-             '분석 단계: ' + ('3단계 분석 및 근거 검토 완료' if result['complete'] else '일부 단계 실패 — 불완전한 보고서'),
+             '분석 단계: ' + ('완료' if result['complete'] else '일부 미완료 — 단계별 결과 확인'),
              '주식 내 비중 기준이며 현금·채권·옵션을 포함한 전체 자산 배분이 아닙니다.', '',
              '| 종목 | 주식 내 비중 | 시세 상태 |', '|---|---:|---|']
     for p in snapshot['positions']:
@@ -90,7 +92,8 @@ def render_report(result, snapshot, demo=False):
             lines += ['', '### 다음 확인 사항', '', *('- ' + md(x) for x in report['watchlist'])]
         if report['limitations']:
             lines += ['', '### 한계', '', *('- ' + md(x) for x in report['limitations'])]
-    lines += ['', '## 근거 목록', '']
+    from research_render import technical_summary
+    lines += ['', *technical_summary(result), '## 근거 목록', '']
     for s in result['sources']:
         url = s['url'].replace(' ', '%20').replace('(', '%28').replace(')', '%29')
         lines += [f"- **{s['id']}** [{md(s['title'])}]({url}) — {md(s['provider'])}",
@@ -99,9 +102,12 @@ def render_report(result, snapshot, demo=False):
     return '\n'.join(lines) + '\n'
 
 
-def save_report(result, snapshot, output, demo=False):
-    stamp_str = datetime.now(ZoneInfo('Asia/Seoul')).strftime('%Y%m%d_%H%M%S_%f')
-    filename = ('DEMO_' if demo else '') + stamp_str
+def save_report(result, snapshot, output, demo=False, *, existing_path=None):
+    if existing_path is None:
+        stamp_str = datetime.now(ZoneInfo('Asia/Seoul')).strftime('%Y%m%d_%H%M%S_%f')
+        filename = ('DEMO_' if demo else '') + stamp_str
+    else:
+        filename = existing_path.stem
     result['run_id'] = os.getenv('EQUITY_RUN_ID', '')
     result['portfolio_context'] = {
         'holdings_source': snapshot.get('holdings_source', 'demo' if demo else 'live'),
@@ -109,7 +115,7 @@ def save_report(result, snapshot, output, demo=False):
         'account_checked_at': snapshot.get('account_checked_at'),
         'fallback_reason': snapshot.get('fallback_reason')}
     state=None
-    if result.get('research_v2'):
+    if existing_path is None and result.get('research_v2'):
         from research_render import update_changes
         state=update_changes(result, output, persist=False)
     # Render and serialize before making any report/baseline visible.
@@ -127,8 +133,15 @@ def save_report(result, snapshot, output, demo=False):
 
 def analyze_cycle(model, snapshot, config, output):
     print('뉴스 수집 · 분석 · 근거 검토를 실행합니다.', flush=True)
-    result = collect_research(model, snapshot, config)
-    path = save_report(result, snapshot, output)
+    path = None
+
+    def publish_base_report(result):
+        nonlocal path
+        path = save_report(result, snapshot, output)
+        print('기본 보고서 저장 · 기술적 분석 진행 중', flush=True)
+
+    result = collect_research(model, snapshot, config, on_base_report=publish_base_report)
+    path = save_report(result, snapshot, output, existing_path=path)
     print('보고서 저장 완료:', 'complete' if result['complete'] else 'partial', flush=True)
     return path
 
@@ -191,6 +204,8 @@ def demo(output):
 def live(config, output, watch, stream, *, snapshot_only=False,
          simulate_empty=False, import_holdings=None, source_mode='live',
          holdings=None, skip_price_refresh=False, freeze_holdings=False, replace_frozen=False):
+    if not snapshot_only and os.getenv('LLM_BACKEND') == 'codex':
+        check_codex_ready()
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
     if source_mode == 'cached':
@@ -280,7 +295,7 @@ def live(config, output, watch, stream, *, snapshot_only=False,
 
 
 def main():
-    parser = argparse.ArgumentParser(description='세 에이전트 투자 리서치: demo 또는 live')
+    parser = argparse.ArgumentParser(description='네 에이전트 투자 리서치: demo 또는 live')
     parser.add_argument('mode', choices=['demo', 'live', 'cached', 'selftest'])
     parser.add_argument('--watch', action='store_true', help='프로세스가 실행되는 동안 반복')
     parser.add_argument('--stream', action='store_true', help='토스 WebSocket 시세 수신')
@@ -325,7 +340,7 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         print('종료했습니다.')
     except Exception as exc:
-        if isinstance(exc, HoldingsCacheError):
+        if isinstance(exc, (HoldingsCacheError, ModelSettingsError, ModelOutputError)):
             print('실행 실패:', str(exc), file=sys.stderr)
         else:
             print('실행 실패:', type(exc).__name__, '설정·인증서·허용 IP·모델 연결을 확인하세요.', file=sys.stderr)

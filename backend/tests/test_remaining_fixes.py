@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from agents import (EvidenceReview, Model, Report, Finding, ReviewDecision, EvidenceQuote,
-                    review_report, to_dict)
+                    review_report, safe_analyze, to_dict)
 from remaining_fixes import linkage_issues, repair_cross_citations, repair_synthesis, linkage_repair_instructions
 
 FIXTURE = json.loads((Path(__file__).parent / 'fixtures' / 'remaining_failures.json').read_text(encoding='utf-8'))
@@ -211,6 +211,82 @@ class BoundedLinkRewriteTests(unittest.TestCase):
         self.bad = item('금리 상승이 경기 회복을 촉진할 수 있다.')
         self.model = Mock()
 
+    def test_first_link_reviews_documented_exposure_outside_the_issuer_findings(self):
+        from deep_research import analyze_synthesis
+        rate = next(s for s in self.payload['sources'] if s.get('url', '').endswith('/DGS10'))
+        self.assertEqual(rate['provider'], 'FRED')
+        self.model.review.side_effect = lambda role, request: EvidenceReview(
+            decisions=[correct_decision(request['items'][0], request['sources'])])
+        for symbol, asset_type, provider, text, method, condition in [
+            ('URA', 'fund', 'SEC', 'The strategy entails compiling a portfolio of equity securities to track its index.',
+             'equity_fund_rate_candidate', '순자산가치'),
+            ('005930', 'company', 'DART', '본사의 지급보증을 통해 해외 종속기업이 활용할 수 있는 차입한도를 확보하고 있습니다.',
+             'overseas_financing_rate_candidate', '신규 달러'),
+        ]:
+            with self.subTest(symbol=symbol):
+                official = {'id': 'EXPOSURE-' + symbol, 'provider': provider, 'kind': 'filing_excerpt',
+                            'primary': True, 'symbols': [symbol], 'title': f'{symbol} 공시', 'content': text}
+                payload = {**self.payload, 'asset_type': asset_type, 'positions': [{'symbol': symbol}]}
+                result = analyze_synthesis(self.model, payload, [official], [rate])
+                self.assertEqual(result['status'], 'ok')
+                self.assertEqual(result['diagnostic_draft']['method'], method)
+                found = result['report']['findings'][0]
+                self.assertEqual(found['evidence_ids'], [official['id'], rate['id']])
+                self.assertIn(condition, found['claim'])
+        self.model.analyze.assert_not_called()
+        self.assertEqual(self.model.review.call_count, 2)
+
+    def test_first_link_keeps_a_rejected_source_candidate_out_of_the_report(self):
+        from deep_research import analyze_synthesis
+        rate = next(s for s in self.payload['sources'] if s.get('url', '').endswith('/DGS10'))
+        official = {'id': 'EXPOSURE', 'provider': 'DART', 'kind': 'filing_excerpt', 'primary': True,
+                    'symbols': ['005930'], 'title': '005930 공시',
+                    'content': '해외 종속기업이 활용할 수 있는 차입한도를 확보하고 있습니다.'}
+        self.model.review.return_value = EvidenceReview(decisions=[ReviewDecision(item_id='F0',
+            supported=False, portfolio_linked=False, duplicate_of='', reason='연결 근거 미확인', quotes=[])])
+        self.model.analyze.return_value = report([])
+        payload = {**self.payload, 'asset_type': 'company', 'positions': [{'symbol': '005930'}]}
+        result = analyze_synthesis(self.model, payload, [official], [rate])
+        self.assertEqual(result['status'], 'failed')
+        self.assertFalse(result['report']['findings'])
+        self.assertFalse(result['quality_audit'][0]['accepted'])
+        self.model.review.assert_called_once()
+        self.model.analyze.assert_called_once()
+
+    def test_empty_fund_link_uses_one_candidate_and_requires_original_quotes(self):
+        original = self.payload['sources']
+        rate = next(s for s in original if s['id'] == self.payload['source_groups']['macro'][0])
+        fund = {'id': 'FUND', 'provider': 'SEC', 'kind': 'filing_excerpt', 'primary': True,
+                'symbols': ['URA'], 'title': 'URA fund strategy',
+                'content': 'The strategy entails compiling a portfolio of equity securities to track its index.'}
+        payload = {**self.payload, 'asset_type': 'fund', 'positions': [{'symbol': 'URA'}],
+                   'source_groups': {'portfolio': [fund['id']], 'macro': [rate['id']]},
+                   'sources': [fund, rate]}
+        self.model.analyze.return_value = report([])
+        self.model.review.side_effect = lambda role, request: EvidenceReview(
+            decisions=[correct_decision(request['items'][0], request['sources'])])
+        recovered = safe_analyze(self.model, 'synthesis', payload)
+        self.assertEqual(recovered['status'], 'ok')
+        self.assertEqual(recovered['diagnostic_draft']['method'], 'equity_fund_rate_candidate')
+        self.assertEqual(recovered['report']['findings'][0]['evidence_ids'], [fund['id'], rate['id']])
+        self.assertIn('순자산가치', recovered['report']['findings'][0]['claim'])
+        self.model.analyze.assert_called_once()
+        self.model.review.assert_called_once()
+        self.model.review.side_effect = None
+        self.model.review.return_value = EvidenceReview(decisions=[ReviewDecision(
+            item_id='F0', supported=True, portfolio_linked=True, duplicate_of='',
+            reason='검토 대역', quotes=[])])
+        rejected = safe_analyze(self.model, 'synthesis', {**payload, 'prior_empty_link': True})
+        self.assertEqual(rejected['status'], 'failed')
+        self.assertFalse(rejected['report']['findings'])
+        self.model.analyze.assert_called_once()
+
+    def test_empty_link_without_documented_equity_exposure_is_left_unverified(self):
+        self.model.analyze.return_value = report([])
+        stage = safe_analyze(self.model, 'synthesis', {**self.payload, 'asset_type': 'fund'})
+        self.assertEqual(stage['failure_code'], 'EMPTY_SYNTHESIS')
+        self.model.review.assert_not_called()
+
     def test_correct_draft_no_call_or_copy(self):
         draft = report([self.good])
         self.assertIs(repair_synthesis(self.model, 'synthesis', draft, self.payload), draft)
@@ -393,6 +469,36 @@ class SavedReportScopeTests(unittest.TestCase):
         fixed = self.repair()
         self.assertFalse(fixed['complete'])
         self.assertEqual(fixed['research_v2']['quality']['linked_companies'], 0)
+
+    def test_saved_repair_retries_only_selected_failed_issuer_and_then_its_link(self):
+        from deep_research import ResearchDraft
+        from repair_saved_links import repair_result
+        original = copy.deepcopy(self.previous['research_v2']['companies'][0])
+        failed = {**copy.deepcopy(original), 'symbol': 'SPCX', 'status': 'failed',
+                  'insights': [], 'failure_code': 'CODEX_USAGE_LIMIT'}
+        self.previous['research_v2']['companies'].append(failed)
+        self.previous['research_v2']['quality']['companies'] = 2
+        self.previous['technical_analysis'] = {'SPCX': {'status': 'ok'}}
+        self.previous['price_history_status'] = {'SPCX': {'status': 'ok'}}
+        snapshot = {'positions': [{'symbol': 'SPCX', 'name': 'fixture', 'market': 'NASDAQ', 'currency': 'USD',
+                                   'weight_pct': 30, 'price_quality': 'fixture', 'quantity': 'private'}]}
+        self.model.research.return_value = ResearchDraft(insights=original['insights'])
+        self.model.analyze.return_value = report([item(symbol='SPCX')])
+        fixed = repair_result(self.previous, self.model, symbols=['SPCX'], snapshot=snapshot)
+        self.model.research.assert_called_once()
+        payload = self.model.research.call_args.args[0]
+        self.assertEqual(payload['positions'][0]['symbol'], 'SPCX')
+        self.assertNotIn('quantity', payload['positions'][0])
+        self.assertEqual(fixed['research_v2']['companies'][0], original)
+        self.assertEqual(fixed['macro'], self.previous['macro'])
+        self.assertEqual(fixed['technical_analysis'], self.previous['technical_analysis'])
+        self.assertEqual(fixed['price_history_status'], self.previous['price_history_status'])
+        updated = fixed['research_v2']['companies'][1]
+        self.assertEqual((updated['status'], updated['macro_status']), ('ok', 'ok'))
+        self.assertNotIn('failure_code', updated)
+        self.assertEqual(fixed['section_status']['companies']['status'], 'completed')
+        self.assertEqual(fixed['section_status']['synthesis']['status'], 'partial')
+        self.assertFalse(fixed['complete'])
 
     def test_previous_subset_cannot_become_full_portfolio_complete(self):
         self.previous['research_v2']['replay'] = {'full_portfolio': False}

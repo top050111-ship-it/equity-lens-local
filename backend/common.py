@@ -10,6 +10,7 @@ import tempfile
 import shlex
 import math
 from contextlib import contextmanager
+from functools import lru_cache
 try:
     import certifi
 except ImportError:
@@ -101,6 +102,15 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+@lru_cache(maxsize=1)
+def verified_ssl_context():
+    """Trust the configured platform roots and certifi's public CA bundle."""
+    context = ssl.create_default_context()
+    if certifi is not None:
+        context.load_verify_locations(cafile=certifi.where())
+    return context
+
+
 def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, attempts=3,
             max_bytes=8_000_000, capture_error=False):
     headers = {'User-Agent': 'PersonalStockResearch/0.1', **(headers or {})}
@@ -109,10 +119,8 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
         data = (urlencode(body) if form else json.dumps(body, ensure_ascii=False)).encode()
         headers['Content-Type'] = 'application/x-www-form-urlencoded' if form else 'application/json'
     
-    # Verify TLS certificates with a maintained CA bundle on macOS/Linux.
-    ctx = ssl.create_default_context(cafile=certifi.where() if certifi else None)
     # Never follow redirects carrying account or model credentials.
-    opener = build_opener(NoRedirect(), HTTPSHandler(context=ctx))
+    opener = build_opener(NoRedirect(), HTTPSHandler(context=verified_ssl_context()))
 
     if not isinstance(attempts, int) or not 1 <= attempts <= 3:
         raise ValueError('attempts must be between 1 and 3')

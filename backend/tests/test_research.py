@@ -211,6 +211,43 @@ class SourceTests(unittest.TestCase):
 
 
 class PipelineTests(unittest.TestCase):
+    def test_dart_exposure_is_retained_even_outside_the_standard_excerpt_limit(self):
+        text = ('<p>사업의 개요와 주요 제품, 매출 및 수주에 대한 설명입니다. '
+                '이 문단에는 연결회사가 판매하는 제품군과 제품별 생산 실적을 기재합니다.</p>'
+                '<p>첨부 문서 ' + '가' * 967 +
+                '본사의 지급보증을 통해 해외 종속기업이 활용할 수 있는 차입한도를 확보하고 있습니다. '
+                '보고기간 중 차입한도의 실행 여부는 별도로 확인해야 합니다.</p>')
+        sources = excerpt_sources(text.encode(), symbol='005930', provider='DART', title='분기보고서',
+            url='https://example.com/report', filed='2026-11-16', event_key='fixture', limit=1)
+        self.assertEqual(len(sources), 2)
+        self.assertIn('사업의 개요', sources[0]['content'])
+        self.assertIn('거시 연결 근거', sources[1]['title'])
+        self.assertIn('해외 종속기업이 활용할 수 있는 차입한도를 확보', sources[1]['content'])
+
+    def test_first_report_uses_official_exposure_not_cited_by_issuer_insight(self):
+        snap, portfolio, macro = bundles()
+        funding = evidence('DART', 'TEST 정기공시 조달 계획', 'https://example.com/disclosure',
+            '해외 종속기업이 활용할 수 있는 차입한도를 확보하고 있습니다.', now(),
+            kind='filing_excerpt', symbols=['TEST'], primary=True)
+        rate = evidence('FRED', '미국 2년물 국채금리', 'https://fred.stlouisfed.org/series/DGS2',
+            {'series_id': 'DGS2', 'canonical_label_ko': '미국 2년물 국채금리', 'units': 'Percent',
+             'observations': [{'date': '2026-11-16', 'value': '4.0'}]}, None, kind='indicator', structured=True)
+        portfolio['sources'].append(funding)
+        macro['sources'] = [rate]
+
+        class FirstReportModel(FixtureModel):
+            def analyze(self, role, payload):
+                if role == 'synthesis':
+                    raise AssertionError('documented exposure should be reviewed before generation')
+                return super().analyze(role, payload)
+
+        result = run_deep_research(FirstReportModel(), snap, portfolio, macro)
+        company = result['research_v2']['companies'][0]
+        self.assertTrue(result['complete'])
+        self.assertNotIn(funding['id'], company['insights'][0]['evidence_ids'])
+        self.assertEqual(company['macro_review_method'], 'overseas_financing_rate_candidate')
+        self.assertEqual(company['macro_links'][0]['evidence_ids'], [funding['id'], rate['id']])
+
     def test_numeric_gate_blocks_even_optimistic_reviewer(self):
         snap,p,m=bundles();s=p['sources'][0]
         draft=ResearchDraft(insights=[insight(s['id'],observation='매출 999 USD가 기록되었습니다.')])
@@ -229,6 +266,35 @@ class PipelineTests(unittest.TestCase):
         snap,p,m=bundles();model=FixtureModel();r=run_deep_research(model,snap,p,m)
         self.assertTrue(r['complete']);self.assertEqual(r['research_v2']['quality']['accepted_insights'],1)
         validate_deep_result(r['research_v2'],{s['id'] for s in r['sources']})
+    def test_codex_limit_defers_remaining_issuer_and_link_calls(self):
+        from model_runtime import CODEX_USAGE_LIMIT, ModelOutputError
+
+        class LimitedModel(FixtureModel):
+            backend = 'codex'
+            telemetry = []
+
+            def __init__(self):
+                super().__init__()
+                self.issuer_calls = []
+
+            def research(self, payload):
+                self.issuer_calls.append(payload['positions'][0]['symbol'])
+                raise ModelOutputError(CODEX_USAGE_LIMIT, 'fixture quota')
+
+        snap, portfolio, macro = bundles()
+        snap['positions'][0]['weight_pct'] = 75
+        snap['positions'].append({**snap['positions'][0], 'symbol': 'NEXT', 'weight_pct': 25})
+        portfolio['sources'][0]['symbols'].append('NEXT')
+        model = LimitedModel()
+        result = run_deep_research(model, snap, portfolio, macro)
+        self.assertEqual(model.issuer_calls, ['TEST'])
+        self.assertEqual(result['macro']['status'], 'ok')
+        self.assertFalse(result['complete'])
+        first, deferred = result['research_v2']['companies']
+        self.assertEqual(first['failure_code'], CODEX_USAGE_LIMIT)
+        self.assertEqual(deferred['failure_code'], CODEX_USAGE_LIMIT)
+        self.assertEqual(deferred['macro_failure_code'], CODEX_USAGE_LIMIT)
+        self.assertTrue(any('보류' in note for note in deferred['warnings']))
     def test_macro_isolation(self):
         snap,p,m=bundles();model=FixtureModel();run_deep_research(model,snap,p,m)
         self.assertNotIn('positions',model.macro_payload);self.assertNotIn('PRIVATE',json.dumps(model.macro_payload))

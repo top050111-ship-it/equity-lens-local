@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from agents import Model
-from codex_provider import ModelOutputError
+from codex_provider import ModelOutputError, ModelSettingsError, check_codex_ready, command
 from diagnostics import ConnectionProbe
 
 
@@ -16,6 +16,24 @@ class CodexProviderTests(unittest.TestCase):
         model = Model(backend='codex', model='default')
         reply = model._generate('구조를 확인한다.', {'evidence_id': 'PROBE'}, ConnectionProbe, 'probe')
         return model, reply
+
+    def test_mac_finds_homebrew_codex_when_path_is_missing_it(self):
+        homebrew = '/opt/homebrew/bin/codex'
+        with patch.dict(os.environ, {'EQUITY_CODEX_EXECUTABLE': '', 'PATH': '/usr/bin:/bin'}), \
+             patch('codex_provider.sys.platform', 'darwin'), \
+             patch('codex_provider.shutil.which', side_effect=lambda path: homebrew if path == homebrew else None), \
+             patch('codex_provider.subprocess.run', return_value=subprocess.CompletedProcess(
+                 [], 0, 'Logged in using ChatGPT', '')) as worker:
+            check_codex_ready()
+        self.assertEqual(worker.call_args.args[0], [homebrew, 'login', 'status'])
+        self.assertEqual(worker.call_args.kwargs['env']['PATH'].split(os.pathsep)[0], '/opt/homebrew/bin')
+
+    def test_invalid_explicit_path_fails_without_using_another_cli(self):
+        with patch.dict(os.environ, {'EQUITY_CODEX_EXECUTABLE': '/missing/codex'}), \
+             patch('codex_provider.shutil.which', return_value=None) as find:
+            with self.assertRaisesRegex(ModelSettingsError, 'EQUITY_CODEX_EXECUTABLE'):
+                command()
+        find.assert_called_once_with('/missing/codex')
 
     def test_chatgpt_login_and_isolated_schema_exec(self):
         def fake(args, **kwargs):

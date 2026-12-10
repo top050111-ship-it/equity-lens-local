@@ -8,7 +8,9 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
 from fastapi.testclient import TestClient
@@ -244,14 +246,54 @@ class TransferTests(unittest.TestCase):
 
     def test_full_research_report_saved_without_toss(self):
         self.seed()
-        with patch('app.Model',return_value=Stub()), patch('research_runtime.portfolio_bundle',return_value={'sources':[P],'warnings':[]}), patch('research_runtime.macro_bundle',return_value={'sources':[M],'warnings':[]}), patch.object(Toss,'__init__',side_effect=AssertionError('no Toss')):
+        dates = [(date(2025, 1, 1) + timedelta(days=i)).isoformat() for i in range(220)]
+        history = {'status': 'ok', 'dates': dates, 'closes': [float(100 + i) for i in range(220)],
+                   'data_points': 220, 'as_of': dates[-1], 'source': 'fixture'}
+        with patch('app.Model',return_value=Stub()), patch('research_runtime.portfolio_bundle',return_value={'sources':[P],'warnings':[]}), patch('research_runtime.macro_bundle',return_value={'sources':[M],'warnings':[]}), patch.object(Toss,'__init__',side_effect=AssertionError('no Toss')), patch('price_history.get_price_history', return_value=history):
             app.live(config(),self.folder,False,False,source_mode='cached',skip_price_refresh=True)
         status=json.loads((self.folder/'analysis_status.json').read_text())
         path=self.folder/'reports'/Path(status['report']).with_suffix('.json')
         result=json.loads(path.read_text())
         self.assertTrue(result['complete'])
+        self.assertEqual(result['section_status']['technical_analysis']['status'], 'completed')
+        self.assertIsNotNone(result['technical_analysis']['ACME']['indicators']['ma']['ma200'])
         self.assertEqual(result['portfolio_context']['holdings_source'],'research')
         self.assertIn('현재 토스 잔고가 아닙니다',(self.folder/'latest_report.md').read_text())
+
+    def test_main_report_is_saved_before_technical_data_arrives(self):
+        saved = Event()
+        save_report = app.save_report
+
+        def save_and_check(*args, **kwargs):
+            path = save_report(*args, **kwargs)
+            if kwargs.get('existing_path') is None:
+                try:
+                    core = json.loads(path.with_suffix('.json').read_text())
+                    self.assertTrue(core['complete'])
+                    self.assertNotIn('technical_analysis', core['section_status'])
+                    status = json.loads((self.folder/'analysis_status.json').read_text())
+                    self.assertEqual(status['report'], path.name)
+                finally:
+                    saved.set()
+            return path
+
+        def delayed_history(*args, **kwargs):
+            if not saved.wait(timeout=5):
+                raise RuntimeError('main report was not saved')
+            return {'status': 'missing', 'reason': 'HTTP 429'}
+
+        with patch('research_runtime.portfolio_bundle', return_value={'sources': [P], 'warnings': []}), \
+             patch('research_runtime.macro_bundle', return_value={'sources': [M], 'warnings': []}), \
+             patch('price_history.get_price_history', side_effect=delayed_history), \
+             patch('app.save_report', side_effect=save_and_check):
+            path = app.analyze_cycle(Stub(), value_snapshot(full()), config(), self.folder)
+        result = json.loads(path.with_suffix('.json').read_text())
+        self.assertTrue(result['complete'])
+        self.assertTrue(all(result[key]['status'] == 'ok' for key in ('portfolio', 'macro', 'synthesis')))
+        self.assertEqual(result['section_status']['technical_analysis']['status'], 'failed')
+        self.assertEqual(result['technical_analysis']['ACME']['reason'], 'HTTP 429')
+        self.assertEqual(list(path.parent.glob('*.json')), [path.with_suffix('.json')])
+        self.assertNotIn('ACME: HTTP 429', server.report(result)['diagnostics']['missing_items'])
 
     def test_collector_failure_still_saves_partial_report(self):
         valued=value_snapshot(full())
@@ -362,6 +404,21 @@ class TransferTests(unittest.TestCase):
         current={'id':'new-matching-run','mode':'cached','status':'running'}
         with patch.object(server,'DATA',self.folder),patch('server.subprocess.run',side_effect=execute):server.run_job(current)
         self.assertEqual(current['status'],'complete')
+
+    def test_server_keeps_committed_main_report_after_technical_timeout(self):
+        valued = value_snapshot(full())
+        def execute(*args, **kwargs):
+            from agents import run_agents
+            report = run_agents(Stub(), valued, {'sources': [P], 'warnings': []}, {'sources': [M], 'warnings': []})
+            with patch.dict(os.environ, kwargs['env']):
+                app.save_report(report, valued, self.folder)
+            raise subprocess.TimeoutExpired(args[0], kwargs['timeout'])
+
+        current = {'id': 'technical-timeout', 'mode': 'cached', 'status': 'running'}
+        with patch.object(server, 'DATA', self.folder), patch('server.subprocess.run', side_effect=execute):
+            server.run_job(current)
+        self.assertEqual(current['status'], 'complete')
+        self.assertIn('기술적 분석', current['technical_error'])
 
     def test_site_worker_cached_source_and_collection(self):
         self.seed()

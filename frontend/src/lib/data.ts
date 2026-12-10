@@ -6,6 +6,7 @@ const numericText = z.string().trim().regex(/^[+]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]
 const number = z.union([z.number(), numericText]).transform(Number).pipe(z.number().finite().nonnegative());
 const timestamp = z.string().refine(value => Number.isFinite(Date.parse(value)), "올바른 날짜·시각이 필요합니다.")
   .transform(value => new Date(value).toISOString());
+const tradingDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const rawPositionSchema = z.object({
   symbol: short.min(1), name: short, market: short.default("UNKNOWN"), currency: z.enum(["KRW", "USD"]),
   quantity: number, price: number, price_at: timestamp.nullable().optional(),
@@ -31,13 +32,168 @@ export const snapshotSchema = z.object({
 const ids = z.array(short).max(50);
 const findingSchema=z.object({subject:short,claim:prose,kind:z.enum(["fact","inference","scenario"]),evidence_ids:ids,confidence:z.enum(["low","medium","high"]),counterpoint:prose,revisit_when:prose});
 const conflictSchema=z.object({issue:short,portfolio_view:prose,macro_view:prose,assessment:prose,evidence_ids:ids});
-const stageSchema=z.object({status:z.enum(["ok","failed"]),report:z.object({summary:prose,findings:z.array(findingSchema).max(50),conflicts:z.array(conflictSchema).max(25),watchlist:z.array(prose).max(50),limitations:z.array(prose).max(100)})});
-const safeUrl=z.string().max(2000).url().refine(s=>{const u=new URL(s);return ["https:","http:"].includes(u.protocol)&&!u.username&&!u.password},"안전한 출처 주소가 필요합니다.");
+
+/* --- Section status / diagnostics (added, backward compatible) --- */
+/** Per-section completion state. `completed` = all expected content present,
+ *  `partial` = some content present but items missing, `failed` = no usable content. */
+export const sectionStatusSchema = z.enum(["completed", "partial", "failed"]);
+export type SectionStatus = z.infer<typeof sectionStatusSchema>;
+export const sectionStatusLabels: Record<SectionStatus, string> = {
+  completed: "완료",
+  partial: "부분 완료",
+  failed: "실패",
+};
+export function sectionStatusLabel(status: SectionStatus): string {
+  return sectionStatusLabels[status] ?? status;
+}
+
+/** A single section's diagnostic summary, for display in the console. */
+export type SectionDiagnostic = {
+  key: string;
+  label: string;
+  status: SectionStatus;
+  reason?: string;
+  missing_items: string[];
+};
+
+const stageSchema=z.object({
+  status:z.enum(["ok","failed"]),
+  report:z.object({summary:prose,findings:z.array(findingSchema).max(50),conflicts:z.array(conflictSchema).max(25),watchlist:z.array(prose).max(50),limitations:z.array(prose).max(100)}),
+  // Added (all optional / defaulted): finer-grained status than ok/failed,
+  // a human-readable reason, and the list of items that could not be produced.
+  section_status: sectionStatusSchema.optional(),
+  reason: prose.optional(),
+  missing_items: z.array(short).max(100).default([]),
+});
+const safeUrl = z.string().max(2000).url().refine(
+  (s) => { const u = new URL(s); return ["https:", "http:"].includes(u.protocol) && !u.username && !u.password; },
+  { message: "안전한 출처 주소가 필요합니다." },
+);
+
+/* --- Technical analysis (added, backward compatible) --- */
+export const TECHNICAL_ANALYSIS_DISCLAIMER =
+  "기술적 지표는 과거 가격·거래량에서 관측된 신호일 뿐이며, 매수·매도 추천이 아닙니다. 지표만으로 투자 판단을 내리지 마세요.";
+
+const finiteNumber = z.number().finite().nullable().optional();
+const technicalSignalSchema = z.object({
+  indicator: short,
+  observation: prose,
+  condition: prose,
+  confidence: z.enum(["low", "medium", "high"]),
+  timeframe: short,
+});
+export const technicalIndicatorsSchema = z.object({
+  rsi_14: finiteNumber,
+  macd: z.object({ macd: finiteNumber, signal: finiteNumber, histogram: finiteNumber }).optional(),
+  ma: z.object({ ma20: finiteNumber, ma50: finiteNumber, ma200: finiteNumber }).optional(),
+  bollinger: z.object({ upper: finiteNumber, middle: finiteNumber, lower: finiteNumber, bandwidth: finiteNumber }).optional(),
+  volume: z.object({ avg_volume_20: finiteNumber, volume_ratio: finiteNumber }).optional(),
+  trend: z.object({
+    ma_alignment: short.nullable().optional(),
+    price_vs_ma200: short.nullable().optional(),
+    trend_label: short.nullable().optional(),
+  }).optional(),
+  support_resistance: z.object({ support: finiteNumber, resistance: finiteNumber }).optional(),
+});
+export const technicalAnalysisSchema = z.object({
+  symbol: short.min(1),
+  /** Finer status for this ticker; when omitted the UI derives it from the data present. */
+  status: sectionStatusSchema.optional(),
+  reason: prose.optional(),
+  missing_items: z.array(short).max(100).default([]),
+  indicators: technicalIndicatorsSchema.optional(),
+  signals: z.array(technicalSignalSchema).max(50).default([]),
+  as_of: z.union([tradingDate, timestamp]).nullable().optional(),
+  data_points: z.number().int().nonnegative().nullable().optional(),
+  warnings: z.array(prose).max(100).default([]),
+  disclaimer: prose.optional(),
+});
+export type TechnicalSignal = z.infer<typeof technicalSignalSchema>;
+export type TechnicalIndicators = z.infer<typeof technicalIndicatorsSchema>;
+export type TechnicalAnalysis = z.infer<typeof technicalAnalysisSchema>;
+
+/* --- Price history status (added, backward compatible) --- */
+/** Per-symbol price-history collection summary, exactly matching the
+ *  fields server.py report() passes through (v3): `status`, `symbol`,
+ *  `yahoo_symbol`, `data_points`, `as_of`, `cached`, `attempts`, `reason`,
+ *  `source`. Summary only — the price series (dates/closes/volumes) is
+ *  never sent to the frontend.
+ *
+ *  Backend status vocabulary is `ok` / `missing` (price_history.py and
+ *  research_runtime._price_history_status_entry); it is NOT the
+ *  completed/partial/failed section vocabulary, so it gets its own enum.
+ *  `as_of` is a trading-date string ("YYYY-MM-DD", the last date in the
+ *  series) or a full timestamp, kept as a plain string so a date-only
+ *  value is never turned into an invented time. `reason` also describes when
+ *  a fallback source or stored series was used. */
+export const priceHistoryStatusSchema = z.object({
+  symbol: short.min(1),
+  status: z.enum(["ok", "missing"]),
+  yahoo_symbol: short.optional(),
+  data_points: z.number().int().nonnegative().default(0),
+  as_of: z.string().max(100).nullable().optional(),
+  cached: z.boolean().default(false),
+  attempts: z.number().int().nonnegative().default(0),
+  reason: prose.optional(),
+  source: short.optional(),
+});
+export type PriceHistoryStatus = z.infer<typeof priceHistoryStatusSchema>;
+
+const symbolEntries = (value: unknown): unknown[] => {
+  if (Array.isArray(value)) return value;
+  if (!value || typeof value !== "object") return [];
+  return Object.entries(value)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .flatMap(([symbol, entry]) =>
+      entry && typeof entry === "object" && !Array.isArray(entry)
+        ? [{ symbol, ...entry }]
+        : []);
+};
+
+const missingItemsSchema = z.preprocess((value) => {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (typeof item === "string") return [item];
+    if (typeof item?.reason !== "string") return [];
+    return [typeof item.symbol === "string" && item.symbol
+      ? `${item.symbol}: ${item.reason}`
+      : item.reason];
+  }).slice(0, 200).map(item => item.slice(0, 300));
+}, z.array(short));
+
+const technicalStatuses: Readonly<Record<string, string>> = {
+  ok: "completed", insufficient_data: "failed", missing: "failed",
+};
+
 export const reportSchema=z.object({
   created_at:timestamp,complete:z.boolean(),portfolio:stageSchema,macro:stageSchema,synthesis:stageSchema,
   sources:z.array(z.object({id:short,provider:short,title:short,content:prose,url:safeUrl,kind:short,observed_at:z.union([timestamp,z.number().finite(),z.null()]).optional(),retrieved_at:timestamp.optional(),quality:short.optional()}).passthrough()).max(3000),
-  warnings:z.array(prose).max(300).default([]),
+  warnings: z.preprocess(value => Array.isArray(value)
+    ? value.filter((warning): warning is string => typeof warning === "string").slice(0, 300)
+      .map(warning => warning.slice(0, 10000))
+    : [], z.array(prose)),
   research_v2:z.record(z.unknown()).optional(), model:z.record(z.unknown()).optional(), portfolio_context:z.record(z.unknown()).optional(), run_id:short.optional(),
+  technical_analysis: z.preprocess((value) =>
+    symbolEntries(value).flatMap(entry => {
+      if (!entry || typeof entry !== "object") return [];
+      const row = entry as Record<string, unknown>;
+      const status = typeof row.status === "string" ? technicalStatuses[row.status] ?? row.status : row.status;
+      const parsed = technicalAnalysisSchema.safeParse({ ...row, status });
+      return parsed.success ? [parsed.data] : [];
+    }).slice(0, 100), z.array(technicalAnalysisSchema)),
+  price_history_status: z.preprocess((value) =>
+    symbolEntries(value).flatMap(entry => {
+      const parsed = priceHistoryStatusSchema.safeParse(entry);
+      return parsed.success ? [parsed.data] : [];
+    }).slice(0, 100), z.array(priceHistoryStatusSchema)),
+  missing_items: missingItemsSchema,
+  section_status: z.object({
+    technical_analysis: z.object({status: sectionStatusSchema, reason: prose.optional()}).optional(),
+  }).optional().catch(undefined),
+  diagnostics: z.object({
+    missing_items: missingItemsSchema,
+    notes: z.array(prose).max(100).catch([]).default([]),
+  }).optional().catch(undefined),
 }).superRefine((r,ctx)=>{
  const valid=new Set(r.sources.map(s=>s.id));
  if(valid.size!==r.sources.length) ctx.addIssue({code:"custom",message:"출처 ID가 중복됩니다."});
@@ -47,10 +203,141 @@ export const reportSchema=z.object({
 export const packetSchema=z.object({snapshot:snapshotSchema.optional(),report:reportSchema.optional()}).refine(d=>d.snapshot||d.report,"포트폴리오 또는 보고서가 필요합니다.");
 export type Snapshot=z.infer<typeof snapshotSchema>;
 export type ResearchReport=z.infer<typeof reportSchema>;
-export type Role="portfolio"|"macro"|"synthesis";
-export type Job={id:string,status:string,created_at:string,updated_at:string,error:string|null};
+export const researchRoles = ["portfolio", "macro", "synthesis"] as const;
+export const agentRoles = [...researchRoles, "technical_analysis"] as const;
+type ResearchRole = typeof researchRoles[number];
+export type Role = typeof agentRoles[number];
+export type Job={id:string,status:string,created_at:string,updated_at:string,error:string|null,technical_error?:string};
 export type Workspace={revision?:string|null;snapshot:Snapshot|null,report:ResearchReport|null,updated_at:string|null,heartbeat:string|null,worker_status:string|null,has_token:boolean,job:Job|null};
 export const blankWorkspace:Workspace={snapshot:null,report:null,updated_at:null,heartbeat:null,worker_status:null,has_token:false,job:null};
-export const labels:Record<Role,{name:string,sub:string,number:string}>={portfolio:{name:"포트폴리오 분석가",sub:"기업 · 뉴스 · 집중 위험",number:"01"},macro:{name:"글로벌 거시 분석가",sub:"금리 · 경기 · 환율",number:"02"},synthesis:{name:"종합 리서치 편집자",sub:"충돌 검토 · 최종 보고서",number:"03"}};
+export const labels: Record<Role, {name: string; sub: string; number: string; tab: string}> = {
+  portfolio: {name: "포트폴리오 분석가", sub: "기업 · 뉴스 · 집중 위험", number: "01", tab: "기업·포트폴리오"},
+  macro: {name: "글로벌 거시 분석가", sub: "금리 · 경기 · 환율", number: "02", tab: "거시경제"},
+  synthesis: {name: "종합 리서치 편집자", sub: "충돌 검토 · 종합 판단", number: "03", tab: "종합 판단"},
+  technical_analysis: {name: "기술적 분석 에이전트", sub: "이동평균 · 모멘텀 · 거래량", number: "04", tab: "기술적 분석"},
+};
 export function formattedAt(value?:string|null){return value?new Intl.DateTimeFormat("ko-KR",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",timeZone:"Asia/Seoul",hour12:false}).format(new Date(value))+" KST":"기록 없음";}
+export function formatPriceHistoryDate(value: string): string {
+  return value.includes("T") ? formattedAt(value) : value;
+}
 export function won(value:number){return "₩"+Math.round(value).toLocaleString("ko-KR");}
+
+/* --- Diagnostics helpers (added) --- */
+
+/** Derive one stage's display status, preferring the backend's explicit
+ *  `section_status` and falling back to the legacy ok/failed + missing items. */
+export function stageDiagnostic(
+  key: ResearchRole,
+  stage: ResearchReport[ResearchRole],
+): SectionDiagnostic {
+  const status: SectionStatus =
+    stage.section_status ??
+    (stage.status === "ok"
+      ? (stage.missing_items?.length ? "partial" : "completed")
+      : "failed");
+  return {
+    key,
+    label: labels[key].name,
+    status,
+    reason: stage.reason,
+    missing_items: stage.missing_items ?? [],
+  };
+}
+
+/** Aggregate the technical-analysis entries into one diagnostic row.
+ *  Returns null when the report carries no technical analysis at all. */
+export function technicalAnalysisDiagnostic(
+  report: ResearchReport,
+): SectionDiagnostic | null {
+  const items = report.technical_analysis ?? [];
+  const stage = report.section_status?.technical_analysis;
+  if (!items.length && !stage) return null;
+  const statuses = items.map((t) => t.status ?? (t.indicators ? "partial" : "failed"));
+  const inferredStatus: SectionStatus = statuses.every((s) => s === "completed")
+    ? "completed"
+    : statuses.every((s) => s === "failed")
+      ? "failed"
+      : "partial";
+  return {
+    key: "technical_analysis",
+    label: labels.technical_analysis.name,
+    status: stage?.status ?? inferredStatus,
+    reason: stage?.reason ?? items.map((t) => t.reason).find(Boolean),
+    missing_items: [...new Set(items.flatMap((t) => t.missing_items ?? []))],
+  };
+}
+
+/** Aggregate the price-history entries into one diagnostic row.
+ *  Returns null when the report carries no price-history status at all. */
+export function priceHistoryDiagnostic(
+  report: ResearchReport,
+): SectionDiagnostic | null {
+  const items = report.price_history_status ?? [];
+  if (!items.length) return null;
+  const missing = items.filter((p) => p.status !== "ok");
+  const status: SectionStatus =
+    missing.length === 0
+      ? "completed"
+      : missing.length === items.length
+        ? "failed"
+        : "partial";
+  return {
+    key: "price_history",
+    label: "가격 이력",
+    status,
+    reason: missing.map((p) => p.reason).find(Boolean),
+    missing_items: missing.map((p) =>
+      p.reason ? `${p.symbol}: ${p.reason}` : p.symbol,
+    ),
+  };
+}
+
+/** All per-section diagnostics for a report, in display order:
+ *  portfolio / macro / synthesis, then technical analysis and price
+ *  history when present. */
+export function sectionDiagnostics(report: ResearchReport): SectionDiagnostic[] {
+  const rows: SectionDiagnostic[] = researchRoles.map(
+    (key) => stageDiagnostic(key, report[key]),
+  );
+  const ta = technicalAnalysisDiagnostic(report);
+  if (ta) rows.push(ta);
+  const ph = priceHistoryDiagnostic(report);
+  if (ph) rows.push(ph);
+  return rows;
+}
+
+export function mainReportComplete(report: ResearchReport): boolean {
+  if (report.complete) return true;
+  // Reports from the previous four-stage completion rule may have a complete
+  // main report and an incomplete technical section.
+  const technical = technicalAnalysisDiagnostic(report);
+  return !!technical && technical.status !== "completed" && researchRoles.every(key =>
+    report[key].status === "ok" && report[key].section_status === "completed" &&
+    report[key].report.findings.length > 0,
+  );
+}
+
+export function researchMissingItems(report: ResearchReport): string[] {
+  const items = [
+    ...(report.missing_items ?? []),
+    ...(report.diagnostics?.missing_items ?? []),
+    ...researchRoles.flatMap(key => report[key].missing_items),
+  ];
+  return [...new Set(items)];
+}
+
+/** Find one ticker's technical analysis, or undefined when absent. */
+export function getTechnicalAnalysis(
+  report: ResearchReport | null | undefined,
+  symbol: string,
+): TechnicalAnalysis | undefined {
+  return report?.technical_analysis?.find((t) => t.symbol === symbol);
+}
+
+/** Find one ticker's price-history status, or undefined when absent. */
+export function getPriceHistoryStatus(
+  report: ResearchReport | null | undefined,
+  symbol: string,
+): PriceHistoryStatus | undefined {
+  return report?.price_history_status?.find((p) => p.symbol === symbol);
+}

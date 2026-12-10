@@ -11,6 +11,8 @@ import copy
 import json
 import re
 
+from model_runtime import CODEX_USAGE_LIMIT, ModelOutputError
+
 
 def _source_text(sources):
     return '\n'.join(str(s.get('title', '')) + '\n' + str(s.get('content', '')) for s in sources)
@@ -142,6 +144,90 @@ REPAIR_COUNTERPOINTS = (
     '관측한 거시 지표만으로 실제 영향의 크기와 발생 시점을 단정할 수 없다.',
 )
 
+FUND_EQUITY_EXPOSURE = re.compile(
+    r'\b(?:invests? (?:primarily |principally )?in equity securities|compiling a portfolio of equity securities)\b',
+    re.I,
+)
+OVERSEAS_FINANCING_EXPOSURE = re.compile(
+    r'해외\s*(?:종속기업|법인|자회사)(?:이|가|의)?\s*(?:활용할 수 있는\s*)?'
+    r'(?:차입\s*한도|대출\s*한도)(?:를|을)?\s*(?:확보|유지)'
+)
+
+
+def _official_exposure(payload, pattern):
+    if not payload.get('compact_contract') or not payload.get('positions'):
+        return None
+    symbol = payload['positions'][0]['symbol']
+    groups = payload['source_groups']
+    return next((s for s in payload['sources'] if s['id'] in groups['portfolio']
+                 and s.get('primary') is True and symbol in s.get('symbols', [])
+                 and s.get('kind') in ('filing_excerpt', 'fund_document')
+                 and pattern.search(str(s.get('content', '')))), None)
+
+
+def _rate_candidate(payload, company, *, subject, observation, mechanism, timeframe, counterpoint, monitor,
+                    treasury_only=False):
+    if company is None:
+        return None
+    from agents import Finding, Report
+    from evidence_grounding import observation_choices, source_json
+
+    symbol = payload['positions'][0]['symbol']
+    treasury_rates = []
+    policy_rates = []
+    for source in payload['sources']:
+        if (source.get('kind') != 'indicator' or source['id'] not in payload['source_groups']['macro']
+                or source['id'] == company['id']):
+            continue
+        series = source_json(source)
+        if not series.get('observations'):
+            continue
+        if series.get('series_id') in ('DGS2', 'DGS5', 'DGS10', 'DGS30'):
+            treasury_rates.append(source)
+        elif not treasury_only and _interest_series(source):
+            policy_rates.append(source)
+    rates = treasury_rates or policy_rates
+    observed = next(iter(observation_choices(rates)), None)
+    if observed is None:
+        return None
+    rate_id = observed['evidence_id']
+    rate = next(s for s in rates if s['id'] == rate_id)
+    finding = Finding(subject=f'{symbol} {subject}', kind='scenario', confidence='medium',
+        claim=(f'[{symbol}] 기업 관측: {observation}\n거시 관측: ' + observed['text'] +
+               f'\n전달 경로: {mechanism}\n시간축: {timeframe}'),
+        counterpoint=counterpoint, revisit_when=monitor,
+        evidence_ids=[company['id'], rate_id])
+    scoped = {**payload, 'sources': [company, rate],
+              'source_groups': {'portfolio': [company['id']], 'macro': [rate_id]}}
+    return Report(summary='', findings=[finding], conflicts=[], watchlist=[], limitations=[]), scoped
+
+
+def equity_fund_rate_candidate(payload):
+    if payload.get('asset_type') != 'fund':
+        return None
+    return _rate_candidate(payload, _official_exposure(payload, FUND_EQUITY_EXPOSURE),
+        subject='편입 주식의 금리 민감도',
+        observation='투자설명서에 주식 포트폴리오를 구성하는 운용 방식이 설명되어 있다.',
+        mechanism='관측된 금리 수준이 이어지고 투자자가 편입 주식에 요구하는 할인율이 높아진다면, '
+                  '편입 주식의 평가액 하락이 펀드 순자산가치에 부담으로 이어질 수 있다.',
+        timeframe='단기 시장 가격과 이후 순자산가치 반영 여부',
+        counterpoint='편입 기업의 예상 현금흐름이 개선되면 할인율 부담의 영향이 제한될 수 있다.',
+        monitor='같은 금리 지표의 다음 관측과 펀드 순자산가치의 변화를 대조한다.')
+
+
+def overseas_financing_rate_candidate(payload):
+    if payload.get('asset_type') != 'company':
+        return None
+    return _rate_candidate(payload, _official_exposure(payload, OVERSEAS_FINANCING_EXPOSURE),
+        subject='해외 종속기업의 신규 조달 조건',
+        observation='공시는 해외 종속기업이 활용할 수 있는 차입한도를 확보했다고 설명한다.',
+        mechanism='해외 종속기업이 차입한도로 신규 달러 자금을 조달하고 미국 국채금리 상승분이 '
+                  '신규 대출 금리에 전가된다면, 조달 비용이 높아질 수 있다.',
+        timeframe='신규 달러 차입이 실제로 실행되는 시점',
+        counterpoint='차입한도를 쓰지 않거나 조달 금리를 미리 고정하면 실제 영향이 제한될 수 있다.',
+        monitor='다음 공시에서 신규 차입의 실행 여부, 통화 및 금리 조건을 확인한다.',
+        treasury_only=True)
+
 
 def linkage_repair_schema(schema, payload):
     """Leave normal schemas intact; bound only an already-failed rewrite."""
@@ -209,7 +295,7 @@ def repair_cross_citations(model, role, bundle, all_item_ids, reviewed):
     sources = {s['id']: s for s in bundle['sources']}
     changed = False
     result = []
-    for decision in reviewed.decisions:
+    for index, decision in enumerate(reviewed.decisions):
         item = items[decision.item_id]
         allowed = set(item.get('evidence_ids', []))
         extra = [q for q in decision.quotes if q.evidence_id not in allowed]
@@ -243,6 +329,8 @@ def repair_cross_citations(model, role, bundle, all_item_ids, reviewed):
         except Exception as exc:
             # No HTTP retry, no exception body or credentials in the log.
             print('[인용 재검토 미완료] ' + item['item_id'] + ' · ' + type(exc).__name__, flush=True)
+            if isinstance(exc, ModelOutputError) and exc.code == CODEX_USAGE_LIMIT:
+                return EvidenceReview(decisions=[*result, decision, *reviewed.decisions[index + 1:]])
         result.append(decision)
     return EvidenceReview(decisions=result) if changed else reviewed
 
