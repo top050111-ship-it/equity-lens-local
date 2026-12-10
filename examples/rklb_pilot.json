@@ -1,0 +1,391 @@
+{
+  "version": 1,
+  "as_of": "2025-11-10T22:00:00+00:00",
+  "snapshot": {
+    "as_of": "2025-11-10T22:00:00+00:00",
+    "positions": [
+      {
+        "symbol": "RKLB",
+        "name": "Rocket Lab",
+        "market": "NASDAQ",
+        "currency": "USD",
+        "weight_pct": 100,
+        "price_quality": "비교용 단일 종목 · 실계좌 평가 없음"
+      }
+    ],
+    "warnings": []
+  },
+  "portfolio": {
+    "sources": [
+      {
+        "id": "Ec6cce09aceb7",
+        "provider": "SEC",
+        "title": "RKLB 재무수치 2025-09-30 quarter 1",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+        "content": "{\"symbol\":\"RKLB\",\"period_start\":\"2025-07-01\",\"period_end\":\"2025-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"filed\":\"2025-11-10\",\"accession\":\"0001819994-25-000021\",\"period_label\":\"3개월 단일분기\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"155080000\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"amount_field\":null,\"display\":\"155.08 million USD\"}]}",
+        "observed_at": "2025-11-10T00:00:00+00:00",
+        "retrieved_at": "2026-12-06T20:01:46.753345+00:00",
+        "kind": "financial",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": true,
+        "content_scope": "API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함",
+        "period_end": "2025-09-30",
+        "period_start": "2025-07-01",
+        "basis": "quarter",
+        "accession": "0001819994-25-000021"
+      },
+      {
+        "id": "E919be587213d",
+        "provider": "SEC",
+        "title": "RKLB 재무수치 2025-09-30 ytd 1",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+        "content": "{\"symbol\":\"RKLB\",\"period_start\":\"2025-01-01\",\"period_end\":\"2025-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"filed\":\"2025-11-10\",\"accession\":\"0001819994-25-000021\",\"period_label\":\"누적 9개월\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"422147000\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"amount_field\":null,\"display\":\"422.15 million USD\"}]}",
+        "observed_at": "2025-11-10T00:00:00+00:00",
+        "retrieved_at": "2026-12-06T20:01:46.753463+00:00",
+        "kind": "financial",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": true,
+        "content_scope": "API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함",
+        "period_end": "2025-09-30",
+        "period_start": "2025-01-01",
+        "basis": "ytd",
+        "accession": "0001819994-25-000021"
+      },
+      {
+        "id": "E29d42c38c4a3",
+        "provider": "SEC",
+        "title": "RKLB 재무수치 2024-09-30 quarter 1",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+        "content": "{\"symbol\":\"RKLB\",\"period_start\":\"2024-07-01\",\"period_end\":\"2024-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"filed\":\"2025-11-10\",\"accession\":\"0001819994-25-000021\",\"period_label\":\"3개월 단일분기\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"104808000\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"amount_field\":null,\"display\":\"104.81 million USD\"}]}",
+        "observed_at": "2025-11-10T00:00:00+00:00",
+        "retrieved_at": "2026-12-06T20:01:46.753504+00:00",
+        "kind": "financial",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": true,
+        "content_scope": "API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함",
+        "period_end": "2024-09-30",
+        "period_start": "2024-07-01",
+        "basis": "quarter",
+        "accession": "0001819994-25-000021"
+      },
+      {
+        "id": "E85af0dfee9e5",
+        "provider": "SEC",
+        "title": "RKLB 재무수치 2024-09-30 ytd 1",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+        "content": "{\"symbol\":\"RKLB\",\"period_start\":\"2024-01-01\",\"period_end\":\"2024-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"filed\":\"2025-11-10\",\"accession\":\"0001819994-25-000021\",\"period_label\":\"누적 9개월\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"303826000\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"amount_field\":null,\"display\":\"303.83 million USD\"}]}",
+        "observed_at": "2025-11-10T00:00:00+00:00",
+        "retrieved_at": "2026-12-06T20:01:46.753554+00:00",
+        "kind": "financial",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": true,
+        "content_scope": "API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함",
+        "period_end": "2024-09-30",
+        "period_start": "2024-01-01",
+        "basis": "ytd",
+        "accession": "0001819994-25-000021"
+      },
+      {
+        "id": "E248845aaab47",
+        "provider": "EQUITY LENS · Decimal 계산",
+        "title": "RKLB 매출 전년 동기 대비 증감률 2025-09-30 quarter",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+        "content": "{\"name\":\"revenue_yoy\",\"label\":\"매출 전년 동기 대비 증감률\",\"value\":\"47.97\",\"unit\":\"%\",\"start\":\"2025-07-01\",\"end\":\"2025-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"formula\":\"(current_revenue/prior_revenue-1)*100\",\"inputs\":[{\"metric\":\"revenue\",\"value\":\"155080000\",\"unit\":\"USD\",\"start\":\"2025-07-01\",\"end\":\"2025-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"evidence_id\":\"Ec6cce09aceb7\"},{\"metric\":\"revenue\",\"value\":\"104808000\",\"unit\":\"USD\",\"start\":\"2024-07-01\",\"end\":\"2024-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"evidence_id\":\"E29d42c38c4a3\"}]}",
+        "observed_at": "2025-11-10T00:00:00+00:00",
+        "retrieved_at": "2026-12-06T20:01:46.753632+00:00",
+        "kind": "calculation",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": false,
+        "content_scope": "원자료를 코드로 계산; 공식기관 발표 지표가 아님",
+        "period_end": "2025-09-30",
+        "input_evidence_ids": [
+          "Ec6cce09aceb7",
+          "E29d42c38c4a3"
+        ]
+      },
+      {
+        "id": "Ea7ade023b1c5",
+        "provider": "EQUITY LENS · Decimal 계산",
+        "title": "RKLB 매출 전년 동기 대비 증감률 2025-09-30 ytd",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+        "content": "{\"name\":\"revenue_yoy\",\"label\":\"매출 전년 동기 대비 증감률\",\"value\":\"38.94\",\"unit\":\"%\",\"start\":\"2025-01-01\",\"end\":\"2025-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"formula\":\"(current_revenue/prior_revenue-1)*100\",\"inputs\":[{\"metric\":\"revenue\",\"value\":\"422147000\",\"unit\":\"USD\",\"start\":\"2025-01-01\",\"end\":\"2025-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"evidence_id\":\"E919be587213d\"},{\"metric\":\"revenue\",\"value\":\"303826000\",\"unit\":\"USD\",\"start\":\"2024-01-01\",\"end\":\"2024-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"evidence_id\":\"E85af0dfee9e5\"}]}",
+        "observed_at": "2025-11-10T00:00:00+00:00",
+        "retrieved_at": "2026-12-06T20:01:46.753689+00:00",
+        "kind": "calculation",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": false,
+        "content_scope": "원자료를 코드로 계산; 공식기관 발표 지표가 아님",
+        "period_end": "2025-09-30",
+        "input_evidence_ids": [
+          "E919be587213d",
+          "E85af0dfee9e5"
+        ]
+      },
+      {
+        "id": "E06a795f2104a",
+        "provider": "EQUITY LENS · 공식 재무 재구성",
+        "title": "RKLB 최신 quarter 재무 묶음 1",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+        "content": "{\"symbol\":\"RKLB\",\"start\":\"2025-07-01\",\"end\":\"2025-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"155080000\",\"filed\":\"2025-11-10\"}],\"note\":\"공식 API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.\"}",
+        "observed_at": "2025-11-10T00:00:00+00:00",
+        "retrieved_at": "2026-12-06T20:01:46.753838+00:00",
+        "kind": "financial_summary",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": false,
+        "period_end": "2025-09-30",
+        "period_start": "2025-07-01",
+        "basis": "quarter",
+        "input_evidence_ids": [
+          "Ec6cce09aceb7"
+        ],
+        "content_scope": "공식 재무수치 재배열; 원자료 API 계정·기간을 별도 보존"
+      },
+      {
+        "id": "E6f8534e52ebe",
+        "provider": "EQUITY LENS · 공식 재무 재구성",
+        "title": "RKLB 최신 ytd 재무 묶음 1",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+        "content": "{\"symbol\":\"RKLB\",\"start\":\"2025-01-01\",\"end\":\"2025-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"422147000\",\"filed\":\"2025-11-10\"}],\"note\":\"공식 API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.\"}",
+        "observed_at": "2025-11-10T00:00:00+00:00",
+        "retrieved_at": "2026-12-06T20:01:46.753881+00:00",
+        "kind": "financial_summary",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": false,
+        "period_end": "2025-09-30",
+        "period_start": "2025-01-01",
+        "basis": "ytd",
+        "input_evidence_ids": [
+          "E919be587213d"
+        ],
+        "content_scope": "공식 재무수치 재배열; 원자료 API 계정·기간을 별도 보존"
+      },
+      {
+        "id": "E0aacd34776aa",
+        "provider": "Rocket Lab · Form 10-Q",
+        "title": "Rocket Lab · Space Systems 부문 3분기 매출",
+        "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/rklb-20250930.htm",
+        "content": "Space systems revenue was $114.2 million for the three months ended September 30, 2025, an increase of $30.3 million, or 36%",
+        "observed_at": null,
+        "retrieved_at": "2026-12-06T20:01:46.753919+00:00",
+        "kind": "filing_excerpt",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": true,
+        "content_scope": "10-Q MD&A 부문 매출 문장의 연속 발췌",
+        "period_end": "2025-09-30"
+      },
+      {
+        "id": "Eb7cb2c73d306",
+        "provider": "Rocket Lab IR",
+        "title": "Neutron 첫 발사의 자격시험 조건 · 2025-11-10 발표",
+        "url": "https://investors.rocketlabcorp.com/news-releases/news-release-details/rocket-lab-announces-third-quarter-2025-financial-results-posts",
+        "content": "with the first launch thereafter, pending the successful completion of the vehicle’s qualification testing and acceptance program.",
+        "observed_at": null,
+        "retrieved_at": "2026-12-06T20:01:46.753948+00:00",
+        "kind": "filing_excerpt",
+        "symbols": [
+          "RKLB"
+        ],
+        "primary": true,
+        "content_scope": "발표 당시 조건부 계획의 원문 발췌"
+      }
+    ],
+    "dossiers": {
+      "RKLB": {
+        "symbol": "RKLB",
+        "sector": "space",
+        "asset_type": "company",
+        "records": [
+          {
+            "symbol": "RKLB",
+            "metric": "revenue",
+            "value": "155080000",
+            "start": "2025-07-01",
+            "end": "2025-09-30",
+            "basis": "quarter",
+            "unit": "USD",
+            "scope": "consolidated",
+            "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+            "filed": "2025-11-10",
+            "provider": "SEC",
+            "accession": "0001819994-25-000021",
+            "cik": "1819994",
+            "evidence_id": "Ec6cce09aceb7"
+          },
+          {
+            "symbol": "RKLB",
+            "metric": "revenue",
+            "value": "104808000",
+            "start": "2024-07-01",
+            "end": "2024-09-30",
+            "basis": "quarter",
+            "unit": "USD",
+            "scope": "consolidated",
+            "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+            "filed": "2025-11-10",
+            "provider": "SEC",
+            "accession": "0001819994-25-000021",
+            "cik": "1819994",
+            "evidence_id": "E29d42c38c4a3"
+          },
+          {
+            "symbol": "RKLB",
+            "metric": "revenue",
+            "value": "422147000",
+            "start": "2025-01-01",
+            "end": "2025-09-30",
+            "basis": "ytd",
+            "unit": "USD",
+            "scope": "consolidated",
+            "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+            "filed": "2025-11-10",
+            "provider": "SEC",
+            "accession": "0001819994-25-000021",
+            "cik": "1819994",
+            "evidence_id": "E919be587213d"
+          },
+          {
+            "symbol": "RKLB",
+            "metric": "revenue",
+            "value": "303826000",
+            "start": "2024-01-01",
+            "end": "2024-09-30",
+            "basis": "ytd",
+            "unit": "USD",
+            "scope": "consolidated",
+            "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+            "filed": "2025-11-10",
+            "provider": "SEC",
+            "accession": "0001819994-25-000021",
+            "cik": "1819994",
+            "evidence_id": "E85af0dfee9e5"
+          }
+        ],
+        "metrics": [
+          {
+            "name": "revenue_yoy",
+            "label": "매출 전년 동기 대비 증감률",
+            "value": "47.97",
+            "unit": "%",
+            "start": "2025-07-01",
+            "end": "2025-09-30",
+            "basis": "quarter",
+            "scope": "consolidated",
+            "formula": "(current_revenue/prior_revenue-1)*100",
+            "inputs": [
+              {
+                "metric": "revenue",
+                "value": "155080000",
+                "unit": "USD",
+                "start": "2025-07-01",
+                "end": "2025-09-30",
+                "basis": "quarter",
+                "scope": "consolidated",
+                "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+                "evidence_id": "Ec6cce09aceb7"
+              },
+              {
+                "metric": "revenue",
+                "value": "104808000",
+                "unit": "USD",
+                "start": "2024-07-01",
+                "end": "2024-09-30",
+                "basis": "quarter",
+                "scope": "consolidated",
+                "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+                "evidence_id": "E29d42c38c4a3"
+              }
+            ],
+            "evidence_id": "E248845aaab47"
+          },
+          {
+            "name": "revenue_yoy",
+            "label": "매출 전년 동기 대비 증감률",
+            "value": "38.94",
+            "unit": "%",
+            "start": "2025-01-01",
+            "end": "2025-09-30",
+            "basis": "ytd",
+            "scope": "consolidated",
+            "formula": "(current_revenue/prior_revenue-1)*100",
+            "inputs": [
+              {
+                "metric": "revenue",
+                "value": "422147000",
+                "unit": "USD",
+                "start": "2025-01-01",
+                "end": "2025-09-30",
+                "basis": "ytd",
+                "scope": "consolidated",
+                "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+                "evidence_id": "E919be587213d"
+              },
+              {
+                "metric": "revenue",
+                "value": "303826000",
+                "unit": "USD",
+                "start": "2024-01-01",
+                "end": "2024-09-30",
+                "basis": "ytd",
+                "scope": "consolidated",
+                "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+                "evidence_id": "E85af0dfee9e5"
+              }
+            ],
+            "evidence_id": "Ea7ade023b1c5"
+          }
+        ],
+        "source_ids": [
+          "Ec6cce09aceb7",
+          "E919be587213d",
+          "E29d42c38c4a3",
+          "E85af0dfee9e5",
+          "E248845aaab47",
+          "Ea7ade023b1c5",
+          "E06a795f2104a",
+          "E6f8534e52ebe",
+          "E0aacd34776aa",
+          "Eb7cb2c73d306"
+        ],
+        "warnings": [],
+        "questions": []
+      }
+    },
+    "warnings": []
+  },
+  "macro": {
+    "sources": [
+      {
+        "id": "E8641c607f960",
+        "provider": "FRED / Federal Reserve Board",
+        "title": "미국 10년물 국채금리",
+        "url": "https://fred.stlouisfed.org/series/DGS10",
+        "content": "{\"series_id\": \"DGS10\", \"units\": \"Percent\", \"frequency\": \"Daily\", \"observations\": [{\"date\": \"2025-11-10\", \"value\": \"4.13\"}, {\"date\": \"2025-11-07\", \"value\": \"4.11\"}, {\"date\": \"2025-11-06\", \"value\": \"4.11\"}]}",
+        "observed_at": null,
+        "retrieved_at": "2026-12-06T20:01:46.753997+00:00",
+        "kind": "indicator",
+        "content_scope": "H.15 일별 관측치, 단위 퍼센트"
+      }
+    ],
+    "warnings": [],
+    "coverage": "미국 10년물 국채금리 3개 관측일"
+  },
+  "note": "2025년 3분기 역사자료로 구성한 1종목 비교 예제. 100%는 단일 종목 시험 범위이며 실제 계좌 비중이 아닙니다."
+}

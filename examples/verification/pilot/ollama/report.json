@@ -1,0 +1,818 @@
+{
+  "portfolio": {
+    "status": "failed",
+    "report": {
+      "summary": "근거 검토를 통과한 분석이 없습니다.",
+      "findings": [],
+      "conflicts": [],
+      "watchlist": [],
+      "limitations": []
+    }
+  },
+  "macro": {
+    "status": "failed",
+    "report": {
+      "summary": "근거 검토를 통과한 분석이 없습니다.",
+      "findings": [],
+      "conflicts": [],
+      "watchlist": [],
+      "limitations": [
+        "수집 범위: 미국 10년물 국채금리 3개 관측일",
+        "선택된 공시 발췌·재무수치·지표·뉴스 범위의 분석이며 전체 공시 검토나 실시간 데이터를 보장하지 않습니다.",
+        "F0 제외: 원문에 없는 수치: 3; 관측 횟수를 실제 경과 일수로 잘못 표시함",
+        "통과한 주장이 없어 이 단계를 실패로 표시합니다."
+      ]
+    },
+    "quality_audit": [
+      {
+        "item_id": "A0_F0",
+        "accepted": false,
+        "reason": "원문에 없는 수치: 3; 관측 횟수를 실제 경과 일수로 잘못 표시함",
+        "quotes": []
+      },
+      {
+        "item_id": "A1_F0",
+        "accepted": false,
+        "reason": "원문에 없는 수치: 3; 관측 횟수를 실제 경과 일수로 잘못 표시함",
+        "quotes": []
+      }
+    ],
+    "diagnostic_draft": {
+      "verified": false,
+      "report": {
+        "summary": "",
+        "findings": [
+          {
+            "subject": "미국 10년물 국채금리",
+            "claim": "미국 10년물 국채금리 / Percent: 2025-11-10 = 4.13; 2025-11-07 = 4.11; 2025-11-06 = 4.11. 관측일은 대상 기간이며 발표 시각이 아님.\n조건부 해석: 10년물 국채금리가 3일간 상승했으나, 이는 단일 관측의 변동으로 해석할 수 없으며 조달비용 및 할인율에 부담을 주는 경로가 될 수 있다.",
+            "kind": "inference",
+            "evidence_ids": [
+              "E8641c607f960"
+            ],
+            "confidence": "medium",
+            "counterpoint": "국채금리 변동은 중앙은행의 정책 결정이나 시장 예측 변화에 의해 영향을 받을 수 있으나, 현재 시계열 데이터만으로는 이러한 원인을 명확히 할 수 없다.",
+            "revisit_when": "다음 동일 지표 발표에서 관측 방향과 전달 경로를 재검토합니다."
+          }
+        ],
+        "conflicts": [],
+        "watchlist": [],
+        "limitations": [
+          "수집 범위: 미국 10년물 국채금리 3개 관측일",
+          "선택된 공시 발췌·재무수치·지표·뉴스 범위의 분석이며 전체 공시 검토나 실시간 데이터를 보장하지 않습니다."
+        ]
+      },
+      "previous_attempt": {
+        "verified": false,
+        "report": {
+          "summary": "",
+          "findings": [
+            {
+              "subject": "미국 10년물 국채금리",
+              "claim": "미국 10년물 국채금리 / Percent: 2025-11-10 = 4.13; 2025-11-07 = 4.11; 2025-11-06 = 4.11. 관측일은 대상 기간이며 발표 시각이 아님.\n조건부 해석: 10년물 국채금리가 3일간 연속 상승세를 보인 것으로, 이는 기관투자자들의 금리 기대치 상승에 대한 반응일 수 있다.",
+              "kind": "inference",
+              "evidence_ids": [
+                "E8641c607f960"
+              ],
+              "confidence": "medium",
+              "counterpoint": "국채금리 상승은 대출 비용 증가로 인한 경제 활동 약화 위험을 암시할 수 있으나, 이는 현재 시장의 금리 기대치 수준에 따라 달라질 수 있다.",
+              "revisit_when": "다음 동일 지표 발표에서 관측 방향과 전달 경로를 재검토합니다."
+            }
+          ],
+          "conflicts": [],
+          "watchlist": [],
+          "limitations": []
+        }
+      }
+    }
+  },
+  "synthesis": {
+    "status": "failed",
+    "report": {
+      "summary": "근거 검토를 통과한 분석이 없습니다.",
+      "findings": [],
+      "conflicts": [],
+      "watchlist": [],
+      "limitations": []
+    }
+  },
+  "sources": [
+    {
+      "id": "Ec6cce09aceb7",
+      "provider": "SEC",
+      "title": "RKLB 재무수치 2025-09-30 quarter 1",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+      "content": "{\"symbol\":\"RKLB\",\"period_start\":\"2025-07-01\",\"period_end\":\"2025-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"filed\":\"2025-11-10\",\"accession\":\"0001819994-25-000021\",\"period_label\":\"3개월 단일분기\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"155080000\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"amount_field\":null,\"display\":\"155.08 million USD\"}]}",
+      "observed_at": "2025-11-10T00:00:00+00:00",
+      "retrieved_at": "2026-12-06T20:01:46.753345+00:00",
+      "kind": "financial",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": true,
+      "content_scope": "API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함",
+      "period_end": "2025-09-30",
+      "period_start": "2025-07-01",
+      "basis": "quarter",
+      "accession": "0001819994-25-000021"
+    },
+    {
+      "id": "E919be587213d",
+      "provider": "SEC",
+      "title": "RKLB 재무수치 2025-09-30 ytd 1",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+      "content": "{\"symbol\":\"RKLB\",\"period_start\":\"2025-01-01\",\"period_end\":\"2025-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"filed\":\"2025-11-10\",\"accession\":\"0001819994-25-000021\",\"period_label\":\"누적 9개월\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"422147000\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"amount_field\":null,\"display\":\"422.15 million USD\"}]}",
+      "observed_at": "2025-11-10T00:00:00+00:00",
+      "retrieved_at": "2026-12-06T20:01:46.753463+00:00",
+      "kind": "financial",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": true,
+      "content_scope": "API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함",
+      "period_end": "2025-09-30",
+      "period_start": "2025-01-01",
+      "basis": "ytd",
+      "accession": "0001819994-25-000021"
+    },
+    {
+      "id": "E29d42c38c4a3",
+      "provider": "SEC",
+      "title": "RKLB 재무수치 2024-09-30 quarter 1",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+      "content": "{\"symbol\":\"RKLB\",\"period_start\":\"2024-07-01\",\"period_end\":\"2024-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"filed\":\"2025-11-10\",\"accession\":\"0001819994-25-000021\",\"period_label\":\"3개월 단일분기\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"104808000\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"amount_field\":null,\"display\":\"104.81 million USD\"}]}",
+      "observed_at": "2025-11-10T00:00:00+00:00",
+      "retrieved_at": "2026-12-06T20:01:46.753504+00:00",
+      "kind": "financial",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": true,
+      "content_scope": "API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함",
+      "period_end": "2024-09-30",
+      "period_start": "2024-07-01",
+      "basis": "quarter",
+      "accession": "0001819994-25-000021"
+    },
+    {
+      "id": "E85af0dfee9e5",
+      "provider": "SEC",
+      "title": "RKLB 재무수치 2024-09-30 ytd 1",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+      "content": "{\"symbol\":\"RKLB\",\"period_start\":\"2024-01-01\",\"period_end\":\"2024-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"filed\":\"2025-11-10\",\"accession\":\"0001819994-25-000021\",\"period_label\":\"누적 9개월\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"303826000\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"amount_field\":null,\"display\":\"303.83 million USD\"}]}",
+      "observed_at": "2025-11-10T00:00:00+00:00",
+      "retrieved_at": "2026-12-06T20:01:46.753554+00:00",
+      "kind": "financial",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": true,
+      "content_scope": "API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함",
+      "period_end": "2024-09-30",
+      "period_start": "2024-01-01",
+      "basis": "ytd",
+      "accession": "0001819994-25-000021"
+    },
+    {
+      "id": "E248845aaab47",
+      "provider": "EQUITY LENS · Decimal 계산",
+      "title": "RKLB 매출 전년 동기 대비 증감률 2025-09-30 quarter",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+      "content": "{\"name\":\"revenue_yoy\",\"label\":\"매출 전년 동기 대비 증감률\",\"value\":\"47.97\",\"unit\":\"%\",\"start\":\"2025-07-01\",\"end\":\"2025-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"formula\":\"(current_revenue/prior_revenue-1)*100\",\"inputs\":[{\"metric\":\"revenue\",\"value\":\"155080000\",\"unit\":\"USD\",\"start\":\"2025-07-01\",\"end\":\"2025-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"evidence_id\":\"Ec6cce09aceb7\"},{\"metric\":\"revenue\",\"value\":\"104808000\",\"unit\":\"USD\",\"start\":\"2024-07-01\",\"end\":\"2024-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"evidence_id\":\"E29d42c38c4a3\"}]}",
+      "observed_at": "2025-11-10T00:00:00+00:00",
+      "retrieved_at": "2026-12-06T20:01:46.753632+00:00",
+      "kind": "calculation",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": false,
+      "content_scope": "원자료를 코드로 계산; 공식기관 발표 지표가 아님",
+      "period_end": "2025-09-30",
+      "input_evidence_ids": [
+        "Ec6cce09aceb7",
+        "E29d42c38c4a3"
+      ]
+    },
+    {
+      "id": "Ea7ade023b1c5",
+      "provider": "EQUITY LENS · Decimal 계산",
+      "title": "RKLB 매출 전년 동기 대비 증감률 2025-09-30 ytd",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+      "content": "{\"name\":\"revenue_yoy\",\"label\":\"매출 전년 동기 대비 증감률\",\"value\":\"38.94\",\"unit\":\"%\",\"start\":\"2025-01-01\",\"end\":\"2025-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"formula\":\"(current_revenue/prior_revenue-1)*100\",\"inputs\":[{\"metric\":\"revenue\",\"value\":\"422147000\",\"unit\":\"USD\",\"start\":\"2025-01-01\",\"end\":\"2025-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"evidence_id\":\"E919be587213d\"},{\"metric\":\"revenue\",\"value\":\"303826000\",\"unit\":\"USD\",\"start\":\"2024-01-01\",\"end\":\"2024-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"tag\":\"us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax\",\"evidence_id\":\"E85af0dfee9e5\"}]}",
+      "observed_at": "2025-11-10T00:00:00+00:00",
+      "retrieved_at": "2026-12-06T20:01:46.753689+00:00",
+      "kind": "calculation",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": false,
+      "content_scope": "원자료를 코드로 계산; 공식기관 발표 지표가 아님",
+      "period_end": "2025-09-30",
+      "input_evidence_ids": [
+        "E919be587213d",
+        "E85af0dfee9e5"
+      ]
+    },
+    {
+      "id": "E06a795f2104a",
+      "provider": "EQUITY LENS · 공식 재무 재구성",
+      "title": "RKLB 최신 quarter 재무 묶음 1",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+      "content": "{\"symbol\":\"RKLB\",\"start\":\"2025-07-01\",\"end\":\"2025-09-30\",\"basis\":\"quarter\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"155080000\",\"filed\":\"2025-11-10\"}],\"note\":\"공식 API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.\"}",
+      "observed_at": "2025-11-10T00:00:00+00:00",
+      "retrieved_at": "2026-12-06T20:01:46.753838+00:00",
+      "kind": "financial_summary",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": false,
+      "period_end": "2025-09-30",
+      "period_start": "2025-07-01",
+      "basis": "quarter",
+      "input_evidence_ids": [
+        "Ec6cce09aceb7"
+      ],
+      "content_scope": "공식 재무수치 재배열; 원자료 API 계정·기간을 별도 보존"
+    },
+    {
+      "id": "E6f8534e52ebe",
+      "provider": "EQUITY LENS · 공식 재무 재구성",
+      "title": "RKLB 최신 ytd 재무 묶음 1",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/0001819994-25-000021-index.html",
+      "content": "{\"symbol\":\"RKLB\",\"start\":\"2025-01-01\",\"end\":\"2025-09-30\",\"basis\":\"ytd\",\"scope\":\"consolidated\",\"unit\":\"USD\",\"facts\":[{\"metric\":\"revenue\",\"value\":\"422147000\",\"filed\":\"2025-11-10\"}],\"note\":\"공식 API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.\"}",
+      "observed_at": "2025-11-10T00:00:00+00:00",
+      "retrieved_at": "2026-12-06T20:01:46.753881+00:00",
+      "kind": "financial_summary",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": false,
+      "period_end": "2025-09-30",
+      "period_start": "2025-01-01",
+      "basis": "ytd",
+      "input_evidence_ids": [
+        "E919be587213d"
+      ],
+      "content_scope": "공식 재무수치 재배열; 원자료 API 계정·기간을 별도 보존"
+    },
+    {
+      "id": "E0aacd34776aa",
+      "provider": "Rocket Lab · Form 10-Q",
+      "title": "Rocket Lab · Space Systems 부문 3분기 매출",
+      "url": "https://www.sec.gov/Archives/edgar/data/1819994/000181999425000021/rklb-20250930.htm",
+      "content": "Space systems revenue was $114.2 million for the three months ended September 30, 2025, an increase of $30.3 million, or 36%",
+      "observed_at": null,
+      "retrieved_at": "2026-12-06T20:01:46.753919+00:00",
+      "kind": "filing_excerpt",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": true,
+      "content_scope": "10-Q MD&A 부문 매출 문장의 연속 발췌",
+      "period_end": "2025-09-30"
+    },
+    {
+      "id": "Eb7cb2c73d306",
+      "provider": "Rocket Lab IR",
+      "title": "Neutron 첫 발사의 자격시험 조건 · 2025-11-10 발표",
+      "url": "https://investors.rocketlabcorp.com/news-releases/news-release-details/rocket-lab-announces-third-quarter-2025-financial-results-posts",
+      "content": "with the first launch thereafter, pending the successful completion of the vehicle’s qualification testing and acceptance program.",
+      "observed_at": null,
+      "retrieved_at": "2026-12-06T20:01:46.753948+00:00",
+      "kind": "filing_excerpt",
+      "symbols": [
+        "RKLB"
+      ],
+      "primary": true,
+      "content_scope": "발표 당시 조건부 계획의 원문 발췌"
+    },
+    {
+      "id": "E8641c607f960",
+      "provider": "FRED / Federal Reserve Board",
+      "title": "미국 10년물 국채금리",
+      "url": "https://fred.stlouisfed.org/series/DGS10",
+      "content": "{\"series_id\": \"DGS10\", \"units\": \"Percent\", \"frequency\": \"Daily\", \"observations\": [{\"date\": \"2025-11-10\", \"value\": \"4.13\"}, {\"date\": \"2025-11-07\", \"value\": \"4.11\"}, {\"date\": \"2025-11-06\", \"value\": \"4.11\"}]}",
+      "observed_at": null,
+      "retrieved_at": "2026-12-06T20:01:46.753997+00:00",
+      "kind": "indicator",
+      "content_scope": "H.15 일별 관측치, 단위 퍼센트"
+    }
+  ],
+  "warnings": [],
+  "created_at": "2026-12-07T03:03:51.123542+00:00",
+  "complete": false,
+  "research_v2": {
+    "version": "2.0-research",
+    "companies": [
+      {
+        "symbol": "RKLB",
+        "sector": "space",
+        "asset_type": "company",
+        "records": [
+          {
+            "symbol": "RKLB",
+            "metric": "revenue",
+            "value": "155080000",
+            "start": "2025-07-01",
+            "end": "2025-09-30",
+            "basis": "quarter",
+            "unit": "USD",
+            "scope": "consolidated",
+            "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+            "filed": "2025-11-10",
+            "provider": "SEC",
+            "accession": "0001819994-25-000021",
+            "cik": "1819994",
+            "evidence_id": "Ec6cce09aceb7"
+          },
+          {
+            "symbol": "RKLB",
+            "metric": "revenue",
+            "value": "104808000",
+            "start": "2024-07-01",
+            "end": "2024-09-30",
+            "basis": "quarter",
+            "unit": "USD",
+            "scope": "consolidated",
+            "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+            "filed": "2025-11-10",
+            "provider": "SEC",
+            "accession": "0001819994-25-000021",
+            "cik": "1819994",
+            "evidence_id": "E29d42c38c4a3"
+          },
+          {
+            "symbol": "RKLB",
+            "metric": "revenue",
+            "value": "422147000",
+            "start": "2025-01-01",
+            "end": "2025-09-30",
+            "basis": "ytd",
+            "unit": "USD",
+            "scope": "consolidated",
+            "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+            "filed": "2025-11-10",
+            "provider": "SEC",
+            "accession": "0001819994-25-000021",
+            "cik": "1819994",
+            "evidence_id": "E919be587213d"
+          },
+          {
+            "symbol": "RKLB",
+            "metric": "revenue",
+            "value": "303826000",
+            "start": "2024-01-01",
+            "end": "2024-09-30",
+            "basis": "ytd",
+            "unit": "USD",
+            "scope": "consolidated",
+            "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+            "filed": "2025-11-10",
+            "provider": "SEC",
+            "accession": "0001819994-25-000021",
+            "cik": "1819994",
+            "evidence_id": "E85af0dfee9e5"
+          }
+        ],
+        "metrics": [
+          {
+            "name": "revenue_yoy",
+            "label": "매출 전년 동기 대비 증감률",
+            "value": "47.97",
+            "unit": "%",
+            "start": "2025-07-01",
+            "end": "2025-09-30",
+            "basis": "quarter",
+            "scope": "consolidated",
+            "formula": "(current_revenue/prior_revenue-1)*100",
+            "inputs": [
+              {
+                "metric": "revenue",
+                "value": "155080000",
+                "unit": "USD",
+                "start": "2025-07-01",
+                "end": "2025-09-30",
+                "basis": "quarter",
+                "scope": "consolidated",
+                "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+                "evidence_id": "Ec6cce09aceb7"
+              },
+              {
+                "metric": "revenue",
+                "value": "104808000",
+                "unit": "USD",
+                "start": "2024-07-01",
+                "end": "2024-09-30",
+                "basis": "quarter",
+                "scope": "consolidated",
+                "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+                "evidence_id": "E29d42c38c4a3"
+              }
+            ],
+            "evidence_id": "E248845aaab47"
+          },
+          {
+            "name": "revenue_yoy",
+            "label": "매출 전년 동기 대비 증감률",
+            "value": "38.94",
+            "unit": "%",
+            "start": "2025-01-01",
+            "end": "2025-09-30",
+            "basis": "ytd",
+            "scope": "consolidated",
+            "formula": "(current_revenue/prior_revenue-1)*100",
+            "inputs": [
+              {
+                "metric": "revenue",
+                "value": "422147000",
+                "unit": "USD",
+                "start": "2025-01-01",
+                "end": "2025-09-30",
+                "basis": "ytd",
+                "scope": "consolidated",
+                "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+                "evidence_id": "E919be587213d"
+              },
+              {
+                "metric": "revenue",
+                "value": "303826000",
+                "unit": "USD",
+                "start": "2024-01-01",
+                "end": "2024-09-30",
+                "basis": "ytd",
+                "scope": "consolidated",
+                "tag": "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+                "evidence_id": "E85af0dfee9e5"
+              }
+            ],
+            "evidence_id": "Ea7ade023b1c5"
+          }
+        ],
+        "source_ids": [
+          "Ec6cce09aceb7",
+          "E919be587213d",
+          "E29d42c38c4a3",
+          "E85af0dfee9e5",
+          "E248845aaab47",
+          "Ea7ade023b1c5",
+          "E06a795f2104a",
+          "E6f8534e52ebe",
+          "E0aacd34776aa",
+          "Eb7cb2c73d306"
+        ],
+        "warnings": [
+          "문맥 예산으로 4개 출처를 AI 입력에서 제외; 재무표·전체 근거 목록에는 보존",
+          "검토를 통과한 심층 논점이 없습니다."
+        ],
+        "questions": [],
+        "insights": [],
+        "quality_audit": [
+          {
+            "item_id": "A0_NUM0",
+            "accepted": false,
+            "reason": "관측 수치·기간 검증 미통과: 현재 수준을 근거 없는 증감 방향으로 서술했거나 비교 방향이 상반됨",
+            "quotes": []
+          },
+          {
+            "item_id": "A0_F0",
+            "accepted": false,
+            "reason": "원문에 없는 수치: 7, 15508; 촉매의 선행 조건이 뒤바뀜: 인용 원문에서 시험 완료는 첫 발사의 전제 조건",
+            "quotes": []
+          },
+          {
+            "item_id": "A1_NUM0",
+            "accepted": false,
+            "reason": "관측 수치·기간 검증 미통과: 사업·경쟁·촉매 또는 상품 구조를 뒷받침할 본문 근거 없음",
+            "quotes": []
+          }
+        ],
+        "source_budget": {
+          "available": 10,
+          "selected": 6,
+          "omitted": 4,
+          "characters": 5440,
+          "character_limit": 15000,
+          "utf8_bytes": 5985,
+          "byte_limit": 13168
+        },
+        "analyzed_source_ids": [
+          "E06a795f2104a",
+          "E6f8534e52ebe",
+          "E248845aaab47",
+          "E0aacd34776aa",
+          "Ea7ade023b1c5",
+          "Eb7cb2c73d306"
+        ],
+        "status": "failed",
+        "diagnostic_draft": {
+          "verified": false,
+          "report": {
+            "insights": [
+              {
+                "topic": "business",
+                "title": "사업·경쟁·고객",
+                "kind": "inference",
+                "observation": "2025-07-01 ~ 2025-09-30 / quarter / consolidated: 매출액 155080000 USD. 2025-01-01 ~ 2025-09-30 / ytd / consolidated: 매출액 422147000 USD.",
+                "interpretation": "2025년 7월분 매출액이 15508만 USD로, 연간 누적 매출액이 422147만 USD로 증가한 상태에서, 시험 완료 전까지 추가 자금이 필요할 수 있음",
+                "mechanism": "2025년 7월분 매출액이 15508만 USD로 증가하며, 연간 누적 매출액이 422147만 USD로 증가한 상태에서 시험 완료 전까지 추가 자금이 필요할 수 있음",
+                "horizon": "다음 정기 실적·공식 문서에서 관측의 지속 여부를 확인합니다.",
+                "countercase": "시험 완료가 진행 중이면 추가 자금이 필요하지 않음",
+                "monitor": "다음 사업보고서에서 해당 사업·고객·계약의 변화를 확인합니다.",
+                "impact": "positive",
+                "evidence_ids": [
+                  "E06a795f2104a",
+                  "E6f8534e52ebe"
+                ]
+              }
+            ]
+          },
+          "previous_attempt": {
+            "verified": false,
+            "report": {
+              "insights": [
+                {
+                  "topic": "growth",
+                  "title": "성장과 수요",
+                  "kind": "inference",
+                  "observation": "2025-07-01 ~ 2025-09-30 / quarter / consolidated: 매출액 155080000 USD. 2025-01-01 ~ 2025-09-30 / ytd / consolidated: 매출액 422147000 USD.",
+                  "interpretation": "2025년 7월 분기 매출액이 15508만 USD로, 2025년 1월부터 9월까지 누적 매출액 422147만 USD로 증가한 것은 시험 이정표와 추가 자금 소요가 확인된 상태에서의 성장이 지속될 수 있음을 시사한다.",
+                  "mechanism": "2025년 7월 분기 매출액이 전년 동기 대비 47.97% 증가한 것은 첫 번째 발사 이후의 성공적인 시험 이정표 완료와 추가 자금 조달이 이루어진 결과로, 이는 미래 성장 가능성을 높인다.",
+                  "horizon": "다음 정기 실적·공식 문서에서 관측의 지속 여부를 확인합니다.",
+                  "countercase": "2025년 7월 분기 매출액이 15508만 USD로 증가했음에도 불구하고, 2025년 1월부터 9월까지 누적 매출액이 전년 동기 대비 38.94% 증가하지 못한 경우, 시험 이정표와 추가 자금 소요가 실제 확인되지 않았을 수 있다.",
+                  "monitor": "다음 실적에서 동일 기간 매출과 수요 관련 설명을 확인합니다.",
+                  "impact": "positive",
+                  "evidence_ids": [
+                    "E06a795f2104a",
+                    "E6f8534e52ebe"
+                  ]
+                },
+                {
+                  "topic": "risk",
+                  "title": "하방 위험",
+                  "kind": "inference",
+                  "observation": "with the first launch thereafter, pending the successful completion of the vehicle’s qualification testing and acceptance program.",
+                  "interpretation": "첫 번째 발사 후 시험 이정표 완료 및 수락 프로그램이 성공적으로 이뤄지지 않으면 추가 자금 소요가 지연될 수 있다.",
+                  "mechanism": "첫 번째 발사 이후 시험 이정표와 수락 프로그램의 완료가 지연되면, 추가 자금 조달이 필요해지며, 이는 성장 속도를 감소시킬 수 있다.",
+                  "horizon": "다음 정기 실적·공식 문서에서 관측의 지속 여부를 확인합니다.",
+                  "countercase": "2025년 7월 분기 매출액이 15508만 USD로 증가했음에도 불구하고, 시험 이정표 완료 및 수락 프로그램이 성공적으로 이뤄지지 않아 추가 자금 조달이 필요할 경우, 매출 성장이 일시적일 수 있다.",
+                  "monitor": "다음 공식 공시에서 해당 위험의 변화와 대응을 확인합니다.",
+                  "impact": "negative",
+                  "evidence_ids": [
+                    "Eb7cb2c73d306"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "coverage": [
+          {
+            "topic": "growth",
+            "label": "성장과 수요",
+            "status": "미충족",
+            "reason": "자료 미확보 또는 해당 주제의 검토 통과 논점 없음"
+          },
+          {
+            "topic": "profitability",
+            "label": "수익성과 이익의 질",
+            "status": "자료 부족",
+            "reason": "필요 재무계정 미확보: operating_income"
+          },
+          {
+            "topic": "cashflow",
+            "label": "현금흐름과 투자지출",
+            "status": "자료 부족",
+            "reason": "필요 재무계정 미확보: operating_cashflow, ppe_purchases"
+          },
+          {
+            "topic": "balance_sheet",
+            "label": "재무안정성",
+            "status": "자료 부족",
+            "reason": "필요 재무계정 미확보: assets, cash, liabilities"
+          },
+          {
+            "topic": "business",
+            "label": "사업·경쟁·고객",
+            "status": "미충족",
+            "reason": "자료 미확보 또는 해당 주제의 검토 통과 논점 없음"
+          },
+          {
+            "topic": "capital_allocation",
+            "label": "자본배분과 희석",
+            "status": "미충족",
+            "reason": "자료 미확보 또는 해당 주제의 검토 통과 논점 없음"
+          },
+          {
+            "topic": "catalyst",
+            "label": "향후 확인할 이정표",
+            "status": "미충족",
+            "reason": "자료 미확보 또는 해당 주제의 검토 통과 논점 없음"
+          },
+          {
+            "topic": "risk",
+            "label": "하방 위험",
+            "status": "미충족",
+            "reason": "자료 미확보 또는 해당 주제의 검토 통과 논점 없음"
+          },
+          {
+            "topic": "valuation",
+            "label": "가격과 가치평가",
+            "status": "미충족",
+            "reason": "자료 미확보 또는 해당 주제의 검토 통과 논점 없음"
+          }
+        ],
+        "macro_links": [],
+        "macro_status": "failed",
+        "macro_warnings": [
+          "해당 종목 또는 독립 거시 분석의 검토 통과 자료 부족; 기업 분석은 별도 보존"
+        ]
+      }
+    ],
+    "macro_source_budget": {
+      "available": 1,
+      "selected": 1,
+      "omitted": 0,
+      "characters": 535,
+      "character_limit": 18000,
+      "utf8_bytes": 571,
+      "byte_limit": 13168
+    },
+    "source_groups": {
+      "portfolio": [
+        "Ec6cce09aceb7",
+        "E919be587213d",
+        "E29d42c38c4a3",
+        "E85af0dfee9e5",
+        "E248845aaab47",
+        "Ea7ade023b1c5",
+        "E06a795f2104a",
+        "E6f8534e52ebe",
+        "E0aacd34776aa",
+        "Eb7cb2c73d306"
+      ],
+      "macro": [
+        "E8641c607f960"
+      ]
+    },
+    "observation_contract": "code-selected-v2-compact",
+    "macro_observations": [
+      {
+        "observation_id": "O0",
+        "evidence_id": "E8641c607f960",
+        "text": "미국 10년물 국채금리 / Percent: 2025-11-10 = 4.13; 2025-11-07 = 4.11; 2025-11-06 = 4.11. 관측일은 대상 기간이며 발표 시각이 아님."
+      }
+    ],
+    "macro_analyzed_source_ids": [
+      "E8641c607f960"
+    ],
+    "quality": {
+      "companies": 1,
+      "verified_companies": 0,
+      "linked_companies": 0,
+      "accepted_insights": 0,
+      "reviewed_insights": 3
+    },
+    "limits": [
+      "동일 모델의 별도 검토이며 독립적인 사실 검증을 보장하지 않음",
+      "현재 공개자료 연구용; 보유 수량 기준일로 되돌린 백테스트가 아님",
+      "완료 여부는 실행 단계 기준; 체크리스트 전체 충족 또는 매수 적합성 판정이 아님"
+    ],
+    "model_calls": [
+      {
+        "call_id": "6770a8c2cfbb44e4",
+        "role": "macro",
+        "at": "2026-12-07T03:00:50.728009+00:00",
+        "status": "validated",
+        "schema": "CompactMacroDraft",
+        "backend": "ollama",
+        "model": "qwen3:4b",
+        "settings": {
+          "num_predict": 4800,
+          "num_ctx": 16384,
+          "num_batch": 128,
+          "think": false,
+          "timeout": 900,
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0
+        },
+        "estimated_input_tokens": 1543,
+        "thinking_characters": 0,
+        "done": true,
+        "done_reason": "stop",
+        "elapsed_seconds": 33.106,
+        "input_tokens": 716,
+        "output_tokens": 141,
+        "load_duration_ns": 5706882198,
+        "prompt_duration_ns": 15746624016,
+        "generation_duration_ns": 11620310600,
+        "output_characters": 263,
+        "unverified_output": "{\n  \"findings\": [\n    {\n      \"observation_id\": \"O0\",\n      \"interpretation\": \"10년물 국채금리가 3일간 연속 상승세를 보인 것으로, 이는 기관투자자들의 금리 기대치 상승에 대한 반응일 수 있다.\",\n      \"counterpoint\": \"국채금리 상승은 대출 비용 증가로 인한 경제 활동 약화 위험을 암시할 수 있으나, 이는 현재 시장의 금리 기대치 수준에 따라 달라질 수 있다.\"\n    }\n  ]\n}\n",
+        "output_excerpted": false
+      },
+      {
+        "call_id": "b5dc3625f03a4ad9",
+        "role": "macro",
+        "at": "2026-12-07T03:01:23.852250+00:00",
+        "status": "validated",
+        "schema": "CompactMacroDraft",
+        "backend": "ollama",
+        "model": "qwen3:4b",
+        "settings": {
+          "num_predict": 4800,
+          "num_ctx": 16384,
+          "num_batch": 128,
+          "think": false,
+          "timeout": 900,
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0
+        },
+        "estimated_input_tokens": 1633,
+        "thinking_characters": 0,
+        "done": true,
+        "done_reason": "stop",
+        "elapsed_seconds": 22.095,
+        "input_tokens": 767,
+        "output_tokens": 142,
+        "load_duration_ns": 90883742,
+        "prompt_duration_ns": 10731903680,
+        "generation_duration_ns": 11258068269,
+        "output_characters": 280,
+        "unverified_output": "{\n  \"findings\": [\n    {\n      \"observation_id\": \"O0\",\n      \"interpretation\": \"10년물 국채금리가 3일간 상승했으나, 이는 단일 관측의 변동으로 해석할 수 없으며 조달비용 및 할인율에 부담을 주는 경로가 될 수 있다.\",\n      \"counterpoint\": \"국채금리 변동은 중앙은행의 정책 결정이나 시장 예측 변화에 의해 영향을 받을 수 있으나, 현재 시계열 데이터만으로는 이러한 원인을 명확히 할 수 없다.\"\n    }\n  ]\n}\n",
+        "output_excerpted": false
+      },
+      {
+        "call_id": "a97fb55744624ac3",
+        "role": "issuer_research",
+        "at": "2026-12-07T03:01:45.951553+00:00",
+        "status": "validated",
+        "schema": "CompactResearchDraft",
+        "backend": "ollama",
+        "model": "qwen3:4b",
+        "settings": {
+          "num_predict": 4800,
+          "num_ctx": 16384,
+          "num_batch": 128,
+          "think": false,
+          "timeout": 900,
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0
+        },
+        "estimated_input_tokens": 2708,
+        "thinking_characters": 0,
+        "done": true,
+        "done_reason": "stop",
+        "elapsed_seconds": 80.699,
+        "input_tokens": 1307,
+        "output_tokens": 545,
+        "load_duration_ns": 60453231,
+        "prompt_duration_ns": 29223357886,
+        "generation_duration_ns": 51397780028,
+        "output_characters": 1022,
+        "unverified_output": "{\n  \"insights\": [\n    {\n      \"topic\": \"growth\",\n      \"observation_ids\": [\n        \"O0\",\n        \"O1\"\n      ],\n      \"interpretation\": \"2025년 7월 분기 매출액이 15508만 USD로, 2025년 1월부터 9월까지 누적 매출액 422147만 USD로 증가한 것은 시험 이정표와 추가 자금 소요가 확인된 상태에서의 성장이 지속될 수 있음을 시사한다.\",\n      \"mechanism\": \"2025년 7월 분기 매출액이 전년 동기 대비 47.97% 증가한 것은 첫 번째 발사 이후의 성공적인 시험 이정표 완료와 추가 자금 조달이 이루어진 결과로, 이는 미래 성장 가능성을 높인다.\",\n      \"countercase\": \"2025년 7월 분기 매출액이 15508만 USD로 증가했음에도 불구하고, 2025년 1월부터 9월까지 누적 매출액이 전년 동기 대비 38.94% 증가하지 못한 경우, 시험 이정표와 추가 자금 소요가 실제 확인되지 않았을 수 있다.\",\n      \"impact\": \"positive\"\n    },\n    {\n      \"topic\": \"risk\",\n      \"observation_ids\": [\n        \"O5\"\n      ],\n      \"interpretation\": \"첫 번째 발사 후 시험 이정표 완료 및 수락 프로그램이 성공적으로 이뤄지지 않으면 추가 자금 소요가 지연될 수 있다.\",\n      \"mechanism\": \"첫 번째 발사 이후 시험 이정표와 수락 프로그램의 완료가 지연되면, 추가 자금 조달이 필요해지며, 이는 성장 속도를 감소시킬 수 있다.\",\n      \"countercase\": \"2025년 7월 분기 매출액이 15508만 USD로 증가했음에도 불구하고, 시험 이정표 완료 및 수락 프로그램이 성공적으로 이뤄지지 않아 추가 자금 조달이 필요할 경우, 매출 성장이 일시적일 수 있다.\",\n      \"impact\": \"negative\"\n    }\n  ]\n}\n",
+        "output_excerpted": false
+      },
+      {
+        "call_id": "6493cf9fc936452c",
+        "role": "issuer_research",
+        "at": "2026-12-07T03:03:06.655477+00:00",
+        "status": "validated",
+        "schema": "CompactResearchDraft",
+        "backend": "ollama",
+        "model": "qwen3:4b",
+        "settings": {
+          "num_predict": 4800,
+          "num_ctx": 16384,
+          "num_batch": 128,
+          "think": false,
+          "timeout": 900,
+          "temperature": 0.7,
+          "top_p": 0.8,
+          "top_k": 20,
+          "min_p": 0
+        },
+        "estimated_input_tokens": 2914,
+        "thinking_characters": 0,
+        "done": true,
+        "done_reason": "stop",
+        "elapsed_seconds": 44.466,
+        "input_tokens": 1442,
+        "output_tokens": 218,
+        "load_duration_ns": 62921213,
+        "prompt_duration_ns": 24968248775,
+        "generation_duration_ns": 19402144486,
+        "output_characters": 435,
+        "unverified_output": "{\n  \"insights\": [\n    {\n      \"topic\": \"business\",\n      \"observation_ids\": [\n        \"O0\",\n        \"O1\"\n      ],\n      \"interpretation\": \"2025년 7월분 매출액이 15508만 USD로, 연간 누적 매출액이 422147만 USD로 증가한 상태에서, 시험 완료 전까지 추가 자금이 필요할 수 있음\",\n      \"mechanism\": \"2025년 7월분 매출액이 15508만 USD로 증가하며, 연간 누적 매출액이 422147만 USD로 증가한 상태에서 시험 완료 전까지 추가 자금이 필요할 수 있음\",\n      \"countercase\": \"시험 완료가 진행 중이면 추가 자금이 필요하지 않음\",\n      \"impact\": \"positive\"\n    }\n  ]\n}\n",
+        "output_excerpted": false
+      }
+    ]
+  },
+  "model": {
+    "backend": "ollama",
+    "model": "qwen3:4b"
+  }
+}

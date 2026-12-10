@@ -33,5 +33,6 @@ def probe_model(output):
         result.update(status='failed',error_code=error_code(exc))
     result['model_calls']=model.telemetry
     target=output/'model_probe.json';write_private(target,result)
-    print('실제 모델 JSON 연결 검사:',result['status'],'/',target,flush=True)
+    status = result.get('error_code', result['status'])
+    print('실제 모델 JSON 연결 검사:',status,'/',target,flush=True)
     return 0 if result['status']=='ok' else 1

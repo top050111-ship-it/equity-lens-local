@@ -802,7 +802,9 @@ def collect_official(snapshot, config):
     for p in snapshot["positions"]:
         symbol = p["symbol"]
         cfg = dict(instruments.get(symbol, {}))
-        asset_type = cfg.get("asset_type", "fund" if symbol in FUNDS else "company")
+        manual_type = p.get("asset_type") if snapshot.get("holdings_source") == "manual" else None
+        asset_type = "fund" if symbol in FUNDS or cfg.get("asset_type") == "fund" else (
+            manual_type if manual_type in ("fund", "company") else cfg.get("asset_type", "company"))
         documents = cfg.get('documents') if 'documents' in cfg else FUND_DOCUMENTS.get(symbol, [])
         out = {"sources": [], "records": [], "warnings": [], "filings": []}
         print("  - 공식 자료 수집:", symbol, flush=True)

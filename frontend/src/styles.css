@@ -105,3 +105,17 @@ body { background: var(--background); color:var(--foreground); font-family:Arial
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
 
 @layer base { * { border-color: var(--border); } }
+
+.manual-form > fieldset { margin:0; padding:0; border:0; display:grid; gap:1rem; min-width:0 }
+.holding-row { margin:.9rem 0; border:1px solid #d8e0e7; padding:1rem; border-radius:.7rem; min-width:0 }
+.holding-row legend { font-weight:650; color:#243e61; padding:0 .35rem }
+.holding-fields { display:grid; gap:.9rem; grid-template-columns:repeat(3,minmax(0,1fr)); margin:.35rem 0 .8rem }
+.holding-fields label { display:grid; gap:.35rem; font-size:.86rem; font-weight:600; color:#334155 }
+.holding-fields select { height:2.3rem; border:1px solid #cbd5e1; border-radius:.45rem; background:white; padding:0 .55rem; width:100% }
+.valuation-fields { grid-template-columns:repeat(2,minmax(0,1fr)); max-width:48rem; margin-top:1rem }
+@media(max-width:700px){.holding-fields{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:420px){.holding-fields{grid-template-columns:minmax(0,1fr)}}
+.financial-evidence,.finding-observation { margin:.75rem 0; font-size:.9rem }
+.financial-evidence summary,.finding-observation summary { color:#354f6c; cursor:pointer; font-weight:600 }
+.financial-evidence table { width:100%; font-size:.82rem; border-collapse:collapse; margin:.65rem 0; white-space:nowrap }
+.financial-evidence th,.financial-evidence td { padding:.45rem .65rem; border-bottom:1px solid #d9e1e8; text-align:left }

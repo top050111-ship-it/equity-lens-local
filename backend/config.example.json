@@ -71,18 +71,15 @@
     },
     "SOXL": {
       "asset_type": "fund",
-      "sector": "fund",
-      "documents": []
+      "sector": "fund"
     },
     "VOO": {
       "asset_type": "fund",
-      "sector": "fund",
-      "documents": []
+      "sector": "fund"
     },
     "QQQM": {
       "asset_type": "fund",
-      "sector": "fund",
-      "documents": []
+      "sector": "fund"
     }
   }
 }

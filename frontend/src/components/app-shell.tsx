@@ -4,7 +4,7 @@ import {Sidebar,SidebarContent,SidebarFooter,SidebarHeader,SidebarInset,SidebarM
 
 export function AppShell({children,active="demo",user}:{children:React.ReactNode,active?:string,user?:string}){
  const isPublic=import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true";
- const items=[{id:"demo",href:"/",title:"시연 콘솔",icon:FlaskConical},{id:"dashboard",href:"/dashboard",title:"내 포트폴리오",icon:LayoutDashboard},{id:"connect",href:"/connect",title:"데이터 연결",icon:Plug},{id:"project",href:"/project",title:"프로젝트 소개",icon:BookOpen}].filter(x=>!isPublic||["demo","project"].includes(x.id));
+ const items=[{id:"demo",href:"/",title:"시연 콘솔",icon:FlaskConical},{id:"dashboard",href:"/dashboard",title:"내 포트폴리오",icon:LayoutDashboard},{id:"manual",href:"/portfolio/manual",title:"포트폴리오 직접 입력",icon:BookOpen},{id:"connect",href:"/connect",title:"데이터 연결",icon:Plug},{id:"project",href:"/project",title:"프로젝트 소개",icon:BookOpen}].filter(x=>!isPublic||["demo","project"].includes(x.id));
  return <SidebarProvider style={{"--sidebar-width":"15rem"} as React.CSSProperties}>
   <Sidebar className="border-0"><SidebarHeader className="px-6 pt-8 pb-9"><a href="/" className="brand"><span className="brand-mark"><ChartNoAxesCombined size={24}/></span><span>Equity<span className="font-normal">Lens</span><small>INVESTMENT RESEARCH</small></span></a></SidebarHeader>
   <SidebarContent className="px-3"><div className="nav-caption">RESEARCH WORKSPACE</div><SidebarMenu>{items.map(x=><SidebarMenuItem key={x.id}><SidebarMenuButton asChild isActive={active===x.id} className="h-12 px-4 text-[14px] mb-1"><a href={x.href}><x.icon size={18}/><span>{x.title}</span></a></SidebarMenuButton></SidebarMenuItem>)}</SidebarMenu>
