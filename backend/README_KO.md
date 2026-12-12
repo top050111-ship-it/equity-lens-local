@@ -1,15 +1,12 @@
-# Equity Lens 전체 점검·수정본 — 2026-11-16
+# Equity Lens 백엔드 운영 안내
 
-최신 실패 결과 `20261116_153023_260463.json`과 제공된 백엔드 전체를 기준으로 수정했습니다. 오프라인 검사와 실제 Qwen3 4B 실행을 구분했습니다. 원인·검증 수치·실제 실행 결과는 루트의 `AUDIT_REPORT_KO.md`에 있습니다.
+v2.0의 백엔드 실행, 저장 자료 재분석, 진단 파일을 설명합니다. 처음 설치하는 경우 [프로젝트 README](../README.md)를 참고하세요. [보안 및 데이터 처리](../SECURITY.md) · [검증 기록](../docs/VALIDATION.md)
 
 ## 적용
 
-1. 실행 중인 수집기를 종료하고 기존 프로젝트를 별도로 백업합니다.
-2. 이 `backend`의 Python 파일 전부와 **`tests` 폴더 전체**를 기존 `backend`에 복사합니다. 새 `model_runtime.py`, `diagnostics.py`, 선택적 `start_ollama_low_memory.sh`도 포함합니다.
-3. 기존 `.env`, `config.json`, `data`, `frozen_portfolio.json`은 보관합니다. `config.example.json`은 예시입니다. 새 폴더라면 이를 `config.json`으로 복사합니다.
-4. 프런트엔드는 별도 폴더입니다. 제공됐던 `equity-lens-local.zip`의 화면을 보완했습니다. 현재 화면을 따로 수정했다면 백업 후 `src/lib/data.ts`, `src/components/connections.tsx`, `src/components/research-console.tsx`의 변경을 반영하세요.
+기존 설치를 업데이트하기 전에 실행 중인 서버와 수집기를 종료하세요. 기존 `.env`, 사용자 지정 `config.json`과 데이터 폴더를 보관한 뒤 새 버전의 `backend`와 `frontend`를 함께 적용합니다. 새 설치는 기본 `config.json`을 그대로 사용할 수 있습니다.
 
-macOS/Linux, Python 3.10 이상 대상입니다. 기존 가상환경을 활성화하고 `backend`에서 실행합니다.
+macOS와 Linux에서 실행합니다. 현재 자동 검증에 사용한 버전은 Python 3.12입니다. 가상환경을 활성화하고 `backend`에서 실행합니다.
 
 ```bash
 python3 -m pip install -r requirements.txt -r requirements-dev.txt
@@ -32,6 +29,8 @@ OLLAMA_NUM_BATCH=128
 OLLAMA_TIMEOUT=900
 OLLAMA_PARALLEL_AGENTS=false
 ```
+
+ChatGPT로 로그인한 Codex CLI와 OpenAI Responses API도 사용할 수 있습니다. [모델별 설정](../README.md#분석-모델-선택--local--cloud-ai)
 
 구조화 연구·검토 호출은 `think=false`를 사용합니다. 모델은 관측 ID를 선택하고 코드가 수치·기간을 복원합니다. 숫자 금지 정규식을 디코더에 강제하지 않고 생성 후 수치·기간·인용을 별도로 검사합니다. `OLLAMA_THINK`는 이전 설정과의 호환을 위해 예시에만 남깁니다.
 
@@ -97,7 +96,7 @@ python3 research_tools.py replay --report data/reports/기존보고서.json --ho
 python3 research_tools.py evaluate --report data/reports/실제보고서.json
 ```
 
-출처 ID·인용 구절 존재·주제 누락·단계 상태를 검사합니다. 통과율은 정확도 점수가 아닙니다. `complete=true`는 각 대상 기업과 독립 거시·연결 단계에 검토 통과 논점이 있다는 뜻입니다. 모든 주제 충족이나 사실성 보증은 아닙니다. 자료가 없거나 근거 검토를 통과하지 못하면 계속 `partial`로 표시합니다.
+출처 ID·인용 구절 존재·주제 누락·단계 상태를 검사합니다. `complete=true`는 각 대상 기업과 독립 거시·연결 단계에 검토 통과 논점이 있다는 뜻입니다. 해당 단계에서 자료가 부족하거나 근거 검토를 통과하지 못하면 `partial`로 표시합니다. 기술적 분석과 가격 이력의 상태는 별도로 표시합니다.
 
 ## 반복 실행과 화면
 

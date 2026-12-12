@@ -1,4 +1,2 @@
-232 offline tests passed, 0 skipped.
-5 frontend contract checks passed.
-TypeScript and both UI builds passed.
-Actual Qwen3:4b calls and limitations: ../AUDIT_REPORT_KO.md
+See ../docs/VALIDATION.md for the current verification record and the
+scope of earlier Qwen3:4b runs.

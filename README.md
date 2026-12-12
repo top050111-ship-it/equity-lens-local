@@ -16,6 +16,8 @@ v2.0에서는 기술적 분석 에이전트를 추가하고, 로컬·클라우�
 
 > 투자 판단을 대신하거나 자동 매매를 수행하는 시스템이 아닙니다. 투자자가 원자료와 분석 근거를 직접 검토할 수 있도록 돕는 개인 리서치 도구입니다.
 
+공개 시연은 가상 데이터를 사용합니다. 실제 보유 내역과 보고서는 로컬 앱에서 관리합니다. [보안 및 데이터 처리](SECURITY.md) · [검증 기록](docs/VALIDATION.md)
+
 ## 주요 기능 | Key Features
 
 | 기능 | 설명 |
@@ -41,10 +43,10 @@ v2.0에서는 기술적 분석 에이전트를 추가하고, 로컬·클라우�
 
 ## v2.0 업데이트 | What's New
 
-- **기술적 분석 에이전트 추가:** RSI, MACD, 이동평균 등 가격 기반 지표를 제공하고 Yahoo 조회 제한에 대비한 대체 데이터 경로를 추가했습니다.
+- **기술적 분석 에이전트 추가:** RSI, MACD, 이동평균 등 가격 기반 지표를 제공하고 Yahoo 조회 제한에 대비해 네이버페이 증권과 Nasdaq 대체 경로를 추가했습니다.
 - **로컬·클라우드 분석 환경:** Ollama 기반 로컬 추론을 유지하면서 Codex CLI 및 OpenAI Responses API를 통한 외부 모델 분석을 지원합니다. 클라우드 추론은 로컬 하드웨어의 모델 실행 부담을 낮추고 더 높은 성능의 모델과 확장된 문맥을 활용할 수 있는 기반을 제공합니다.
 - **근거 전달 개선:** 첫 종합 분석에서 기업 분석의 채택 논점에 포함되지 않았던 종목별 공식 공시도 금리 관측과 함께 검토할 수 있도록 개선했습니다.
-- **부분 완료 대응:** URA와 삼성전자에서 발생한 사례를 재현해 수정 경로를 확인했으며, 인용과 의미 검사를 통과한 논점을 반영합니다. 사용량 제한이나 미완료 연결은 진단 및 선택 재분석 대상으로 관리합니다.
+- **부분 완료 대응:** URA와 삼성전자에서 발생한 사례를 재현해 수정 경로를 확인했으며, 인용과 의미 검사를 통과한 논점을 반영합니다. Codex 사용량 제한이 발생하면 남은 호출을 보류하며, 저장 보고서에서 미완료 기업과 거시 연결을 선택해 다시 검토할 수 있습니다.
 - **검증 범위 확대:** 이번 작업 기록 기준 백엔드 테스트 **347개**, 프런트엔드 검사 **13개**를 통과했습니다.
 
 자동 테스트는 실제 모델의 분석 정확성이나 모든 외부 서비스에서의 성공을 보증하지 않습니다. 실제 모델을 사용한 새 보고서의 품질과 실행 안정성은 후속 검증 대상으로 관리합니다.
@@ -67,7 +69,7 @@ v2.0에서는 기술적 분석 에이전트를 추가하고, 로컬·클라우�
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r backend/requirements.txt
-test -f backend/.env || cp backend/env.example backend/.env
+test -f backend/.env || (umask 077; cp backend/env.example backend/.env)
 python backend/server.py
 ```
 
@@ -92,7 +94,7 @@ Codex CLI 로그인 방식과 API 키를 사용하는 Responses API 방식은 �
 
 `backend/.env`에서 예제에 이미 있는 키의 값을 수정한 뒤 서버를 다시 시작합니다. 일상 분석의 기본값은 `LLM_BACKEND=ollama`, `LLM_MODEL=qwen3:4b`입니다. Ollama 앱을 실행하고 `ollama pull qwen3:4b`로 모델을 한 번 내려받으면 됩니다.
 
-Codex CLI를 사용하려면 `LLM_BACKEND=codex`, `LLM_MODEL=default`로 설정하고 터미널에서 `codex login`으로 ChatGPT 계정에 로그인하세요. `codex login status`로 로그인 상태를 확인할 수 있습니다. 실행 파일을 찾지 못한다는 메시지가 나오면 `command -v codex`가 반환한 절대 경로를 `backend/.env`의 `EQUITY_CODEX_EXECUTABLE`에 넣고 서버를 다시 시작하세요. `default`를 사용하면 CLI가 모델을 선택합니다. `python backend/doctor.py --model`은 선택한 모델에 연결해 JSON 응답을 확인합니다.
+[Codex CLI](https://developers.openai.com/codex/cli/)를 설치한 뒤 `LLM_BACKEND=codex`, `LLM_MODEL=default`로 설정하세요. 터미널에서 `codex login`으로 ChatGPT 계정에 로그인하고 `codex login status`로 확인합니다. 서버가 설치된 실행 파일을 찾지 못하면 `command -v codex`로 경로를 확인하세요. 셸의 PATH에도 없다면 설치한 실행 파일의 위치를 확인해 `EQUITY_CODEX_EXECUTABLE`에 절대 경로를 넣습니다. `default`를 사용하면 CLI가 모델을 선택합니다. `python backend/doctor.py --model`은 선택한 모델에 연결해 JSON 응답을 확인합니다.
 
 OpenAI Responses API로 일반 보고서를 만들 때는 다음처럼 설정하세요. 키는 자신의 컴퓨터에 있는 파일에 입력합니다. 아래 모델 이름은 기존 프로젝트 설정 예시이며, 현재 계정에서 실제로 사용 가능한 Responses API 및 구조화 출력 지원 모델로 바꿔야 합니다.
 
@@ -104,7 +106,7 @@ OPENAI_MAX_OUTPUT_TOKENS=32768
 OPENAI_REASONING_EFFORT=high
 ```
 
-추론 강도 지정이 필요 없는 모델은 `OPENAI_REASONING_EFFORT`를 비워 두세요. 로컬과 클라우드는 같은 재무·출처 검사를 거칩니다. 일반 클라우드 보고서는 종목당 최대 60개 출처와 58,000자 예산에서 최대 다섯 논점을 살피며 사업부, 경쟁 근거, 촉매의 선행 조건, 대안 설명과 다음 확인 사항을 요청합니다. 모델로 보내는 보유 자료는 종목·시장·비중과 가격 품질 등으로 제한합니다. 계좌번호·보유 수량·평가금액은 입력에서 제외합니다. 공개자료 수집에 필요한 SEC 연락처, DART·FRED 설정은 아래 2절에 있습니다.
+추론 강도 지정이 필요 없는 모델은 `OPENAI_REASONING_EFFORT`를 비워 두세요. 로컬과 클라우드는 같은 재무·출처 검사를 거칩니다. 일반 클라우드 보고서는 종목당 최대 60개 출처와 58,000자 예산에서 최대 다섯 논점을 살피며 사업부, 경쟁 근거, 촉매의 선행 조건, 대안 설명과 다음 확인 사항을 요청합니다. Codex와 Responses API는 분석 입력을 OpenAI로 전송합니다. 설정별 전송 항목과 저장 범위는 [보안 및 데이터 처리](SECURITY.md)에 정리했습니다. 공개자료 수집에 필요한 SEC 연락처, DART·FRED 설정은 아래 2절을 참고하세요.
 
 ## 같은 자료로 모델 비교하기
 
@@ -134,6 +136,8 @@ python backend/compare_models.py run --bundle backend/data/comparison-input.json
 ## 보고서 읽기
 
 재무표에서 기간 시작·종료, 분기·반기 누적·9개월 누적·연간·기말 시점, 단위, 연결 범위를 확인하세요. 기업의 사업·경쟁·촉매 설명은 인용한 본문에 연결합니다. ETF는 확인한 공식 상품 문서를 표시합니다. 종합 보고서는 확인된 기업 노출과 거시 관측을 먼저 두고, 두 근거가 뒷받침하는 조건부 경로와 반대 설명을 제시합니다. 원문 대조에서 보류된 논점은 검토 기록에서 확인할 수 있습니다. 원시 자료의 날짜와 버전을 유지하므로 새 공시를 반영하려면 다시 수집하세요.
+
+`complete`와 `partial`은 기업·거시·종합 분석의 실행 상태입니다. 가격 이력 및 기술적 분석의 누락은 04 탭과 보고서의 별도 단계 상태에 표시됩니다. 보고서는 공개 자료를 검토하기 위한 초안입니다. 투자 판단에 사용하기 전에 출처와 관측 시점을 직접 확인하세요.
 
 수기 입력 항목은 오픈소스 Ghostfolio의 종목·수량·통화·단가 구성을 참고하고 Equity Lens의 스냅숏에 맞춰 구현했습니다. [Ghostfolio 입력 처리](https://github.com/ghostfolio/ghostfolio/blob/main/apps/client/src/app/services/import-activities.service.ts) · [OpenAI 구조화 출력](https://developers.openai.com/api/docs/guides/structured-outputs) · [모델 단가](https://developers.openai.com/api/docs/pricing)
 
@@ -197,7 +201,7 @@ flowchart TD
 - Python: 개발 검증 환경은 3.12이며, 사용자 macOS의 3.15 환경에서 실제 실행 결과를 확인했습니다.
 - 파일 잠금을 사용하는 기존 경로는 macOS/Linux 기준입니다.
 - 프런트엔드 개발 검사·재빌드: Node.js 22.13 이상, pnpm 11.25.0.
-- 실제 분석에는 사용 가능한 Ollama 모델 또는 지원되는 외부 모델 설정이 필요합니다.
+- 실제 분석에는 Ollama 모델, ChatGPT에 로그인한 Codex CLI 또는 Responses API 모델 설정이 필요합니다.
 
 새 설치일 때의 예시:
 
@@ -210,7 +214,7 @@ python3 -m pip install -r backend/requirements.txt -r backend/requirements-dev.t
 `.env`가 없는 새 설치에서만 예제 파일을 복사합니다. 기존 인증정보 파일을 덮어쓰지 마세요.
 
 ```bash
-test -f backend/.env || cp backend/env.example backend/.env
+test -f backend/.env || (umask 077; cp backend/env.example backend/.env)
 ```
 
 ## 2. 모델·수집 설정
@@ -240,7 +244,7 @@ SEC_USER_AGENT="Equity Lens 본인의실제이메일주소"
 
 설정 누락·접근 거절·요청 제한·원문 형식 변화는 수집 경고와 누락으로 기록합니다. 모든 자료 확보를 보장하지 않습니다. 로컬 모델도 설치와 서버 실행이 필요하며, 8GB 메모리 환경에서는 문맥 크기와 동시 실행에 주의하세요.
 
-외부 모델을 선택하면 분석 입력이 해당 제공자에게 전송될 수 있습니다. Responses API는 별도의 API 비용이 발생할 수 있으며 Codex CLI에도 계정별 사용량 제한이 적용될 수 있습니다. 설정 방법은 위의 분석 모델 선택 절을 참고하세요. 이전 v1.5.0의 실제 모델 검증 기록은 Qwen3:4b 기준입니다.
+Codex는 ChatGPT 계정의 사용량 한도를, Responses API는 해당 API 계정의 요금과 한도를 따릅니다. [분석 모델 선택](#분석-모델-선택--local--cloud-ai) · [보안 및 데이터 처리](SECURITY.md)
 
 ## 3. 보고서 생성 전 단계별 검사
 
@@ -354,7 +358,7 @@ APP_MODE=local EQUITY_DATA_DIR="$PWD/data" python3 backend/server.py
 
 서버 실행만으로 분석이 시작되지는 않습니다. 대시보드는 저장 결과를 주기적으로 읽습니다. CLI 분석 중에는 화면에서 추가 분석을 요청하지 마세요. 계좌·저장 자료 화면의 ANALYZE는 `EQUITY_HOLDINGS_MODE`를 따릅니다. 수기 화면의 ANALYZE는 방금 저장한 보유 내역을 사용합니다.
 
-React 화면은 기존 `portfolio`, `macro`, `synthesis` 요약과 04 기술적 분석 탭을 제공하고 상세 `research_v2` 메타데이터를 보존합니다. 기업 탭에서도 재무표와 출처를 열 수 있습니다. 모든 상세 논점과 검토 기록은 Markdown·JSON에서 확인합니다. 실제 보고서의 Markdown 다운로드는 `/api/report/markdown`을 사용합니다.
+React 화면은 기업·포트폴리오, 독립 거시, 종합 리서치, 기술적 분석 탭을 제공합니다. 기업 탭에서 재무표와 출처를, 04 기술적 분석 탭에서 계산한 지표와 가격 이력 상태를 볼 수 있습니다. 상세 논점과 검토 기록은 Markdown·JSON에서 확인합니다. 실제 보고서의 Markdown 다운로드는 `/api/report/markdown`을 사용합니다.
 
 공개 시연용으로 다시 빌드할 때는 다음 명령을 사용합니다.
 
@@ -364,7 +368,7 @@ npm run build:public
 cd ..
 ```
 
-`vite.config.ts`가 public 모드에 시연 전용 플래그를 설정합니다. `dist`는 로컬용, `dist-public`은 공개 시연용이므로 중복 폴더가 아닙니다. 공개 배포에는 실제 인증정보·포트폴리오·개인 보고서를 포함하지 않습니다.
+공개 호스팅에는 `frontend/dist-public`의 정적 파일을 사용하세요. `/project`를 공유하려면 이 경로에서 `index.html`을 제공하도록 호스트를 설정하세요. 개인 API를 제공하는 로컬 FastAPI 서버는 본인 컴퓨터에서 실행합니다. [공개 시연 배포 범위](SECURITY.md#공개-시연과-로컬-앱)
 
 ## 7. 종목별 수집 설정
 
@@ -395,9 +399,11 @@ cd ..
 
 ## 8. 기술적 분석과 가격 데이터
 
-- 기술적 분석 에이전트(04)는 일별 종가와 거래량에서 RSI, MACD, 이동평균 등을 계산합니다. 기본 보고서는 기업·거시·종합 분석이 끝나면 저장되며, 기술적 분석 결과와 가격 이력 상태는 04 탭에서 확인할 수 있습니다.
-- Yahoo가 HTTP 429를 반환하면 한국 종목은 네이버페이 증권에서, 미국 종목·ETF는 네이버페이 증권 해외 일봉과 Nasdaq 순서로 일별 종가를 조회합니다. 공개 조회가 실패하면 최근 7일 이내의 종목별 CSV 또는 캐시를 사용합니다. 화면과 보고서에 출처와 마지막 거래일을 표시합니다.
-- CSV를 사용하려면 `backend/data/price_history_imports/005930.csv`처럼 종목 코드를 파일명으로 저장합니다. `EQUITY_DATA_DIR`를 설정했다면 그 폴더 안에 `price_history_imports`를 만듭니다. 첫 행은 `date,close,volume`이고 날짜는 `YYYY-MM-DD` 형식입니다. 거래량은 선택이며 MA200은 200거래일 이상의 종가가 필요합니다. 각 파일에는 같은 통화와 조정 기준의 종가를 사용하세요.
+기술적 분석은 일별 데이터에서 지표를 계산하며 별도 모델 호출이 필요 없습니다. 기본 보고서는 01~03 분석이 끝나면 저장되며, 04 결과가 뒤이어 반영될 수 있습니다.
+
+기본 1년 일봉 조회에서 Yahoo Finance가 HTTP 429를 반환하면 한국 종목은 네이버페이 증권, 미국 종목·ETF는 네이버페이 증권 해외 일봉과 Nasdaq 순으로 시도합니다. 공개 조회가 실패하면 최근 7일 안의 거래일을 포함하는 종목별 CSV 또는 캐시를 확인합니다. 보고서에 사용한 출처, 마지막 거래일, 누락 사유를 표시합니다.
+
+CSV를 사용하려면 `backend/data/price_history_imports/005930.csv`처럼 종목 코드로 저장합니다. `EQUITY_DATA_DIR`를 설정했다면 그 폴더 안에 `price_history_imports`를 만듭니다. 첫 행은 `date,close,volume`을 사용하고 날짜는 `YYYY-MM-DD`로 입력하세요. 거래량은 선택 사항이며 MA200은 최소 200거래일의 종가가 필요합니다. 한 파일 안에서는 통화와 가격 조정 기준을 맞추세요.
 
 ## 9. 한계와 후속 과제
 
@@ -428,6 +434,7 @@ cd ..
 | `backend/research_render.py` | 상세 Markdown·재무표·출처·검토 기록 |
 | `backend/research_tools.py` | 수집·평가·저장 자료 재분석 도구 |
 | `backend/repair_saved_links.py` | 저장 보고서의 오류 연결 선택 복구 |
+| `backend/price_history.py`, `backend/technical_analysis.py` | 가격 이력 조회와 기술 지표 계산 |
 | `backend/doctor.py`, `backend/tests/` | 오프라인 설치 진단과 회귀 검사 |
 | `frontend/src/`, `frontend/tests/` | 대시보드와 데이터 계약 검사 |
 
@@ -439,7 +446,7 @@ cd ..
 
 ## 저장소와 라이선스
 
-`.env`, 가상환경, node_modules, 실제 보유 데이터·보고서·진단 로그·백업은 Git에서 제외합니다. `.gitignore`를 추가해도 이미 추적 중인 파일이나 과거 커밋 이력이 자동으로 정리되지는 않습니다. 커밋 전 `git status --short`와 `git diff --cached`를 확인하세요.
+실제 보유 데이터와 인증정보 없이 시연 예제와 소스 코드를 공개합니다. 로컬 파일 관리, 외부 모델 전송, 취약점 제보는 [보안 및 데이터 처리](SECURITY.md)를 참고하세요.
 
 Copyright (C) 2026 Seungbeom Hong (홍승범). 프로젝트의 저작권 표기와 [NOTICE](NOTICE), [LICENSE](LICENSE)의 **AGPL-3.0-or-later** 안내를 유지합니다. 외부 라이브러리·모델·데이터는 각각의 라이선스와 이용 조건을 따릅니다.
 
