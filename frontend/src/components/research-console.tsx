@@ -127,14 +127,33 @@ async function saveText(r:ResearchReport,demo:boolean,query:string){
  lines.push("","## 출처",...r.sources.map(s=>`- [${s.id}] ${s.title} · ${s.provider}\n  ${s.url}`));
  const url=URL.createObjectURL(new Blob([lines.join("\n")],{type:"text/markdown;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=demo?"equity-lens-demo.md":"equity-lens-report.md";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
-export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
- const manual=!demo && new URLSearchParams(location.search).get("source")==="manual";
+export function ResearchConsole({demo=false,user,hosted=false}:{demo?:boolean,user?:string,hosted?:boolean}){
+ const requestedSource=new URLSearchParams(location.search).get("source");
+ const manual=!demo && (requestedSource==="manual" || (hosted && requestedSource===null));
  const query=manual?"?source=manual":"";
  const [data,setData]=useState<Workspace>(demo?{...blankWorkspace,snapshot:demoSnapshot,report:demoReport}:blankWorkspace);
  const [loading,setLoading]=useState(!demo),[error,setError]=useState("");
  const [role,setRole]=useState<Role>("synthesis"),[sourceIds,setSourceIds]=useState<string[]|null>(null),[busy,setBusy]=useState(false);
- const refresh=useCallback(async(quiet=false)=>{if(demo)return;try{const res=await fetch("/api/workspace"+query,{cache:"no-store"});const d=await res.json() as Workspace & {error?:string;token?:string};if(!res.ok)throw new Error(d.error);setData({...d,...(d.snapshot||d.report?packetSchema.parse({...(d.snapshot?{snapshot:d.snapshot}:{}),...(d.report?{report:d.report}:{})}):{})});setError("");if(!quiet)toast.success("저장된 최신 자료를 불러왔습니다.");}catch(e){setError(e instanceof Error?e.message:"불러오기에 실패했습니다.");}finally{setLoading(false);}},[demo,query]);
+ const refresh=useCallback(async(quiet=false)=>{if(demo)return;try{const res=await fetch("/api/workspace"+query,{cache:"no-store"});if(hosted&&res.status===401){location.reload();return;}const d=await res.json() as Workspace & {error?:string};if(!res.ok)throw new Error(d.error);setData({...d,...(d.snapshot||d.report?packetSchema.parse({...(d.snapshot?{snapshot:d.snapshot}:{}),...(d.report?{report:d.report}:{})}):{})});setError("");if(!quiet)toast.success("저장된 최신 자료를 불러왔습니다.");}catch(e){setError(e instanceof Error?e.message:"불러오기에 실패했습니다.");}finally{setLoading(false);}},[demo,query,hosted]);
  useEffect(()=>{if(demo)return;void refresh(true);const id=setInterval(()=>{if(!document.hidden)void refresh(true)},10000);return()=>clearInterval(id)},[refresh,demo]);
+ const requestQuotes=useCallback(async(quiet=false)=>{
+  if(!manual||!data.revision)return;
+  try{
+   const response=await fetch("/api/portfolio/manual/quotes?revision="+encodeURIComponent(data.revision),{method:"POST"});
+   if(hosted&&response.status===401){location.reload();return;}
+   if(response.status===409){await refresh(true);return;}
+   if(!response.ok)throw Error("시세 조회를 시작하지 못했습니다.");
+   await refresh(true);
+  }catch(err){if(!quiet)toast.error(err instanceof Error?err.message:"시세 조회를 시작하지 못했습니다.");}
+ },[manual,data.revision,hosted,refresh]);
+ useEffect(()=>{
+  if(!manual||!data.revision)return;
+  const poll=()=>{if(!document.hidden)void requestQuotes(true);};
+  poll();
+  const id=setInterval(poll,60000);
+  document.addEventListener("visibilitychange",poll);
+  return()=>{clearInterval(id);document.removeEventListener("visibilitychange",poll);};
+ },[manual,data.revision,requestQuotes]);
  useEffect(()=>{
   type MC={registerTool:(tool:unknown,options:{signal:AbortSignal})=>void|Promise<void>};
   const ctx=(document as Document&{modelContext?:MC}).modelContext;if(!ctx)return;const lifecycle=new AbortController();
@@ -144,6 +163,8 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
   setBusy(true);try{const res=await fetch("/api/jobs"+query+(manual&&data.revision?"&revision="+encodeURIComponent(data.revision):""),{method:"POST"});const d=await res.json() as Workspace & {error?:string;token?:string};if(!res.ok)throw new Error(d.error);toast.success("분석을 요청했습니다. 수집기가 순서대로 실행합니다.");await refresh(true);}catch(e){toast.error(e instanceof Error?e.message:"분석 요청에 실패했습니다.");}finally{setBusy(false);}
  }
  const s=data.snapshot,r=data.report;
+ const quotes=data.quote_refresh;
+ const missingQuotes=[...(quotes?.missing_symbols??[]),...(quotes?.fx_missing?["USD/KRW"]:[])];
  const online=!!data.heartbeat&&Date.now()-Date.parse(data.heartbeat)<90000;
  const pending=!!data.job&&["queued","running"].includes(data.job.status);
  const topWeight=s?Math.max(0,...s.positions.map(p=>p.weight_pct)):0;
@@ -162,21 +183,26 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
    ? baseComplete ? "보고서 완료"
      : researchRoles.every(key => diagByKey.get(key)?.status === "failed") ? "분석 실패" : "부분 완료"
    : online ? "연결됨" : "연결 대기";
- return <AppShell active={demo?"demo":"dashboard"} user={user}><Toaster richColors position="bottom-right"/>
-  <header className="page-heading"><div><div className="eyebrow">INVESTMENT RESEARCH CONSOLE</div><h1>{demo?"리서치 콘솔":"내 포트폴리오"}</h1><p>기업과 시장을 따로 읽고, 근거를 함께 검토합니다.</p></div><div className="flex gap-2 flex-wrap">{!demo&&<Button variant="outline" onClick={()=>refresh()} aria-label="최신 자료 불러오기"><RefreshCw size={16}/>새로고침</Button>}<Button onClick={analyze} disabled={busy||pending||(manual&&!data.snapshot)} className="h-11 px-5"><Play size={15}/>{pending?"분석 진행 중":demo?"시연 보고서 열기":"ANALYZE · 분석 요청"}</Button></div></header>
+ return <AppShell active={demo?"demo":"dashboard"} user={user} hosted={hosted}><Toaster richColors position="bottom-right"/>
+  <header className="page-heading"><div><div className="eyebrow">INVESTMENT RESEARCH CONSOLE</div><h1>{demo?"리서치 콘솔":"내 포트폴리오"}</h1><p>{manual?"최신 시세와 원/달러 환율로 보유 주식과 ETF의 원화 가치를 확인합니다.":"기업과 시장을 따로 읽고, 근거를 함께 검토합니다."}</p></div><div className="flex gap-2 flex-wrap">{!demo&&<Button variant="outline" disabled={manual&&(!data.revision||quotes?.running)} onClick={()=>manual?requestQuotes():refresh()}><RefreshCw size={16}/>{manual?quotes?.running?"시세 조회 중…":"시세 갱신":"새로고침"}</Button>}<Button onClick={analyze} disabled={busy||pending||(manual&&!data.snapshot)} className="h-11 px-5"><Play size={15}/>{pending?"분석 진행 중":demo?"시연 보고서 열기":"ANALYZE · 분석 요청"}</Button></div></header>
   {!demo&&<nav aria-label="포트폴리오 선택" className="mb-4 flex flex-wrap gap-2">
-    <Button asChild variant={manual?"outline":"default"}><a href="/dashboard" aria-current={!manual?"page":undefined}>계좌·저장 자료</a></Button>
+    <Button asChild variant={manual?"outline":"default"}><a href={hosted?"/dashboard?source=default":"/dashboard"} aria-current={!manual?"page":undefined}>계좌·저장 자료</a></Button>
     <Button asChild variant={manual?"default":"outline"}><a href="/dashboard?source=manual" aria-current={manual?"page":undefined}>수기 포트폴리오</a></Button>
     <Button asChild variant="ghost"><a href="/portfolio/manual">보유 종목 입력·수정<ArrowRight size={15}/></a></Button>
   </nav>}
-  <div className={demo?"notice demo-notice":"notice private-notice"}>{demo?<FlaskIcon/>:<ShieldCheck size={17}/>}<span>{demo?<><strong>가상 데이터 시연</strong><span className="notice-divider">|</span>가격·뉴스·보고서는 예시입니다. 실제 계좌나 AI에 연결되어 있지 않습니다.</>:<><strong>나만의 리서치 공간</strong><span className="notice-divider">|</span>마지막 수신 {formattedAt(data.updated_at)} · 화면은 10초마다 확인합니다.</>}</span>{demo&&<a href={import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true"?"/project":"/dashboard"}>{import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true"?"프로젝트 소개":"내 데이터 연결"}<ArrowRight size={15}/></a>}</div>
+  <div className={demo?"notice demo-notice":"notice private-notice"}>{demo?<FlaskIcon/>:<ShieldCheck size={17}/>}<span>{demo?<><strong>가상 데이터 시연</strong><span className="notice-divider">|</span>가격·뉴스·보고서는 예시입니다. 실제 계좌나 AI에 연결되어 있지 않습니다.</>:<><strong>나만의 리서치 공간</strong><span className="notice-divider">|</span>마지막 수신 {formattedAt(data.updated_at)} · 화면은 10초마다 확인합니다.</>}</span>{demo&&<a href={import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true"?"/project":"/dashboard"}>{import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true"?"프로젝트 소개":"내 포트폴리오"}<ArrowRight size={15}/></a>}</div>
   {error&&<div role="alert" className="notice error-notice"><AlertTriangle size={18}/>{error}<Button size="sm" variant="outline" onClick={()=>refresh()}>다시 시도</Button></div>}
+  {manual&&s&&<div className="notice private-notice" role="status"><Clock3 size={17}/><span>
+   {quotes?.running?"시세와 환율을 확인하고 있습니다.":quotes?.checked_at?`최근 조회 ${formattedAt(quotes.checked_at)}`:"첫 시세 조회를 기다리는 중입니다."}
+   {missingQuotes.length>0&&` · 마지막 확인값 또는 입력값 사용 (${missingQuotes.join(", ")})`}
+   {s.fx&&<> · 1 USD = {won(s.fx.mid_rate)} <span className="meta">{s.fx.source} {formattedAt(s.fx.observed_at)}</span></>}
+  </span></div>}
   {loading?<div className="grid gap-4 md:grid-cols-3 py-6">{[1,2,3].map(n=><Skeleton className="h-32 rounded-xl" key={n}/>)}</div>:<>
   <div className="metrics-grid"><Metric label="주식 평가액 · 현금 제외" value={s?won(s.calculated_equity_value_krw):"—"} foot={demo?"가상 환율 1 USD = 1,400 KRW":"원화 환산 참고치"}/><Metric label="보유 종목" value={s?`${s.positions.length}`:"—"} foot="국내 · 미국 주식과 ETF" suffix="종목"/><Metric label="최대 종목 비중" value={s?topWeight.toFixed(1)+"%":"—"} foot={s?.positions.find(p=>p.weight_pct===topWeight)?.name||"자료 연결 대기"}/><Metric label="에이전트 상태" value={demo?"DEMO":pending&&!currentJobReport?"분석 중":agentStatus} foot={demo?"4개의 역할 · 시연 결과":r?"저장된 보고서 상태 · 연결 상태와 별개":online?"연결됨 · 첫 보고서 대기":"결과 파일을 가져오거나 수집기를 실행하세요"} compact/></div>
   <div className="overview-grid">
    <section className="panel portfolio-panel"><div className="panel-heading"><div><h2>포트폴리오 구성</h2><p>주식 평가액 기준 비중</p></div><span className="quiet-badge">{demo?"SAMPLE":s?"MY PORTFOLIO":"NO DATA"}</span></div>
     {s&&s.positions.length>0?<><div className="allocation-area"><div className="donut-wrap"><ResponsiveContainer width="100%" height={206}><PieChart><Pie data={s.positions} dataKey="weight_pct" nameKey="name" innerRadius={69} outerRadius={92} paddingAngle={2} stroke="none">{s.positions.map((p,i)=><Cell key={p.symbol} fill={colors[i%colors.length]}/>)}</Pie><Tooltip formatter={value=>Number(value).toFixed(1)+"%"}/></PieChart></ResponsiveContainer><div className="donut-center"><strong>{s.positions.length}</strong><span>HOLDINGS</span></div></div><div className="allocation-legend">{s.positions.slice(0,6).map((p,i)=><div key={p.symbol}><span className="color-key" style={{background:colors[i%colors.length]}}/><span>{p.name}</span><strong>{p.weight_pct.toFixed(1)}<small>%</small></strong></div>)}{s.positions.length>6&&<span className="meta">외 {s.positions.length-6}개 종목은 아래 표에서 확인</span>}</div></div>
-    <Table><TableHeader><TableRow><TableHead>종목</TableHead><TableHead className="text-right">가격</TableHead><TableHead className="text-right">수량</TableHead><TableHead className="text-right">비중</TableHead><TableHead className="text-right">시세 기준</TableHead></TableRow></TableHeader><TableBody>{s.positions.map((p,i)=><TableRow key={p.symbol}><TableCell><div className="ticker-cell"><span className="ticker-mark" style={{color:colors[i%colors.length],background:colors[i%colors.length]+"12"}}>{p.symbol.slice(0,2)}</span><div><strong>{p.name}</strong><small>{p.symbol} · {p.market}</small></div></div></TableCell><TableCell className="text-right tabular-nums whitespace-nowrap">{p.currency==="USD"?"$":"₩"}{p.price.toLocaleString("ko-KR",{maximumFractionDigits:2})}</TableCell><TableCell className="text-right tabular-nums">{p.quantity.toLocaleString("ko-KR",{maximumFractionDigits:5})}</TableCell><TableCell className="text-right tabular-nums font-semibold">{p.weight_pct.toFixed(1)}%</TableCell><TableCell className="text-right"><span className="meta whitespace-nowrap">{demo?"가상 가격":formattedAt(p.price_at)}</span></TableCell></TableRow>)}</TableBody></Table></>:<Empty className="min-h-80"><EmptyHeader><BriefcaseBusiness className="mx-auto text-slate-400" size={32}/><EmptyTitle>{s?"보유 주식이 없습니다":"포트폴리오를 연결해 주세요"}</EmptyTitle><EmptyDescription>{manual?"보유 종목을 직접 입력하면 종목별 평가액과 비중을 확인할 수 있습니다.":"계좌 자료를 연결하거나 수기 포트폴리오에 보유 종목을 직접 입력하세요."}</EmptyDescription></EmptyHeader><Button asChild variant="outline"><a href={manual?"/portfolio/manual":"/connect"}>{manual?"종목 직접 입력":"데이터 연결"}<ArrowRight size={15}/></a></Button></Empty>}
+    <Table><TableHeader><TableRow><TableHead>종목</TableHead><TableHead className="text-right">가격</TableHead><TableHead className="text-right">수량</TableHead><TableHead className="text-right">원화 평가액</TableHead><TableHead className="text-right">비중</TableHead><TableHead className="text-right">시세 기준</TableHead></TableRow></TableHeader><TableBody>{s.positions.map((p,i)=><TableRow key={p.symbol}><TableCell><div className="ticker-cell"><span className="ticker-mark" style={{color:colors[i%colors.length],background:colors[i%colors.length]+"12"}}>{p.symbol.slice(0,2)}</span><div><strong>{p.name}</strong><small>{p.symbol} · {p.market}</small></div></div></TableCell><TableCell className="text-right tabular-nums whitespace-nowrap">{p.currency==="USD"?"$":"₩"}{p.price.toLocaleString("ko-KR",{maximumFractionDigits:2})}</TableCell><TableCell className="text-right tabular-nums">{p.quantity.toLocaleString("ko-KR",{maximumFractionDigits:5})}</TableCell><TableCell className="text-right tabular-nums whitespace-nowrap">{won(p.value_krw)}</TableCell><TableCell className="text-right tabular-nums font-semibold">{p.weight_pct.toFixed(1)}%</TableCell><TableCell className="text-right"><span className="meta whitespace-nowrap">{demo?"가상 가격":formattedAt(p.price_at)}</span>{!demo&&<small className="meta block">{p.price_source} · {p.price_quality}</small>}</TableCell></TableRow>)}</TableBody></Table></>:<Empty className="min-h-80"><EmptyHeader><BriefcaseBusiness className="mx-auto text-slate-400" size={32}/><EmptyTitle>{s?"보유 주식이 없습니다":"포트폴리오를 연결해 주세요"}</EmptyTitle><EmptyDescription>{manual?"보유 종목을 직접 입력하면 종목별 평가액과 비중을 확인할 수 있습니다.":"계좌 자료를 연결하거나 수기 포트폴리오에 보유 종목을 직접 입력하세요."}</EmptyDescription></EmptyHeader><Button asChild variant="outline"><a href={manual?"/portfolio/manual":"/connect"}>{manual?"종목 직접 입력":"데이터 연결"}<ArrowRight size={15}/></a></Button></Empty>}
     <div className="panel-foot"><Clock3 size={14}/>보유 수량 기준 {formattedAt(s?.as_of)}{demo&&" · 시연 시점"}</div>
    </section>
    <section className="agents-panel">

@@ -21,7 +21,7 @@ from holdings_cache import research_snapshot, research_file
 COLLECTION_ATTEMPTS = 2
 
 
-def refresh_public_prices(snapshot, config):
+def refresh_public_prices(snapshot, config, *, checked=None):
     """Public quote attempts only; retain original timestamps on every failure."""
     result = copy.deepcopy(snapshot)
     from collectors import reset_yahoo_cache
@@ -30,12 +30,15 @@ def refresh_public_prices(snapshot, config):
     tasks = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         for p in result['positions']:
+            if checked is not None and p['symbol'] in checked:
+                continue
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
                 tasks[pool.submit(yahoo, symbol, 0)] = (p, symbol)
             except ValueError:
                 notes.append(p['symbol'] + ': 공개 시세 심볼 매핑 없음; 저장 가격 유지.')
-        fx_task = pool.submit(yahoo, 'KRW=X', 0) if any(p['currency'] == 'USD' for p in result['positions']) else None
+        needs_fx = any(p['currency'] == 'USD' for p in result['positions']) and (checked is None or None not in checked)
+        fx_task = pool.submit(yahoo, 'KRW=X', 0) if needs_fx else None
         for task, (p, symbol) in tasks.items():
             try:
                 entries, quote_warnings = task.result()
@@ -50,10 +53,12 @@ def refresh_public_prices(snapshot, config):
                         (age_seconds(at) or 0) < -300):
                     raise ValueError('invalid price/currency/time')
                 previous_at, current_at = stamp(p.get('price_at')), stamp(at)
-                if previous_at is not None and current_at is not None and current_at < previous_at:
+                if previous_at is not None and current_at < previous_at and p.get('price_source') != '사용자 입력':
                     raise ValueError('older price')
                 p.update(price=str(price), price_at=at, price_source='Yahoo Finance · 저장 수량 기준',
                          price_url='https://finance.yahoo.com/quote/' + quote(symbol, safe='') + '/')
+                if checked is not None:
+                    checked.add(p['symbol'])
             except Exception as exc:
                 notes.append(p['symbol'] + ': 공개 시세 갱신 실패 (' + type(exc).__name__ + '); 저장 가격·시각 유지.')
         if fx_task:
@@ -68,12 +73,15 @@ def refresh_public_prices(snapshot, config):
                 current_at = stamp(at)
                 if rate <= 0 or record.get('currency') != 'KRW' or current_at is None or (age_seconds(at) or 0) < -300:
                     raise ValueError('invalid FX quote')
-                old_at = stamp((result.get('fx') or {}).get('validFrom'))
-                if old_at and current_at < old_at:
+                prior_fx = result.get('fx') or {}
+                old_at = stamp(prior_fx.get('validFrom'))
+                if old_at and current_at < old_at and prior_fx.get('source') != '사용자 입력':
                     raise ValueError('older FX quote')
                 result['fx'] = {'midRate': str(rate), 'validFrom': at,
                                 'validUntil': (current_at + timedelta(hours=1)).isoformat(),
                                 'source': 'Yahoo Finance USD/KRW; 매매 체결환율 아님'}
+                if checked is not None:
+                    checked.add(None)
             except Exception as exc:
                 notes.append('공개 USD/KRW 갱신 실패 (' + type(exc).__name__ + '); 저장 환율 참고치 사용.')
     result['snapshot_warnings'] = list(dict.fromkeys(notes))

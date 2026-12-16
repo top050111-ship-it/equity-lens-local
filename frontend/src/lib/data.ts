@@ -22,6 +22,7 @@ export const positionSchema = z.preprocess(value => {
 }, rawPositionSchema);
 export const snapshotSchema = z.object({
   as_of: timestamp, valuation_at: timestamp.optional(), calculated_equity_value_krw: number,
+  fx: z.object({mid_rate: number, observed_at: timestamp.nullish(), source: short.nullish()}).optional(),
   positions: z.array(positionSchema).max(100), warnings: z.array(prose).max(200).default([]),
   stream_status: short.optional(), scope: short.optional(), holdings_source: short.optional(), fallback_reason: prose.optional(), account_checked_at: timestamp.nullable().optional(),
 }).superRefine((s, ctx) => {
@@ -208,7 +209,8 @@ export const agentRoles = [...researchRoles, "technical_analysis"] as const;
 type ResearchRole = typeof researchRoles[number];
 export type Role = typeof agentRoles[number];
 export type Job={id:string,status:string,created_at:string,updated_at:string,error:string|null,technical_error?:string};
-export type Workspace={revision?:string|null;snapshot:Snapshot|null,report:ResearchReport|null,updated_at:string|null,heartbeat:string|null,worker_status:string|null,has_token:boolean,job:Job|null};
+export type QuoteRefresh={status:"idle"|"updated"|"partial"|"unavailable",running:boolean,checked_at?:string,missing_symbols?:string[],fx_missing?:boolean};
+export type Workspace={revision?:string|null;snapshot:Snapshot|null,report:ResearchReport|null,updated_at:string|null,heartbeat:string|null,worker_status:string|null,has_token:boolean,job:Job|null,quote_refresh?:QuoteRefresh|null};
 export const blankWorkspace:Workspace={snapshot:null,report:null,updated_at:null,heartbeat:null,worker_status:null,has_token:false,job:null};
 export const labels: Record<Role, {name: string; sub: string; number: string; tab: string}> = {
   portfolio: {name: "포트폴리오 분석가", sub: "기업 · 뉴스 · 집중 위험", number: "01", tab: "기업·포트폴리오"},
