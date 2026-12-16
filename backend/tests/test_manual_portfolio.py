@@ -137,6 +137,34 @@ class ManualPortfolioTests(unittest.TestCase):
             self.assertEqual(visitor.delete('/api/session', headers={'Origin': url}).status_code, 200)
             self.assertEqual(visitor.get('/api/workspace?source=manual').status_code, 401)
 
+    def test_web_imports_original_holdings_and_uses_them_in_the_analysis_job(self):
+        url = 'https://equity.example'
+        password = 'owner-test-token-synthetic-0123456789'
+        self.save()
+        archive = server.manual_context()
+        demo(self.directory / 'fixture')
+        report_path = next((self.directory / 'fixture' / 'reports').glob('*.json'))
+        previous = json.loads(report_path.read_text())
+        access = WebAccess(url, WebAccess.password_key(password))
+        headers = {'Origin': url}
+        with patch.multiple(server, MODE='web', WEB=access), patch.dict(os.environ, {'EQUITY_HOLDINGS_MODE':'cached'}), TestClient(server.api, base_url=url) as visitor:
+            self.assertEqual(visitor.post('/api/session', json={'password': password}, headers=headers).status_code, 200)
+            response = visitor.post('/api/workspace', json={'snapshot': archive, 'report': previous}, headers=headers)
+            self.assertEqual(response.json(), {'ok': True, 'analyzable': True})
+            self.assertEqual(visitor.get('/api/workspace').json()['snapshot']['calculated_equity_value_krw'], 300000)
+            self.assertEqual(visitor.get('/api/report/json').json()['created_at'], previous['created_at'])
+            self.assertEqual(visitor.get('/api/report/markdown').json()['code'], 'IMPORTED_REPORT')
+            with patch.object(server.threading, 'Thread') as worker:
+                request = visitor.post('/api/jobs', headers=headers)
+                self.assertEqual(request.status_code, 202, request.text)
+                worker.return_value.start.assert_called_once()
+            with patch.object(server.subprocess, 'run') as child:
+                server.run_job(request.json())
+                cmd = child.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('--holdings') + 1], str(self.directory / server.IMPORTED_HOLDINGS))
+            self.assertEqual(research_snapshot(self.directory / server.IMPORTED_HOLDINGS)['positions'][1]['asset_type'], 'fund')
+
+
     def test_invalid_entries_leave_saved_data_intact(self):
         saved = self.save()
         cases = [

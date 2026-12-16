@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Seungbeom Hong
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Local-only FastAPI bridge. Public mode exposes synthetic UI, never account files."""
+"""Shared FastAPI application for local, owner-hosted and demo workspaces."""
 from __future__ import annotations
 import ipaddress
 import json
@@ -23,7 +23,7 @@ from codex_provider import check_codex_ready
 from manual_portfolio import ManualInput, edit_values, read_manual, save_manual
 from manual_quotes import ManualQuotes, read_marks
 from agents import Report
-from holdings_cache import research_file, read_snapshot_file, snapshot_digest, HoldingsCacheError
+from holdings_cache import parse_saved_snapshot, positive_snapshot, research_file, read_snapshot_file, snapshot_digest, HoldingsCacheError
 from model_runtime import ModelOutputError, ModelSettingsError
 from web_access import COOKIE, SESSION_SECONDS, WebAccess
 
@@ -42,6 +42,7 @@ job = None
 job_lock = threading.Lock()
 manual_quotes = ManualQuotes(ROOT / 'config.json')
 MAX_BYTES = 12_000_000
+IMPORTED_HOLDINGS = 'imported_holdings.json'
 
 
 def fail(message, code=400):
@@ -113,8 +114,8 @@ def snapshot(raw):
     result.update(as_of=timestamp(raw['as_of']), valuation_at=timestamp(raw.get('valuation_at', raw['as_of'])),
                   calculated_equity_value_krw=numeric(raw['calculated_equity_value_krw']), warnings=raw.get('warnings', [])[:200])
     fx = raw.get('fx')
-    if isinstance(fx, dict) and fx.get('midRate') is not None:
-        result['fx'] = {'mid_rate': numeric(fx['midRate']), 'observed_at': fx.get('validFrom'),
+    if isinstance(fx, dict) and (rate := fx.get('midRate', fx.get('mid_rate'))) is not None:
+        result['fx'] = {'mid_rate': numeric(rate), 'observed_at': fx.get('validFrom', fx.get('observed_at')),
                         'source': fx.get('source')}
     positions = []
     for p in raw['positions']:
@@ -319,6 +320,22 @@ def source_directory(source, envelope):
     return DATA
 
 
+def selected_holdings():
+    imported = DATA / IMPORTED_HOLDINGS
+    explicit = os.getenv('EQUITY_RESEARCH_FILE')
+    return research_file(DATA, str(imported) if MODE == 'web' and imported.is_file() else explicit)
+
+
+def workspace_setup(source):
+    backend = os.getenv('LLM_BACKEND', 'ollama')
+    model = os.getenv('LLM_MODEL')
+    toss = bool(os.getenv('TOSS_CLIENT_ID') and os.getenv('TOSS_CLIENT_SECRET'))
+    holdings_mode = 'cached' if source == 'manual' else os.getenv('EQUITY_HOLDINGS_MODE', 'cached')
+    return {'backend': backend, 'model': model, 'holdings_mode': holdings_mode,
+            'model_configured': bool(model and (backend != 'openai' or os.getenv('OPENAI_API_KEY'))),
+            'toss_configured': toss, 'imported_holdings': (DATA / IMPORTED_HOLDINGS).is_file()}
+
+
 def current_workspace(source='default'):
     envelope = manual_context() if source == 'manual' else None
     directory = source_directory(source, envelope)
@@ -346,7 +363,8 @@ def current_workspace(source='default'):
     return dict(source=source, revision=envelope['checksum'] if envelope else None, snapshot=s,
                 report=r, updated_at=datetime.fromtimestamp(max(times)).astimezone().isoformat() if times else None,
                 heartbeat=now(), worker_status='web_server' if MODE == 'web' else 'local_server',
-                has_token=False, job=visible_job, quote_refresh=manual_quotes.status(directory, marks) if envelope else None)
+                has_token=False, job=visible_job, quote_refresh=manual_quotes.status(directory, marks) if envelope else None,
+                setup=workspace_setup(source) if MODE == 'web' else None)
 
 
 @api.get('/api/config')
@@ -445,11 +463,23 @@ def detailed_markdown(source: Literal['default','manual']='default'):
         if legacy.is_file():return FileResponse(legacy,media_type='text/markdown; charset=utf-8',filename='equity_lens_report.md')
         fail('생성된 Markdown 보고서가 없습니다.',404)
     if rfile.name=='imported_report.json':
-        fail('가져온 JSON에는 연결된 Markdown 파일이 없습니다. 원래 실행의 reports 폴더에서 확인하세요.',409)
+        return JSONResponse({'error': '가져온 JSON에는 연결된 Markdown 원본이 없습니다.', 'code': 'IMPORTED_REPORT'}, status_code=409)
     target=rfile.with_suffix('.md')
     if not target.is_file():
         fail('생성된 Markdown 보고서가 없습니다.',404)
     return FileResponse(target, media_type='text/markdown; charset=utf-8', filename='equity_lens_report.md')
+
+
+@api.get('/api/report/json')
+def detailed_json(source: Literal['default','manual']='default'):
+    directory = source_directory(source, manual_context() if source == 'manual' else None)
+    try:
+        path = selected_report_file(directory)
+    except (OSError, ValueError):
+        fail('현재 보고서 저장본을 확인하세요.', 409)
+    if path is None:
+        fail('저장된 보고서가 없습니다.', 404)
+    return FileResponse(path, media_type='application/json', filename='equity_lens_report.json')
 
 
 @api.post('/api/workspace')
@@ -463,7 +493,30 @@ async def import_workspace(request: Request):
         packet=json.loads(raw)
         if not isinstance(packet,dict):
             raise ValueError('packet must be object')
-        s=snapshot(packet['snapshot']) if packet.get('snapshot') is not None else None
+        holding_input = packet.get('snapshot')
+        holdings = None
+        s = None
+        if holding_input is not None:
+            if isinstance(holding_input, dict) and 'snapshot' in holding_input:
+                holdings, _ = parse_saved_snapshot(holding_input)
+                s = snapshot(value_snapshot(holdings))
+            else:
+                try:
+                    holdings = positive_snapshot(holding_input)
+                except HoldingsCacheError:
+                    # Older display snapshots may lack the FX inputs needed to revalue.
+                    s = snapshot(holding_input)
+                else:
+                    if 'calculated_equity_value_krw' in holding_input:
+                        s = snapshot(holding_input)
+                    else:
+                        s = snapshot(value_snapshot(holdings))
+                    if not holdings['positions']:
+                        holdings = None
+            if holdings is not None:
+                encoded = json.dumps(holdings, ensure_ascii=False, indent=2, allow_nan=False)
+                if len(encoded.encode('utf-8')) > 2_000_000:
+                    raise ValueError('holdings file too large')
         r=report(packet['report']) if packet.get('report') is not None else None
         if s is None and r is None:
             raise ValueError()
@@ -474,9 +527,14 @@ async def import_workspace(request: Request):
             fail('분석 완료 후 가져오세요.',409)
         if s is not None:
             write_private(DATA/'latest_portfolio.json',s)
+            if MODE == 'web':
+                if holdings is not None:
+                    write_private(DATA / IMPORTED_HOLDINGS, encoded)
+                else:
+                    (DATA / IMPORTED_HOLDINGS).unlink(missing_ok=True)
         if r is not None:
             write_private(DATA/'imported_report.json',r)
-    return {'ok':True}
+    return {'ok': True, 'analyzable': holdings is not None} if MODE == 'web' else {'ok': True}
 
 
 def run_job(current):
@@ -491,6 +549,8 @@ def run_job(current):
         if current.get('source') == 'manual':
             directory = DATA / 'manual' / current['revision']
             cmd += ['--holdings', str(directory/'holdings.json')]
+        elif MODE == 'web' and mode == 'cached':
+            cmd += ['--holdings', str(selected_holdings())]
         try:
             result = subprocess.run(cmd + ['--output', str(directory)],
                                     cwd=ROOT, env=run_env, timeout=timeout)
@@ -547,9 +607,9 @@ def analyze(source: Literal['default','manual']='default', revision: str | None=
             write_private(directory/'holdings.json', envelope)
         elif mode == 'cached':
             try:
-                read_snapshot_file(research_file(DATA, os.getenv('EQUITY_RESEARCH_FILE')))
+                read_snapshot_file(selected_holdings())
             except HoldingsCacheError:
-                fail('cached 모드에서 사용할 고정 보관본 또는 정상 캐시를 준비하세요.', 409)
+                fail('데이터 연결에서 수량·가격과 환율이 포함된 저장 포트폴리오를 가져오세요.', 409)
         saved_revision = directory.name if envelope else None
         job = dict(id=uuid.uuid4().hex, mode=mode, source=source, revision=saved_revision,
                    status='running', created_at=now(), updated_at=now(), error=None)
@@ -559,7 +619,7 @@ def analyze(source: Literal['default','manual']='default', revision: str | None=
 
 @api.get('/{path:path}')
 def ui(path:str):
-    if path in ('','dashboard','connect','project','portfolio/manual'):
+    if path in ('','demo','dashboard','connect','project','portfolio/manual'):
         target=DIST/'index.html'
     elif path=='favicon.svg' or path.startswith('assets/'):
         target=(DIST/path).resolve()

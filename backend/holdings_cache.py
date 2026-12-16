@@ -60,29 +60,31 @@ def positive_snapshot(raw):
         raise HoldingsCacheError('보유 내역 형식·시각·수량·통화·가격·환율을 확인하세요.') from exc
 
 
+def parse_saved_snapshot(raw):
+    """Validate a legacy snapshot or a versioned saved portfolio."""
+    if not isinstance(raw, dict):
+        raise HoldingsCacheError('파일은 포트폴리오 객체여야 합니다.')
+    if 'snapshot' in raw:
+        if raw.get('version') not in (1, 2):
+            raise HoldingsCacheError('지원하지 않는 보유 내역 버전입니다.')
+        if raw.get('version') == 2 and raw.get('checksum') != snapshot_digest(raw['snapshot']):
+            raise HoldingsCacheError('보유 내역 파일의 체크섬이 다릅니다.')
+        result, envelope = positive_snapshot(raw['snapshot']), raw
+    else:
+        if raw.get('refresh_error') or raw.get('holdings_source') in ('cached', 'research', 'demo'):
+            raise HoldingsCacheError('정상 조회한 원본 보유 내역이 필요합니다.')
+        result, envelope = positive_snapshot(raw), None
+    if not result['positions']:
+        raise HoldingsCacheError('보유 수량이 양수인 종목이 없습니다.')
+    return result, envelope
+
+
 def read_snapshot_file(path):
-    """Accept an explicit legacy snapshot or v1/v2 envelope; never guess a schema."""
     path = Path(path).expanduser()
     try:
         if path.stat().st_size > 2_000_000:
             raise ValueError('file too large')
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(raw, dict):
-            raise ValueError('file must be an object')
-        if 'snapshot' in raw:
-            if raw.get('version') not in (1, 2):
-                raise ValueError('unknown cache version')
-            if raw.get('version') == 2 and raw.get('checksum') != snapshot_digest(raw['snapshot']):
-                raise ValueError('checksum mismatch')
-            result = positive_snapshot(raw['snapshot'])
-            envelope = raw
-        else:
-            if raw.get('refresh_error') or raw.get('holdings_source') in ('cached', 'research', 'demo'):
-                raise ValueError('a successful original snapshot is required')
-            result, envelope = positive_snapshot(raw), None
-        if not result['positions']:
-            raise ValueError('no positive holdings')
-        return result, envelope
+        return parse_saved_snapshot(json.loads(path.read_text(encoding='utf-8')))
     except HoldingsCacheError:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

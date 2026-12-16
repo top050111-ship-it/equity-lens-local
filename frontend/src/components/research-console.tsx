@@ -97,14 +97,17 @@ async function saveText(r:ResearchReport,demo:boolean,query:string){
  if(!demo){
   try {
    const res=await fetch("/api/report/markdown"+query,{cache:"no-store"});
-   if(!res.ok){const detail=await res.json().catch(()=>({}));throw Error(detail.error||"Markdown 보고서를 불러올 수 없습니다.");}
-   const url=URL.createObjectURL(await res.blob());const a=document.createElement("a");a.href=url;a.download="equity-lens-report.md";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
-  } catch(e) {toast.error(e instanceof Error?e.message:"저장 실패");}
-  return;
+   if(res.ok){
+    const url=URL.createObjectURL(await res.blob());const a=document.createElement("a");a.href=url;a.download="equity-lens-report.md";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    return;
+   }
+   const detail=await res.json().catch(()=>({}));
+   if(res.status!==409||detail.code!=="IMPORTED_REPORT")throw Error(detail.error||"Markdown 보고서를 불러올 수 없습니다.");
+  } catch(e) {toast.error(e instanceof Error?e.message:"저장 실패");return;}
  }
- const lines=["# Equity Lens · "+(demo?"가상 시연 보고서":"리서치 보고서"),"",`기준: ${r.created_at}`,"",...r.warnings];
+ const lines=["# Equity Lens · "+(demo?"가상 시연 보고서":"가져온 JSON 보고서 요약"),"",`기준: ${r.created_at}`,"",...r.warnings];
  for(const role of researchRoles){const stage=r[role];lines.push("",`## ${labels[role].name} · ${stage.status}`,"",stage.report.summary);for(const f of stage.report.findings)lines.push("",`### ${f.subject}`,f.claim,`분류: ${f.kind} / 근거: ${f.evidence_ids.join(", ")}`,`반대 근거: ${f.counterpoint}`,`재검토 조건: ${f.revisit_when}`);for(const c of stage.report.conflicts)lines.push("",`### ${c.issue}`,`기업: ${c.portfolio_view}`,`거시: ${c.macro_view}`,`평가: ${c.assessment}`);lines.push("","확인 사항",...stage.report.watchlist.map(x=>"- "+x),"","한계",...stage.report.limitations.map(x=>"- "+x));}
- // Technical analysis (demo only; the live path downloads the server markdown).
+ // The demo and imported JSON use the available fields to render Markdown.
  if(r.technical_analysis?.length){
   lines.push("","## 04 기술적 분석 에이전트");
   for(const ta of r.technical_analysis){
@@ -115,7 +118,6 @@ async function saveText(r:ResearchReport,demo:boolean,query:string){
    lines.push("기술적 지표는 과거 가격·거래량에서 관측된 신호일 뿐이며, 매수·매도 추천이 아닙니다.");
   }
  }
- // Price history status (demo only; the live path downloads the server markdown).
  if(r.price_history_status?.length){
   lines.push("","## 가격 이력");
   for(const p of r.price_history_status){
@@ -125,11 +127,11 @@ async function saveText(r:ResearchReport,demo:boolean,query:string){
   }
  }
  lines.push("","## 출처",...r.sources.map(s=>`- [${s.id}] ${s.title} · ${s.provider}\n  ${s.url}`));
- const url=URL.createObjectURL(new Blob([lines.join("\n")],{type:"text/markdown;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=demo?"equity-lens-demo.md":"equity-lens-report.md";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ const url=URL.createObjectURL(new Blob([lines.join("\n")],{type:"text/markdown;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=demo?"equity-lens-demo.md":"equity-lens-imported-summary.md";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 export function ResearchConsole({demo=false,user,hosted=false}:{demo?:boolean,user?:string,hosted?:boolean}){
  const requestedSource=new URLSearchParams(location.search).get("source");
- const manual=!demo && (requestedSource==="manual" || (hosted && requestedSource===null));
+ const manual=!demo && requestedSource==="manual";
  const query=manual?"?source=manual":"";
  const [data,setData]=useState<Workspace>(demo?{...blankWorkspace,snapshot:demoSnapshot,report:demoReport}:blankWorkspace);
  const [loading,setLoading]=useState(!demo),[error,setError]=useState("");
@@ -160,9 +162,10 @@ export function ResearchConsole({demo=false,user,hosted=false}:{demo?:boolean,us
   Promise.resolve(ctx.registerTool({name:"select_research_agent",title:"에이전트 보고서 선택",description:"표시할 에이전트 보고서를 선택합니다. 새 AI 분석을 요청하지 않습니다.",inputSchema:{type:"object",properties:{role:{type:"string",enum:agentRoles}},required:["role"],additionalProperties:false},annotations:{readOnlyHint:false,untrustedContentHint:true},execute:(input:unknown)=>{const v=input as {role?:Role};if(!v||!agentRoles.includes(v.role as Role))throw new Error("유효한 에이전트를 선택해야 합니다.");setRole(v.role!);document.getElementById("report-panel")?.scrollIntoView({behavior:"smooth"});return {selected:v.role,data_mode:demo?"synthetic_demo":"private_workspace"};}},{signal:lifecycle.signal})).catch(()=>{});return()=>lifecycle.abort();
  },[demo]);
  async function analyze(){if(demo){setRole("synthesis");document.getElementById("report-panel")?.scrollIntoView({behavior:"smooth"});toast.info("미리 작성한 시연 결과입니다. 실제 AI를 호출하지 않습니다.");return;}
-  setBusy(true);try{const res=await fetch("/api/jobs"+query+(manual&&data.revision?"&revision="+encodeURIComponent(data.revision):""),{method:"POST"});const d=await res.json() as Workspace & {error?:string;token?:string};if(!res.ok)throw new Error(d.error);toast.success("분석을 요청했습니다. 수집기가 순서대로 실행합니다.");await refresh(true);}catch(e){toast.error(e instanceof Error?e.message:"분석 요청에 실패했습니다.");}finally{setBusy(false);}
+ setBusy(true);try{const res=await fetch("/api/jobs"+query+(manual&&data.revision?"&revision="+encodeURIComponent(data.revision):""),{method:"POST"});if(hosted&&res.status===401){location.reload();return;}const d=await res.json() as Workspace & {error?:string};if(!res.ok)throw new Error(d.error);toast.success("분석을 요청했습니다. 수집기가 순서대로 실행합니다.");await refresh(true);}catch(e){toast.error(e instanceof Error?e.message:"분석 요청에 실패했습니다.");}finally{setBusy(false);}
  }
  const s=data.snapshot,r=data.report;
+ const setup=data.setup;
  const quotes=data.quote_refresh;
  const missingQuotes=[...(quotes?.missing_symbols??[]),...(quotes?.fx_missing?["USD/KRW"]:[])];
  const online=!!data.heartbeat&&Date.now()-Date.parse(data.heartbeat)<90000;
@@ -184,14 +187,19 @@ export function ResearchConsole({demo=false,user,hosted=false}:{demo?:boolean,us
      : researchRoles.every(key => diagByKey.get(key)?.status === "failed") ? "분석 실패" : "부분 완료"
    : online ? "연결됨" : "연결 대기";
  return <AppShell active={demo?"demo":"dashboard"} user={user} hosted={hosted}><Toaster richColors position="bottom-right"/>
-  <header className="page-heading"><div><div className="eyebrow">INVESTMENT RESEARCH CONSOLE</div><h1>{demo?"리서치 콘솔":"내 포트폴리오"}</h1><p>{manual?"최신 시세와 원/달러 환율로 보유 주식과 ETF의 원화 가치를 확인합니다.":"기업과 시장을 따로 읽고, 근거를 함께 검토합니다."}</p></div><div className="flex gap-2 flex-wrap">{!demo&&<Button variant="outline" disabled={manual&&(!data.revision||quotes?.running)} onClick={()=>manual?requestQuotes():refresh()}><RefreshCw size={16}/>{manual?quotes?.running?"시세 조회 중…":"시세 갱신":"새로고침"}</Button>}<Button onClick={analyze} disabled={busy||pending||(manual&&!data.snapshot)} className="h-11 px-5"><Play size={15}/>{pending?"분석 진행 중":demo?"시연 보고서 열기":"ANALYZE · 분석 요청"}</Button></div></header>
+  <header className="page-heading"><div><h1>{demo?"리서치 콘솔":manual?"수기 포트폴리오":"리서치 대시보드"}</h1><p>{manual?"최신 시세와 원/달러 환율로 보유 주식과 ETF의 원화 가치를 확인합니다.":"보유 현황과 기업·거시·종합·기술적 분석을 확인합니다."}</p></div><div className="flex gap-2 flex-wrap">{!demo&&<Button variant="outline" disabled={manual&&(!data.revision||quotes?.running)} onClick={()=>manual?requestQuotes():refresh()}><RefreshCw size={16}/>{manual?quotes?.running?"시세 조회 중…":"시세 갱신":"새로고침"}</Button>}<Button onClick={analyze} disabled={busy||pending||(manual&&!data.snapshot)||setup?.model_configured===false} className="h-11 px-5"><Play size={15}/>{pending?"분석 진행 중":demo?"시연 보고서 열기":"ANALYZE · 분석 요청"}</Button></div></header>
   {!demo&&<nav aria-label="포트폴리오 선택" className="mb-4 flex flex-wrap gap-2">
     <Button asChild variant={manual?"outline":"default"}><a href={hosted?"/dashboard?source=default":"/dashboard"} aria-current={!manual?"page":undefined}>계좌·저장 자료</a></Button>
     <Button asChild variant={manual?"default":"outline"}><a href="/dashboard?source=manual" aria-current={manual?"page":undefined}>수기 포트폴리오</a></Button>
     <Button asChild variant="ghost"><a href="/portfolio/manual">보유 종목 입력·수정<ArrowRight size={15}/></a></Button>
+    <Button asChild variant="ghost"><a href="/connect">보유 내역·보고서 가져오기<ArrowRight size={15}/></a></Button>
   </nav>}
   <div className={demo?"notice demo-notice":"notice private-notice"}>{demo?<FlaskIcon/>:<ShieldCheck size={17}/>}<span>{demo?<><strong>가상 데이터 시연</strong><span className="notice-divider">|</span>가격·뉴스·보고서는 예시입니다. 실제 계좌나 AI에 연결되어 있지 않습니다.</>:<><strong>나만의 리서치 공간</strong><span className="notice-divider">|</span>마지막 수신 {formattedAt(data.updated_at)} · 화면은 10초마다 확인합니다.</>}</span>{demo&&<a href={import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true"?"/project":"/dashboard"}>{import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true"?"프로젝트 소개":"내 포트폴리오"}<ArrowRight size={15}/></a>}</div>
   {error&&<div role="alert" className="notice error-notice"><AlertTriangle size={18}/>{error}<Button size="sm" variant="outline" onClick={()=>refresh()}>다시 시도</Button></div>}
+  {setup&&<div className="notice private-notice"><ShieldCheck size={17}/><span>
+   {setup.model_configured?`분석 설정 ${setup.backend} · ${setup.model}`:"새 분석을 실행하려면 호스트에 모델을 연결해야 합니다."}
+   {!manual&&` · ${setup.holdings_mode==="live"?(setup.toss_configured?"토스 계좌 조회 설정됨":"토스 계좌 인증 필요"):(setup.imported_holdings?"웹에서 가져온 보유 내역 사용":"저장 포트폴리오 모드")}`}
+  </span></div>}
   {manual&&s&&<div className="notice private-notice" role="status"><Clock3 size={17}/><span>
    {quotes?.running?"시세와 환율을 확인하고 있습니다.":quotes?.checked_at?`최근 조회 ${formattedAt(quotes.checked_at)}`:"첫 시세 조회를 기다리는 중입니다."}
    {missingQuotes.length>0&&` · 마지막 확인값 또는 입력값 사용 (${missingQuotes.join(", ")})`}
@@ -229,7 +237,7 @@ export function ResearchConsole({demo=false,user,hosted=false}:{demo?:boolean,us
     }{data.job.error&&<p>{data.job.error}</p>}</div>}
    </section>
   </div>
-  <div className="research-grid"><section className="panel report-panel" id="report-panel"><div className="panel-heading"><div><h2>리서치 보고서</h2><p>{r?formattedAt(r.created_at):"첫 번째 분석을 기다리고 있습니다"}</p></div><Button variant="outline" size="sm" disabled={!r} onClick={()=>r&&saveText(r,demo,query)}><Download size={15}/>저장</Button></div>
+  <div className="research-grid"><section className="panel report-panel" id="report-panel"><div className="panel-heading"><div><h2>리서치 보고서</h2><p>{r?formattedAt(r.created_at):"첫 번째 분석을 기다리고 있습니다"}</p></div><div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={!r} onClick={()=>r&&saveText(r,demo,query)}><Download size={15}/>Markdown</Button>{!demo&&r&&<Button asChild variant="outline" size="sm"><a href={"/api/report/json"+query}><Download size={15}/>JSON</a></Button>}</div></div>
    {r&&<div className="px-4 pt-4"><SectionDiagnosticsPanel report={r}/></div>}
    <Tabs value={role} onValueChange={v=>setRole(v as Role)}><TabsList variant="line" className="report-tabs">{agentRoles.map(key=><TabsTrigger key={key} value={key}>{labels[key].number} {labels[key].tab}</TabsTrigger>)}</TabsList>{researchRoles.map(key=><TabsContent key={key} value={key} className="report-content">{r?<><div className="summary-box"><span className="micro-label">{r[key].status==="failed"?"ANALYSIS UNAVAILABLE":"RESEARCH BRIEF"}{demo&&" · DEMO"}</span><p className="whitespace-pre-line">{r[key].report.summary}</p></div>
     {key==="portfolio"&&<FinancialEvidence raw={r.research_v2?.companies} onSource={id=>setSourceIds([id])}/>}

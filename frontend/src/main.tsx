@@ -45,14 +45,14 @@ function App(){
    .catch(()=>setMode('offline'));
  },[mode]);
  const path=location.pathname;
- if(path==='/')return <ResearchConsole demo/>;
+ if(path==='/demo'||(path==='/'&&mode!=='loading'&&mode!=='web'))return <ResearchConsole demo/>;
  if(path==='/project')return <Project/>;
  if(mode==='loading')return <AppShell><p role="status">연결 상태 확인 중…</p></AppShell>;
  const hosted=mode==='web';
  if(hosted&&!authenticated)return <WebSignIn onSuccess={()=>setAuthenticated(true)}/>;
  if(mode!=='local'&&!hosted)return <AppShell><section className="panel settings-panel"><h1>{mode==='public'?'공개 시연 전용':'Python 서버 연결 필요'}</h1><p>{mode==='public'?'개인 포트폴리오와 분석은 본인의 Equity Lens 앱에서 이용할 수 있습니다.':'backend 폴더에서 python server.py를 실행하고 새로고침하세요.'}</p><a href="/">시연 콘솔로 돌아가기 →</a></section></AppShell>;
  const user=hosted?'내 웹 포트폴리오':'내 컴퓨터 · 로컬 전용';
- if(path==='/dashboard')return <ResearchConsole user={user} hosted={hosted}/>;
+ if(path==='/dashboard'||(hosted&&path==='/'))return <ResearchConsole user={user} hosted={hosted}/>;
  if(path==='/portfolio/manual')return <ManualPortfolio hosted={hosted}/>;
  if(path==='/connect')return <Connections user={user} hosted={hosted}/>;
  return <AppShell><h1>페이지를 찾을 수 없습니다.</h1><a href="/">홈으로</a></AppShell>;

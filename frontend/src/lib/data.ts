@@ -210,7 +210,8 @@ type ResearchRole = typeof researchRoles[number];
 export type Role = typeof agentRoles[number];
 export type Job={id:string,status:string,created_at:string,updated_at:string,error:string|null,technical_error?:string};
 export type QuoteRefresh={status:"idle"|"updated"|"partial"|"unavailable",running:boolean,checked_at?:string,missing_symbols?:string[],fx_missing?:boolean};
-export type Workspace={revision?:string|null;snapshot:Snapshot|null,report:ResearchReport|null,updated_at:string|null,heartbeat:string|null,worker_status:string|null,has_token:boolean,job:Job|null,quote_refresh?:QuoteRefresh|null};
+export type WorkspaceSetup={backend:string,model:string|null,holdings_mode:string,model_configured:boolean,toss_configured:boolean,imported_holdings:boolean};
+export type Workspace={revision?:string|null;snapshot:Snapshot|null,report:ResearchReport|null,updated_at:string|null,heartbeat:string|null,worker_status:string|null,has_token:boolean,job:Job|null,quote_refresh?:QuoteRefresh|null,setup?:WorkspaceSetup|null};
 export const blankWorkspace:Workspace={snapshot:null,report:null,updated_at:null,heartbeat:null,worker_status:null,has_token:false,job:null};
 export const labels: Record<Role, {name: string; sub: string; number: string; tab: string}> = {
   portfolio: {name: "포트폴리오 분석가", sub: "기업 · 뉴스 · 집중 위험", number: "01", tab: "기업·포트폴리오"},
