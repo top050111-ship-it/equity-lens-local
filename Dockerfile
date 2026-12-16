@@ -1,5 +1,12 @@
-FROM python:3.12-slim
+FROM node:22-bookworm-slim AS codex-cli
+RUN npm install --prefix /opt/codex-cli @openai/codex
+
+FROM python:3.12-slim-bookworm
 WORKDIR /app
+
+COPY --from=codex-cli /usr/local/bin/node /usr/local/bin/node
+COPY --from=codex-cli /opt/codex-cli /opt/codex-cli
+ENV PATH="/opt/codex-cli/node_modules/.bin:${PATH}
 
 COPY backend/requirements.txt backend/requirements.txt
 RUN pip install --no-cache-dir -r backend/requirements.txt \
