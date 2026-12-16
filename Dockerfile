@@ -6,7 +6,7 @@ WORKDIR /app
 
 COPY --from=codex-cli /usr/local/bin/node /usr/local/bin/node
 COPY --from=codex-cli /opt/codex-cli /opt/codex-cli
-ENV PATH="/opt/codex-cli/node_modules/.bin:${PATH}
+ENV PATH=/opt/codex-cli/node_modules/.bin:${PATH}
 
 COPY backend/requirements.txt backend/requirements.txt
 RUN pip install --no-cache-dir -r backend/requirements.txt \
