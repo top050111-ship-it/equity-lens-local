@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,7 +14,10 @@ from fastapi.testclient import TestClient
 import server
 from app import demo
 from broker import analysis_positions
+from common import evidence
 from holdings_cache import read_snapshot_file, research_snapshot
+from manual_quotes import read_marks
+from web_access import COOKIE, WebAccess
 
 KR = dict(symbol='005930', name='삼성전자', market='KOSPI', asset_type='company', quantity='2.5', price='60000')
 US = dict(symbol='voo', name='ETF', market='NYSE', asset_type='fund', quantity='0.5', price='200')
@@ -67,6 +71,99 @@ class ManualPortfolioTests(unittest.TestCase):
         self.assertIsNone(entry['usd_krw'])
         self.assertEqual(entry['quote_at'],'2025-11-10T18:22:11+09:00')
         self.assertEqual(self.save(entry)['revision'],entry['revision'])
+
+    def test_dashboard_refresh_updates_marks_and_keeps_the_existing_report_and_input(self):
+        at = datetime.now(timezone.utc)
+        saved = self.save({**FORM, 'quote_at': at.isoformat()})
+        revision = saved['revision']
+        directory = self.directory / 'manual' / revision
+        demo(directory)
+        observed_at = (at - timedelta(minutes=3)).isoformat()
+        prices = {'005930.KS': (80000, 'KRW'), 'VOO': (240, 'USD'), 'KRW=X': (1400, 'KRW')}
+
+        def quote(symbol, count):
+            self.assertEqual(count, 0)
+            price, currency = prices[symbol]
+            return [evidence('Yahoo Finance', '시세', 'https://example.com/quote',
+                             {'regularMarketPrice': price, 'currency': currency}, observed_at, kind='quote', structured=True)], []
+
+        def refresh_now(path, holdings):
+            server.manual_quotes.refresh(path, holdings, read_marks(path))
+
+        def request_quotes():
+            response = self.client.post('/api/portfolio/manual/quotes', params={'revision': revision}, headers={'Origin': ORIGIN})
+            self.assertEqual(response.status_code, 202, response.text)
+            return self.client.get('/api/workspace?source=manual').json()
+
+        with patch.object(server.manual_quotes, 'start', side_effect=refresh_now), patch('research_runtime.yahoo', side_effect=quote):
+            packet = request_quotes()
+        self.assertEqual(packet['revision'], revision)
+        self.assertEqual(packet['quote_refresh']['status'], 'updated')
+        self.assertEqual(packet['snapshot']['calculated_equity_value_krw'], 368000)
+        self.assertEqual(packet['snapshot']['fx']['mid_rate'], 1400)
+        self.assertEqual([p['price_at'] for p in packet['snapshot']['positions']], [observed_at, observed_at])
+        self.assertIsNotNone(packet['report'])
+        self.assertEqual(self.client.get('/api/portfolio/manual').json(), saved)
+
+        with patch.object(server.manual_quotes, 'start', side_effect=refresh_now), patch('research_runtime.yahoo', return_value=([], [])):
+            failure = request_quotes()
+        self.assertEqual(failure['quote_refresh']['status'], 'unavailable')
+        self.assertTrue(failure['quote_refresh']['fx_missing'])
+        self.assertEqual(failure['snapshot']['positions'], packet['snapshot']['positions'])
+        self.assertEqual(failure['snapshot']['calculated_equity_value_krw'], 368000)
+        with patch('manual_quotes.threading.Thread') as worker:
+            server.manual_quotes.start(directory, server.manual_context()['snapshot'])
+        worker.assert_not_called()
+
+    def test_web_login_protects_holdings_and_requires_the_configured_origin(self):
+        url = 'https://equity.example'
+        password = 'owner-test-token-synthetic-0123456789'
+        access = WebAccess(url, WebAccess.password_key(password))
+        with patch.multiple(server, MODE='web', WEB=access), TestClient(server.api, base_url=url) as visitor:
+            session = {'password': password}
+            self.assertEqual(visitor.get('/dashboard').status_code, 200)
+            self.assertEqual(visitor.get('/api/workspace?source=manual').status_code, 401)
+            self.assertEqual(visitor.post('/api/session', json=session, headers={'Origin': ORIGIN}).status_code, 403)
+            self.assertEqual(visitor.post('/api/session', json={'password':'wrong'}, headers={'Origin': url}).status_code, 401)
+            login = visitor.post('/api/session', json=session, headers={'Origin': url})
+            self.assertEqual(login.status_code, 200, login.text)
+            self.assertIn(COOKIE, login.headers['set-cookie'])
+            self.assertIn('HttpOnly', login.headers['set-cookie'])
+            self.assertIn('Secure', login.headers['set-cookie'])
+            self.assertTrue(visitor.get('/api/config').json()['authenticated'])
+            self.assertEqual(visitor.put('/api/portfolio/manual', json=FORM, headers={'Origin': ORIGIN}).status_code, 403)
+            self.assertEqual(visitor.put('/api/portfolio/manual', json=FORM, headers={'Origin': url}).status_code, 200)
+            self.assertEqual(visitor.get('/api/workspace?source=manual').json()['snapshot']['calculated_equity_value_krw'], 300000)
+            self.assertEqual(visitor.delete('/api/session', headers={'Origin': url}).status_code, 200)
+            self.assertEqual(visitor.get('/api/workspace?source=manual').status_code, 401)
+
+    def test_web_imports_original_holdings_and_uses_them_in_the_analysis_job(self):
+        url = 'https://equity.example'
+        password = 'owner-test-token-synthetic-0123456789'
+        self.save()
+        archive = server.manual_context()
+        demo(self.directory / 'fixture')
+        report_path = next((self.directory / 'fixture' / 'reports').glob('*.json'))
+        previous = json.loads(report_path.read_text())
+        access = WebAccess(url, WebAccess.password_key(password))
+        headers = {'Origin': url}
+        with patch.multiple(server, MODE='web', WEB=access), patch.dict(os.environ, {'EQUITY_HOLDINGS_MODE':'cached'}), TestClient(server.api, base_url=url) as visitor:
+            self.assertEqual(visitor.post('/api/session', json={'password': password}, headers=headers).status_code, 200)
+            response = visitor.post('/api/workspace', json={'snapshot': archive, 'report': previous}, headers=headers)
+            self.assertEqual(response.json(), {'ok': True, 'analyzable': True})
+            self.assertEqual(visitor.get('/api/workspace').json()['snapshot']['calculated_equity_value_krw'], 300000)
+            self.assertEqual(visitor.get('/api/report/json').json()['created_at'], previous['created_at'])
+            self.assertEqual(visitor.get('/api/report/markdown').json()['code'], 'IMPORTED_REPORT')
+            with patch.object(server.threading, 'Thread') as worker:
+                request = visitor.post('/api/jobs', headers=headers)
+                self.assertEqual(request.status_code, 202, request.text)
+                worker.return_value.start.assert_called_once()
+            with patch.object(server.subprocess, 'run') as child:
+                server.run_job(request.json())
+                cmd = child.call_args.args[0]
+            self.assertEqual(cmd[cmd.index('--holdings') + 1], str(self.directory / server.IMPORTED_HOLDINGS))
+            self.assertEqual(research_snapshot(self.directory / server.IMPORTED_HOLDINGS)['positions'][1]['asset_type'], 'fund')
+
 
     def test_invalid_entries_leave_saved_data_intact(self):
         saved = self.save()

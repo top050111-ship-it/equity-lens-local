@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Seungbeom Hong
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Local-only FastAPI bridge. Public mode exposes synthetic UI, never account files."""
+"""Shared FastAPI application for local, owner-hosted and demo workspaces."""
 from __future__ import annotations
 import ipaddress
 import json
@@ -18,24 +18,31 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 from broker import value_snapshot
-from common import load_env, now, write_private, output_lock
+from common import freshness, load_env, now, write_private, output_lock
 from codex_provider import check_codex_ready
 from manual_portfolio import ManualInput, edit_values, read_manual, save_manual
+from manual_quotes import ManualQuotes, read_marks
 from agents import Report
-from holdings_cache import research_file, read_snapshot_file, HoldingsCacheError
+from holdings_cache import parse_saved_snapshot, positive_snapshot, research_file, read_snapshot_file, snapshot_digest, HoldingsCacheError
 from model_runtime import ModelOutputError, ModelSettingsError
+from web_access import COOKIE, SESSION_SECONDS, WebAccess
 
 ROOT = Path(__file__).resolve().parent
 load_env(ROOT / '.env')
 MODE = os.getenv('APP_MODE', 'local')
-if MODE not in ('local', 'public'):
-    raise RuntimeError('APP_MODE must be local or public')
+if MODE not in ('local', 'public', 'web'):
+    raise RuntimeError('APP_MODE must be local, public or web')
+WEB = WebAccess.from_environment() if MODE == 'web' else None
+if WEB and not os.environ.get('EQUITY_DATA_DIR'):
+    raise RuntimeError('EQUITY_DATA_DIR must point to a dedicated private volume in web mode')
 DATA = Path(os.getenv('EQUITY_DATA_DIR') or ROOT / 'data').expanduser().resolve()
 DIST = ROOT.parent / 'frontend' / ('dist-public' if MODE == 'public' else 'dist')
 api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 job = None
 job_lock = threading.Lock()
+manual_quotes = ManualQuotes(ROOT / 'config.json')
 MAX_BYTES = 12_000_000
+IMPORTED_HOLDINGS = 'imported_holdings.json'
 
 
 def fail(message, code=400):
@@ -51,9 +58,15 @@ async def http_error(request, exc):
 async def boundary(request: Request, call_next):
     path = request.url.path
     private = path.startswith('/api/') and path not in ('/api/config', '/api/health')
-    if private:
-        if MODE != 'local':
-            return JSONResponse({'error':'공개 시연에서는 실제 자료 API를 사용할 수 없습니다.'}, status_code=403)
+    if private and MODE == 'public':
+        return JSONResponse({'error':'공개 시연에서는 실제 자료 API를 사용할 수 없습니다.'}, status_code=403)
+    if private and MODE == 'web':
+        if request.headers.get('sec-fetch-site') == 'cross-site' or (
+                request.method not in ('GET', 'HEAD') and request.headers.get('origin') != WEB.origin):
+            return JSONResponse({'error':'같은 사이트에서 다시 요청하세요.'}, status_code=403)
+        if (path != '/api/session' or request.method != 'POST') and not WEB.authenticated(request.cookies.get(COOKIE)):
+            return JSONResponse({'error':'로그인이 필요합니다.'}, status_code=401, headers={'Cache-Control': 'no-store'})
+    if private and MODE == 'local':
         try:
             local_client = bool(request.client and ipaddress.ip_address(request.client.host).is_loopback)
         except (ValueError, AttributeError):
@@ -99,7 +112,11 @@ def snapshot(raw):
     if raw.get('account_checked_at') is not None:
         result['account_checked_at'] = timestamp(raw['account_checked_at'])
     result.update(as_of=timestamp(raw['as_of']), valuation_at=timestamp(raw.get('valuation_at', raw['as_of'])),
-                  calculated_equity_value_krw=numeric(raw['calculated_equity_value_krw']), warnings=raw.get('warnings', []))
+                  calculated_equity_value_krw=numeric(raw['calculated_equity_value_krw']), warnings=raw.get('warnings', [])[:200])
+    fx = raw.get('fx')
+    if isinstance(fx, dict) and (rate := fx.get('midRate', fx.get('mid_rate'))) is not None:
+        result['fx'] = {'mid_rate': numeric(rate), 'observed_at': fx.get('validFrom', fx.get('observed_at')),
+                        'source': fx.get('source')}
     positions = []
     for p in raw['positions']:
         if p['currency'] not in ('USD','KRW'):
@@ -303,19 +320,41 @@ def source_directory(source, envelope):
     return DATA
 
 
+def selected_holdings():
+    imported = DATA / IMPORTED_HOLDINGS
+    explicit = os.getenv('EQUITY_RESEARCH_FILE')
+    return research_file(DATA, str(imported) if MODE == 'web' and imported.is_file() else explicit)
+
+
+def workspace_setup(source):
+    backend = os.getenv('LLM_BACKEND', 'ollama')
+    model = os.getenv('LLM_MODEL')
+    toss = bool(os.getenv('TOSS_CLIENT_ID') and os.getenv('TOSS_CLIENT_SECRET'))
+    holdings_mode = 'cached' if source == 'manual' else os.getenv('EQUITY_HOLDINGS_MODE', 'cached')
+    return {'backend': backend, 'model': model, 'holdings_mode': holdings_mode,
+            'model_configured': bool(model and (backend != 'openai' or os.getenv('OPENAI_API_KEY'))),
+            'toss_configured': toss, 'imported_holdings': (DATA / IMPORTED_HOLDINGS).is_file()}
+
+
 def current_workspace(source='default'):
     envelope = manual_context() if source == 'manual' else None
     directory = source_directory(source, envelope)
     sfile=directory/'latest_portfolio.json'
+    marks = read_marks(directory) if envelope else None
     try:
         rfile=selected_report_file(directory)
-        s=snapshot(read_json(sfile)) if sfile.exists() else None
+        s=snapshot(marks['snapshot']) if marks else snapshot(read_json(sfile)) if sfile.exists() else None
         if s is None and envelope:
             s = snapshot(value_snapshot(envelope['snapshot']))
+        if s and envelope:
+            for position in s['positions']:
+                position['price_quality'] = freshness(position['price_at'])
         r=report(read_json(rfile)) if rfile else None
     except (ValueError, KeyError, TypeError, AttributeError, OSError):
         fail('자료 형식을 확인하세요. 상태 파일 대신 reports 폴더의 보고서 JSON을 사용하세요.',422)
     times=[p.stat().st_mtime for p in (sfile,rfile) if p and p.exists()]
+    if marks:
+        times.append(datetime.fromisoformat(marks['refresh']['checked_at']).timestamp())
     if envelope:
         times.append(datetime.fromisoformat(envelope['snapshot']['as_of']).timestamp())
     visible_job = job if job and job.get('source', 'default') == source else None
@@ -323,12 +362,46 @@ def current_workspace(source='default'):
         visible_job = None
     return dict(source=source, revision=envelope['checksum'] if envelope else None, snapshot=s,
                 report=r, updated_at=datetime.fromtimestamp(max(times)).astimezone().isoformat() if times else None,
-                heartbeat=now(), worker_status='local_server', has_token=False, job=visible_job)
+                heartbeat=now(), worker_status='web_server' if MODE == 'web' else 'local_server',
+                has_token=False, job=visible_job, quote_refresh=manual_quotes.status(directory, marks) if envelope else None,
+                setup=workspace_setup(source) if MODE == 'web' else None)
 
 
 @api.get('/api/config')
-def config():
-    return {'mode':MODE}
+def config(request: Request):
+    if MODE == 'web':
+        return {'mode': MODE, 'authenticated': WEB.authenticated(request.cookies.get(COOKIE))}
+    return {'mode': MODE}
+
+
+@api.post('/api/session')
+async def sign_in(request: Request):
+    if MODE != 'web':
+        fail('웹 로그인 경로가 아닙니다.', 404)
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > 4096:
+            fail('입력값을 확인하세요.', 413)
+    try:
+        body = json.loads(raw)
+        password = body['password']
+    except (ValueError, KeyError, TypeError):
+        fail('입력값을 확인하세요.', 400)
+    if not isinstance(password, str) or not WEB.accepts(password):
+        fail('비밀번호를 확인하세요.', 401)
+    response = JSONResponse({'ok': True})
+    response.set_cookie(COOKIE, WEB.session(), max_age=SESSION_SECONDS, secure=True, httponly=True, samesite='strict')
+    return response
+
+
+@api.delete('/api/session')
+def sign_out():
+    if MODE != 'web':
+        fail('웹 로그인 경로가 아닙니다.', 404)
+    response = JSONResponse({'ok': True})
+    response.delete_cookie(COOKIE, secure=True, httponly=True, samesite='strict')
+    return response
 
 
 @api.get('/api/health')
@@ -370,6 +443,16 @@ async def update_manual(request: Request):
     return edit_values(saved)
 
 
+@api.post('/api/portfolio/manual/quotes', status_code=202)
+def request_manual_quotes(revision: str):
+    envelope = manual_context()
+    if not envelope or revision != envelope['checksum']:
+        fail('보유 내역을 다시 불러온 뒤 시세를 확인하세요.', 409)
+    directory = source_directory('manual', envelope)
+    manual_quotes.start(directory, envelope['snapshot'])
+    return manual_quotes.status(directory, read_marks(directory))
+
+
 @api.get('/api/report/markdown')
 def detailed_markdown(source: Literal['default','manual']='default'):
     directory = source_directory(source, manual_context() if source == 'manual' else None)
@@ -380,11 +463,23 @@ def detailed_markdown(source: Literal['default','manual']='default'):
         if legacy.is_file():return FileResponse(legacy,media_type='text/markdown; charset=utf-8',filename='equity_lens_report.md')
         fail('생성된 Markdown 보고서가 없습니다.',404)
     if rfile.name=='imported_report.json':
-        fail('가져온 JSON에는 연결된 Markdown 파일이 없습니다. 원래 실행의 reports 폴더에서 확인하세요.',409)
+        return JSONResponse({'error': '가져온 JSON에는 연결된 Markdown 원본이 없습니다.', 'code': 'IMPORTED_REPORT'}, status_code=409)
     target=rfile.with_suffix('.md')
     if not target.is_file():
         fail('생성된 Markdown 보고서가 없습니다.',404)
     return FileResponse(target, media_type='text/markdown; charset=utf-8', filename='equity_lens_report.md')
+
+
+@api.get('/api/report/json')
+def detailed_json(source: Literal['default','manual']='default'):
+    directory = source_directory(source, manual_context() if source == 'manual' else None)
+    try:
+        path = selected_report_file(directory)
+    except (OSError, ValueError):
+        fail('현재 보고서 저장본을 확인하세요.', 409)
+    if path is None:
+        fail('저장된 보고서가 없습니다.', 404)
+    return FileResponse(path, media_type='application/json', filename='equity_lens_report.json')
 
 
 @api.post('/api/workspace')
@@ -398,7 +493,30 @@ async def import_workspace(request: Request):
         packet=json.loads(raw)
         if not isinstance(packet,dict):
             raise ValueError('packet must be object')
-        s=snapshot(packet['snapshot']) if packet.get('snapshot') is not None else None
+        holding_input = packet.get('snapshot')
+        holdings = None
+        s = None
+        if holding_input is not None:
+            if isinstance(holding_input, dict) and 'snapshot' in holding_input:
+                holdings, _ = parse_saved_snapshot(holding_input)
+                s = snapshot(value_snapshot(holdings))
+            else:
+                try:
+                    holdings = positive_snapshot(holding_input)
+                except HoldingsCacheError:
+                    # Older display snapshots may lack the FX inputs needed to revalue.
+                    s = snapshot(holding_input)
+                else:
+                    if 'calculated_equity_value_krw' in holding_input:
+                        s = snapshot(holding_input)
+                    else:
+                        s = snapshot(value_snapshot(holdings))
+                    if not holdings['positions']:
+                        holdings = None
+            if holdings is not None:
+                encoded = json.dumps(holdings, ensure_ascii=False, indent=2, allow_nan=False)
+                if len(encoded.encode('utf-8')) > 2_000_000:
+                    raise ValueError('holdings file too large')
         r=report(packet['report']) if packet.get('report') is not None else None
         if s is None and r is None:
             raise ValueError()
@@ -409,9 +527,14 @@ async def import_workspace(request: Request):
             fail('분석 완료 후 가져오세요.',409)
         if s is not None:
             write_private(DATA/'latest_portfolio.json',s)
+            if MODE == 'web':
+                if holdings is not None:
+                    write_private(DATA / IMPORTED_HOLDINGS, encoded)
+                else:
+                    (DATA / IMPORTED_HOLDINGS).unlink(missing_ok=True)
         if r is not None:
             write_private(DATA/'imported_report.json',r)
-    return {'ok':True}
+    return {'ok': True, 'analyzable': holdings is not None} if MODE == 'web' else {'ok': True}
 
 
 def run_job(current):
@@ -426,6 +549,8 @@ def run_job(current):
         if current.get('source') == 'manual':
             directory = DATA / 'manual' / current['revision']
             cmd += ['--holdings', str(directory/'holdings.json')]
+        elif MODE == 'web' and mode == 'cached':
+            cmd += ['--holdings', str(selected_holdings())]
         try:
             result = subprocess.run(cmd + ['--output', str(directory)],
                                     cwd=ROOT, env=run_env, timeout=timeout)
@@ -458,7 +583,8 @@ def analyze(source: Literal['default','manual']='default', revision: str | None=
             fail('먼저 보유 종목을 입력하고 저장하세요.', 409)
         if envelope and revision is not None and revision != envelope['checksum']:
             fail('포트폴리오가 변경됐습니다. 새로고침 후 분석하세요.', 409)
-        mode = 'cached' if envelope else os.getenv('EQUITY_HOLDINGS_MODE', 'live')
+        default_holdings = 'cached' if MODE == 'web' else 'live'
+        mode = 'cached' if envelope else os.getenv('EQUITY_HOLDINGS_MODE', default_holdings)
         if mode not in ('live', 'cached'):
             fail('EQUITY_HOLDINGS_MODE는 live 또는 cached여야 합니다.', 409)
         required = ['LLM_MODEL'] + (['TOSS_CLIENT_ID', 'TOSS_CLIENT_SECRET'] if mode == 'live' else [])
@@ -473,13 +599,19 @@ def analyze(source: Literal['default','manual']='default', revision: str | None=
             except (ModelSettingsError, ModelOutputError) as exc:
                 fail(str(exc), 409)
         if envelope:
-            write_private(source_directory(source, envelope)/'holdings.json', envelope)
+            directory = source_directory(source, envelope)
+            marks = read_marks(directory)
+            if marks:
+                rated = marks['snapshot']
+                envelope = {**envelope, 'snapshot': rated, 'checksum': snapshot_digest(rated)}
+            write_private(directory/'holdings.json', envelope)
         elif mode == 'cached':
             try:
-                read_snapshot_file(research_file(DATA, os.getenv('EQUITY_RESEARCH_FILE')))
+                read_snapshot_file(selected_holdings())
             except HoldingsCacheError:
-                fail('cached 모드에서 사용할 고정 보관본 또는 정상 캐시를 준비하세요.', 409)
-        job = dict(id=uuid.uuid4().hex, mode=mode, source=source, revision=envelope['checksum'] if envelope else None,
+                fail('데이터 연결에서 수량·가격과 환율이 포함된 저장 포트폴리오를 가져오세요.', 409)
+        saved_revision = directory.name if envelope else None
+        job = dict(id=uuid.uuid4().hex, mode=mode, source=source, revision=saved_revision,
                    status='running', created_at=now(), updated_at=now(), error=None)
         threading.Thread(target=run_job, args=(job,), daemon=True).start()
         return job
@@ -487,7 +619,7 @@ def analyze(source: Literal['default','manual']='default', revision: str | None=
 
 @api.get('/{path:path}')
 def ui(path:str):
-    if path in ('','dashboard','connect','project','portfolio/manual'):
+    if path in ('','demo','dashboard','connect','project','portfolio/manual'):
         target=DIST/'index.html'
     elif path=='favicon.svg' or path.startswith('assets/'):
         target=(DIST/path).resolve()

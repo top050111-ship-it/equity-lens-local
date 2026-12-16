@@ -111,6 +111,60 @@ class Toss:
                     scope='국내·미국 보유 주식만; 현금·채권·옵션 제외')
 
 
+def refresh_toss_prices(snapshot, client, *, checked=None):
+    """Refresh quotes and FX for existing quantities with the broker read endpoints."""
+    notes = snapshot.setdefault('snapshot_warnings', []) if checked is None else []
+    rows = snapshot['positions']
+    for start in range(0, len(rows), 100):
+        batch = rows[start:start + 100]
+        try:
+            prices = client.get('/api/v1/prices', {'symbols': ','.join(p['symbol'] for p in batch)})
+            if not isinstance(prices, list):
+                raise ValueError('quote schema')
+            prices = {p['symbol']: p for p in prices if isinstance(p, dict)}
+        except Exception as exc:
+            notes.append('토스 시세 갱신 실패 (' + type(exc).__name__ + '); 저장 가격과 기존 시각 유지.')
+            prices = {}
+        for p in batch:
+            tick = prices.get(p['symbol'])
+            try:
+                if not isinstance(tick, dict):
+                    raise ValueError('missing quote')
+                price = decimal(tick['lastPrice'])
+                at = tick.get('timestamp')
+                if price <= 0 or stamp(at) is None or (age_seconds(at) or 0) < -300 or tick.get('currency',p['currency'])!=p['currency']:
+                    raise ValueError('invalid quote')
+                old, new = stamp(p.get('price_at')), stamp(at)
+                if old and new < old and p.get('price_source') != '사용자 입력':
+                    raise ValueError('older quote')
+                p.update(price=str(price), price_at=at, price_source='Toss REST · 저장 수량 기준')
+                if checked is not None:
+                    checked.add(p['symbol'])
+            except (KeyError, TypeError, ValueError, AttributeError):
+                notes.append(p['symbol'] + ': 새 시세 확보 불가; 저장 가격·시각 유지.')
+    if any(p['currency'] == 'USD' for p in rows):
+        try:
+            fx = client.get('/api/v1/exchange-rate', {'baseCurrency': 'USD', 'quoteCurrency': 'KRW'})
+            if not isinstance(fx, dict) or decimal(fx['midRate']) <= 0:
+                raise ValueError('invalid FX')
+            if stamp(fx.get('validUntil')) is None or (age_seconds(fx['validUntil']) or 0)>0:
+                raise ValueError('expired FX')
+            if fx.get('validFrom') is not None and (stamp(fx['validFrom']) is None or (age_seconds(fx['validFrom']) or 0)<-300):
+                raise ValueError('invalid FX timestamp')
+            prior_fx = snapshot.get('fx') or {}
+            old_at, new_at = stamp(prior_fx.get('validFrom')), stamp(fx.get('validFrom'))
+            if (checked is not None and new_at is None) or (old_at and new_at and new_at < old_at and prior_fx.get('source') != '사용자 입력'):
+                raise ValueError('older or missing FX observation')
+            snapshot['fx'] = {**fx, 'source': 'Toss REST USD/KRW'} if checked is not None else fx
+            if checked is not None:
+                checked.add(None)
+        except Exception as exc:
+            notes.append('토스 환율 갱신 실패 (' + type(exc).__name__ + '); 저장 환율로 계산한 참고치.')
+    if checked is None:
+        snapshot['snapshot_warnings'] = list(dict.fromkeys(notes))
+    return snapshot
+
+
 def yahoo_symbol(position, overrides=None):
     symbol = position['symbol']
     if overrides and symbol in overrides:
