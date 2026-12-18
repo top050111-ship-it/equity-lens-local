@@ -18,8 +18,9 @@ from urllib.parse import urlencode, quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from defusedxml import ElementTree as ET
-from common import evidence, plain, now, stamp, age_seconds, decimal, freshness, verified_ssl_context
+from common import NetworkError, evidence, plain, now, stamp, age_seconds, decimal, freshness, verified_ssl_context
 from broker import yahoo_symbol
+from price_history_sources import NAVER_KR, NAVER_US, fetch_naver_quote
 
 # Yahoo rejects the previous bare ``User-Agent: EquityLens/1.0`` far more
 # aggressively than a normal browser request (2026-12-11 run: every Yahoo
@@ -254,23 +255,55 @@ def _yahoo_worker(symbol, news_count=8, *, news_only=False):
         return [], [f'{symbol}: Yahoo 조회 실패 ({type(exc).__name__}); 해당 공개 자료 생략']
 
 
-def yahoo(symbol, news_count=8):
-    import time
+def _naver_quote_evidence(symbol):
+    quote_row = fetch_naver_quote(symbol)
+    if quote_row is None:
+        return None
+    at = quote_row['observed_at']
+    return evidence(quote_row['provider'], f'{symbol} 시세', quote_row['url'],
+                    {'regularMarketPrice': quote_row['price'], 'currency': quote_row['currency']},
+                    at, kind='quote', symbols=[symbol], quality=freshness(at), structured=True,
+                    content_scope='네이버페이 증권 공개 일반장 가격 관측값')
+
+
+def yahoo(symbol, news_count=8, *, allow_naver=True):
+    """Collect Yahoo evidence, using a same-listing Naver quote if Yahoo has none."""
     import copy
-    key = (str(symbol), int(news_count))
+    key = (str(symbol), int(news_count), allow_naver)
     cached = _YAHOO_CACHE.get(key)
     if cached and time.monotonic() - cached[0] < 300:
         return copy.deepcopy(cached[1])
-    quote_key = (str(symbol), 0)
+    quote_key = (str(symbol), 0, allow_naver)
     quote_cached = _YAHOO_CACHE.get(quote_key)
     if news_count and quote_cached and time.monotonic() - quote_cached[0] < 300:
         news, warnings = _yahoo_worker(symbol, news_count, news_only=True)
         result = (copy.deepcopy(quote_cached[1][0]) + news,
                   list(dict.fromkeys(quote_cached[1][1] + warnings)))
     else:
-        result = _yahoo_worker(symbol, news_count)
+        items, warnings = _yahoo_worker(symbol, news_count)
+        if allow_naver and not any(item.get('kind') == 'quote' for item in items):
+            try:
+                alternate = _naver_quote_evidence(symbol)
+            except NetworkError as exc:
+                detail = f'HTTP {exc.status}' if exc.status else exc.category or '연결 실패'
+                warnings = [*warnings, f'{symbol}: 네이버 대체 시세 실패 ({detail})']
+            except ValueError:
+                warnings = [*warnings, f'{symbol}: 네이버 대체 시세의 응답·종목·통화·관측 시각 확인 실패']
+            else:
+                if alternate is not None:
+                    items = [*items, alternate]
+                    warnings = [*warnings, f'{symbol}: Yahoo 시세 누락으로 {alternate["provider"]} 시세 사용']
+        result = items, warnings
     _YAHOO_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
     return result
+
+
+def naver_matches_position(position, symbol):
+    # An explicit Yahoo override may point to an alias whose identity we cannot verify at Naver.
+    try:
+        return yahoo_symbol(position) == symbol
+    except ValueError:
+        return False
 
 
 def fred(series_id, key):
@@ -316,7 +349,11 @@ def portfolio_bundle(snapshot, config):
         for p in snapshot['positions']:
             # A manually keyed price is a valuation input, not a broker observation.
             if p.get('price_source') != '사용자 입력':
-                provider = 'Yahoo Finance' if p.get('price_source', '').startswith('Yahoo') else 'Toss Securities · 관측 시각 기준'
+                recorded_provider = (p.get('price_source') or '').split(' · ', 1)[0]
+                if recorded_provider in ('Yahoo Finance', NAVER_KR, NAVER_US):
+                    provider = recorded_provider
+                else:
+                    provider = 'Toss Securities · 관측 시각 기준'
                 source_url = p.get('price_url') or ('https://openapi.tossinvest.com/api/v1/prices?symbols=' + quote(p['symbol']))
                 sources.append(evidence(provider, p['symbol'] + ' 시세', source_url,
                                         f"{p['price']} {p['currency']}; {p['price_source']}",
@@ -324,7 +361,7 @@ def portfolio_bundle(snapshot, config):
                                         quality=p['price_quality']))
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
-                jobs[pool.submit(yahoo, symbol)] = (symbol, p['symbol'])
+                jobs[pool.submit(yahoo, symbol, allow_naver=naver_matches_position(p, symbol))] = (symbol, p['symbol'])
             except ValueError:
                 warnings.append(p['symbol'] + ': Yahoo 심볼 매핑을 설정해야 합니다.')
         for future in as_completed(jobs):

@@ -165,6 +165,44 @@ const technicalStatuses: Readonly<Record<string, string>> = {
   ok: "completed", insufficient_data: "failed", missing: "failed",
 };
 
+const scenarioCount = z.number().int().nonnegative();
+const scenarioMethod = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("ok"), sample_count: scenarioCount, median: z.number().finite(),
+    p10: z.number().finite(), p90: z.number().finite(), loss_frequency: z.number().min(0).max(1),
+    note: prose.optional(),
+  }),
+  z.object({
+    status: z.enum(["unavailable", "insufficient_history", "insufficient_windows"]),
+    sample_count: scenarioCount, reason: prose.nullable(),
+  }),
+]);
+const scenarioSource = z.object({
+  symbol: short, ticker: short, source: short.nullable(), cached: z.boolean(),
+  first_date: tradingDate.nullable(), last_date: tradingDate.nullable(), reason: prose.nullable(),
+});
+const scenarioMonth = z.string().regex(/^\d{4}-\d{2}$/).nullable();
+const portfolioScenariosSchema = z.object({
+  version: z.literal(1),
+  status: z.enum(["completed", "partial", "unavailable", "disabled", "pending"]),
+  reason: prose.nullable(), currency: short,
+  snapshot_as_of: timestamp.nullable(), valuation_at: timestamp.nullable(), report_as_of: timestamp.nullable(),
+  coverage_pct: z.number().min(0).max(100).nullable(), coverage_scope: short,
+  last_completed_month: scenarioMonth, history_months: scenarioCount,
+  history_start: scenarioMonth, history_end: scenarioMonth, history_limit: prose.nullable(),
+  price_sources: z.array(scenarioSource).max(100), fx_source: scenarioSource.nullable(),
+  settings: z.object({
+    block_months: scenarioCount, paths: scenarioCount, seed: z.number().int(), min_rolling_windows: scenarioCount,
+    min_bootstrap_months: z.tuple([scenarioCount, scenarioCount, scenarioCount]), month_end_lag_days: scenarioCount,
+  }),
+  assumptions: z.array(prose).max(12),
+  horizons: z.array(z.object({
+    months: z.union([z.literal(12), z.literal(60), z.literal(120)]),
+    return_basis: z.enum(["cumulative", "cagr"]), rolling: scenarioMethod, monte_carlo: scenarioMethod,
+  })).length(3),
+});
+export type PortfolioScenarios = z.infer<typeof portfolioScenariosSchema>;
+
 export const reportSchema=z.object({
   created_at:timestamp,complete:z.boolean(),portfolio:stageSchema,macro:stageSchema,synthesis:stageSchema,
   sources:z.array(z.object({id:short,provider:short,title:short,content:prose,url:safeUrl,kind:short,observed_at:z.union([timestamp,z.number().finite(),z.null()]).optional(),retrieved_at:timestamp.optional(),quality:short.optional()}).passthrough()).max(3000),
@@ -173,6 +211,7 @@ export const reportSchema=z.object({
       .map(warning => warning.slice(0, 10000))
     : [], z.array(prose)),
   research_v2:z.record(z.unknown()).optional(), model:z.record(z.unknown()).optional(), portfolio_context:z.record(z.unknown()).optional(), run_id:short.optional(),
+  portfolio_scenarios: portfolioScenariosSchema.optional().catch(undefined),
   technical_analysis: z.preprocess((value) =>
     symbolEntries(value).flatMap(entry => {
       if (!entry || typeof entry !== "object") return [];

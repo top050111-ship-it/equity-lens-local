@@ -249,6 +249,9 @@ def report(raw):
         result['missing_items'] = _missing_item_strings(raw['missing_items'])[:200]
     if isinstance(raw.get('technical_analysis'), (dict, list)):
         result['technical_analysis'] = _technical_analysis_list(raw['technical_analysis'])
+    scenarios = raw.get('portfolio_scenarios')
+    if isinstance(scenarios, dict) and scenarios.get('version') == 1:
+        result['portfolio_scenarios'] = scenarios
     # v3: top-level price_history_status (written by research_runtime as a
     # dict keyed by symbol, values are summaries only — no price series).
     # Passed through as a shallow copy of known summary fields, capped at
