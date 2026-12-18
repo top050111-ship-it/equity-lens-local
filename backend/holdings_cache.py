@@ -51,7 +51,8 @@ def positive_snapshot(raw):
             symbols.add(symbol)
         if len(rows) > 100:
             raise ValueError('too many positions')
-        result = {k: copy.deepcopy(raw[k]) for k in ('as_of', 'fx', 'scope', 'broker_equity_value_krw') if k in raw}
+        result = {k: copy.deepcopy(raw[k]) for k in
+                  ('as_of', 'fx', 'scope', 'broker_equity_value_krw', 'total_portfolio_value_krw') if k in raw}
         result.setdefault('scope', '저장된 주식 포트폴리오; 현금 제외')
         result['positions'] = rows
         value_snapshot(result)

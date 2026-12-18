@@ -10,6 +10,7 @@ import {Empty,EmptyHeader,EmptyTitle,EmptyDescription} from "@/components/ui/emp
 import {Skeleton} from "@/components/ui/skeleton";
 import {Toaster,toast} from "sonner";
 import {FinancialEvidence,FindingText} from "./report-evidence";
+import {PortfolioScenariosSection} from "./portfolio-scenarios";
 import {TechnicalAnalysisSection} from "./technical-analysis";
 import {AppShell} from "./app-shell";
 import {agentRoles,researchRoles,blankWorkspace,formatPriceHistoryDate,formattedAt,labels,won,sectionDiagnostics,sectionStatusLabel,mainReportComplete,researchMissingItems,type Role,type Workspace,type ResearchReport,type SectionDiagnostic,type PriceHistoryStatus,packetSchema} from "@/lib/data";
@@ -206,6 +207,7 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
   <div className="research-grid"><section className="panel report-panel" id="report-panel"><div className="panel-heading"><div><h2>리서치 보고서</h2><p>{r?formattedAt(r.created_at):"첫 번째 분석을 기다리고 있습니다"}</p></div><Button variant="outline" size="sm" disabled={!r} onClick={()=>r&&saveText(r,demo,query)}><Download size={15}/>저장</Button></div>
    {r&&<div className="px-4 pt-4"><SectionDiagnosticsPanel report={r}/></div>}
    <Tabs value={role} onValueChange={v=>setRole(v as Role)}><TabsList variant="line" className="report-tabs">{agentRoles.map(key=><TabsTrigger key={key} value={key}>{labels[key].number} {labels[key].tab}</TabsTrigger>)}</TabsList>{researchRoles.map(key=><TabsContent key={key} value={key} className="report-content">{r?<><div className="summary-box"><span className="micro-label">{r[key].status==="failed"?"ANALYSIS UNAVAILABLE":"RESEARCH BRIEF"}{demo&&" · DEMO"}</span><p className="whitespace-pre-line">{r[key].report.summary}</p></div>
+    {key==="synthesis"&&r.portfolio_scenarios&&<PortfolioScenariosSection data={r.portfolio_scenarios}/>}
     {key==="portfolio"&&<FinancialEvidence raw={r.research_v2?.companies} onSource={id=>setSourceIds([id])}/>}
     {r[key].report.findings.map((f,i)=><article className="finding" key={i}><div className="finding-title"><h3>{f.subject}</h3><span className="quiet-badge">{({fact:"사실",inference:"해석",scenario:"조건부 시나리오"})[f.kind]}</span></div><FindingText claim={f.claim}/><div className="counterpoint"><span>반대 설명</span><p>{f.counterpoint}</p><span>재검토 조건</span><p>{f.revisit_when}</p></div><div className="finding-bottom"><button onClick={()=>setSourceIds(f.evidence_ids)} className="source-button"><Link2 size={14}/>근거 {f.evidence_ids.length}개 보기<ArrowUpRight size={13}/></button><span className="meta">모델 자체 신뢰도 {({low:"낮음",medium:"보통",high:"높음"})[f.confidence]}</span></div></article>)}
     {!!r[key].report.conflicts.length&&<div className="conflicts"><h3><Layers3 size={16}/>두 분석의 충돌 지점</h3>{r[key].report.conflicts.map((c,i)=><div key={i}><h4>{c.issue}</h4><div className="conflict-views"><p><span>기업 관점</span>{c.portfolio_view}</p><p><span>거시 관점</span>{c.macro_view}</p></div><p className="conflict-assessment">{c.assessment}</p></div>)}</div>}

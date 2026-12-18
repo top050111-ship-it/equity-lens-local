@@ -227,7 +227,7 @@ class TransferTests(unittest.TestCase):
     def test_public_quote_refresh_validates_currency(self):
         self.seed()
         source=research_snapshot(self.cache)
-        def wrong(symbol,count):
+        def wrong(symbol,count,**kwargs):
             s=evidence('Yahoo','fixture','https://example.com/q',json.dumps({'regularMarketPrice':900,'currency':'EUR'}),now(),kind='quote')
             return [s],[]
         with patch('research_runtime.yahoo',side_effect=wrong):out=runtime.refresh_public_prices(source,config())
@@ -236,7 +236,7 @@ class TransferTests(unittest.TestCase):
 
     def test_public_quote_valid_currency_and_source(self):
         self.seed()
-        def good(symbol,count):
+        def good(symbol,count,**kwargs):
             data={'regularMarketPrice':1450 if symbol=='KRW=X' else 120,'currency':'KRW' if symbol=='KRW=X' else 'USD'}
             return [evidence('Yahoo','fixture','https://example.com/'+symbol,json.dumps(data),now(),kind='quote')],[]
         with patch('research_runtime.yahoo',side_effect=good):out=runtime.refresh_public_prices(research_snapshot(self.cache),config())

@@ -73,7 +73,7 @@ class ReportUpgradeTests(unittest.TestCase):
     def test_proxy_denial_is_reported_without_repeating_the_request(self):
         with TemporaryDirectory() as path, patch('collectors.urlopen') as urlopen:
             urlopen.side_effect = URLError(OSError('Tunnel connection failed: 403 Forbidden'))
-            result = get_price_history('RKLB', cache_dir=path, sleep=Mock())
+            result = get_price_history('KRW=X', cache_dir=path, sleep=Mock())
         self.assertEqual(result['status'], 'missing')
         self.assertEqual(result['attempts'], 1)
         self.assertEqual(result['reason'], 'HTTP 403 (proxy tunnel)')
@@ -157,7 +157,7 @@ class ReportUpgradeTests(unittest.TestCase):
         chart = {'chart': {'result': [{'timestamp': [timestamp],
                  'indicators': {'quote': [{'close': [100], 'volume': [400]}]}}]}}
         failed = Mock(side_effect=TimeoutError('offline'))
-        with TemporaryDirectory() as path:
+        with TemporaryDirectory() as path, patch('price_history.fetch_alternate', side_effect=NetworkError(403)):
             get_price_history('RKLB', cache_dir=path, fetch=Mock(return_value=chart))
             options = {'cache_dir': path, 'import_dir': path, 'fetch': failed, 'attempts': 1, 'ttl': 0}
             cached = get_price_history('RKLB', **options)
