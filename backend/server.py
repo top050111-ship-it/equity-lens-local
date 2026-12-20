@@ -335,7 +335,8 @@ def report(raw):
     if isinstance(raw.get('price_history_status'), dict):
         _ph_fields = ('status', 'symbol', 'yahoo_symbol', 'data_points', 'as_of',
                       'cached', 'attempts', 'reason', 'source',
-                      'partial_session_excluded', 'complete_through')
+                      'partial_session_excluded', 'complete_through',
+                      'currency', 'price_basis')
         result['price_history_status'] = {
             symbol: {k: entry[k] for k in _ph_fields if k in entry}
             for symbol, entry in list(raw['price_history_status'].items())[:100]

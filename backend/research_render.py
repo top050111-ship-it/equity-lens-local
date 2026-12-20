@@ -192,7 +192,8 @@ def technical_summary(result):
         return []
     histories = result.get('price_history_status') or {}
     lines = ['## 에이전트 4 · 기술적 분석', '',
-             '기준일은 가격 이력의 마지막 거래일입니다. 종가 조정 기준은 출처마다 다를 수 있습니다.', '',
+             '기준일은 가격 이력의 마지막 거래일입니다. 지표의 가격 기준(원시/조정 여부)과 통화는 종목별로 기록합니다. '
+             '지지/저항은 실제 윈도 길이의 종가 극값입니다.', '',
              '| 종목 | 거래일 | 거래일 수 | RSI(14) | MA20 | MA50 | MA200 | 상태 · 출처 |',
              '|---|---|---:|---:|---:|---:|---:|---|']
     for symbol, item in technical.items():
@@ -203,6 +204,15 @@ def technical_summary(result):
         moving = indicators.get('ma') or {}
         if item.get('status') == 'ok':
             note = history.get('source') or '지표 계산 완료'
+            basis = item.get('price_basis') or history.get('price_basis')
+            currency = item.get('currency') or history.get('currency')
+            if basis:
+                note += ' · ' + str(basis)
+            if currency:
+                note += ' · ' + str(currency)
+            levels = indicators.get('support_resistance') or {}
+            if levels.get('window_sessions'):
+                note += f" · 지지/저항 최근 {levels['window_sessions']}거래일 종가 극값"
             if history.get('reason'):
                 note += ' · ' + str(history['reason'])
         else:

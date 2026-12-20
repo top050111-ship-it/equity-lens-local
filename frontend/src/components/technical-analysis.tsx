@@ -93,6 +93,8 @@ export function TechnicalAnalysisSection({
               ? `기준 ${formatPriceHistoryDate(data.as_of)}`
               : "기준일 미확인"}
             {typeof data?.data_points === "number" ? ` · 데이터 ${data.data_points}개` : ""}
+            {data?.price_basis ? ` · ${data.price_basis}` : ""}
+            {data?.currency ? ` · ${data.currency}` : ""}
           </p>
         </div>
         <span className="quiet-badge">
@@ -144,6 +146,9 @@ export function TechnicalAnalysisSection({
             <IndicatorRow
               name="지지 / 저항"
               value={`${fmt(ind?.support_resistance?.support)} / ${fmt(ind?.support_resistance?.resistance)}`}
+              note={ind?.support_resistance?.window_sessions
+                ? `최근 ${ind.support_resistance.window_sessions}거래일 종가 극값`
+                : undefined}
             />
           </div>
 

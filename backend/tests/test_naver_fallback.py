@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from urllib.error import URLError
 
 from collectors import reset_yahoo_cache, yahoo
-from common import NetworkError
+from common import NetworkError, reset_provider_gate
 from price_history import TOTAL_RETURN_CHART_RANGE, get_price_history
 from price_history_sources import NAVER_KR, NAVER_US, fetch_naver_quote
 from research_runtime import refresh_public_prices
@@ -16,7 +16,9 @@ from tests.test_transfer import config, full
 class NaverFallbackTests(TestCase):
     def setUp(self):
         reset_yahoo_cache()
+        reset_provider_gate()
         self.addCleanup(reset_yahoo_cache)
+        self.addCleanup(reset_provider_gate)
         self.observed_at = datetime.now(timezone.utc).isoformat()
 
     def test_long_history_proxy_denial_uses_naver_without_retrying_yahoo_at_short_range(self):
@@ -25,7 +27,7 @@ class NaverFallbackTests(TestCase):
         naver = {'dates': [day], 'closes': [71000], 'volumes': [200]}
         with (
             TemporaryDirectory() as directory,
-            patch('collectors.urlopen', side_effect=denial) as primary,
+            patch('common._open_url', side_effect=denial) as primary,
             patch('price_history.fetch_alternate', return_value=naver) as alternate,
         ):
             series = get_price_history('005930', yahoo_symbol='005930.KS', market='KOSPI',
@@ -100,7 +102,7 @@ class NaverFallbackTests(TestCase):
         with (
             patch('collectors._yahoo_worker', return_value=([], ['proxy denied'])),
             patch('price_history_sources.request', side_effect=NetworkError(403)),
-            patch('collectors.fetch_naver_quote', side_effect=lambda symbol: alternate if symbol == 'ACME' else None),
+            patch('collectors.fetch_naver_quote', side_effect=lambda symbol, **_kwargs: alternate if symbol == 'ACME' else None),
         ):
             updated = refresh_public_prices(original, config())
         self.assertEqual(updated['positions'][0]['price'], '120')

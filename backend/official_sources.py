@@ -15,11 +15,11 @@ from pathlib import Path
 import re
 import threading
 import time
-from urllib.request import Request, urlopen
 from urllib.parse import urlencode, quote, urlsplit
 from zipfile import ZipFile
 from defusedxml.ElementTree import fromstring as parse_safe_xml
-from common import evidence, now, write_private, decimal, verified_ssl_context
+from common import evidence, now, write_private, decimal
+from common import request as _transport_request
 from remaining_fixes import FUND_EQUITY_EXPOSURE, OVERSEAS_FINANCING_EXPOSURE
 from financials import (
     sec_records,
@@ -33,19 +33,25 @@ from financials import (
 SEC_BASE = "https://data.sec.gov"
 DART_BASE = "https://opendart.fss.or.kr/api/"
 
-def request(url, *, headers=None, raw=False, timeout=45, attempts=1, max_bytes=40_000_000):
-    """Fetch a bounded HTTP response, returning bytes or decoded JSON."""
-    for attempt in range(max(1, attempts)):
-        try:
-            req = Request(url, headers=headers or {})
-            with urlopen(req, timeout=timeout, context=verified_ssl_context()) as response:
-                payload = response.read(max_bytes + 1)
-            if len(payload) > max_bytes:
-                raise ValueError("response exceeds size limit")
-            return payload if raw else json.loads(payload)
-        except Exception:
-            if attempt + 1 >= max(1, attempts):
-                raise
+def request(url, *, headers=None, raw=False, timeout=45, attempts=3, max_bytes=40_000_000):
+    """Fetch a bounded HTTP response through the unified transport.
+
+    Same policy as ``common.request``: no redirects (a configured
+    official-document URL cannot bounce to a private host), public
+    hosts only, ``max_bytes`` cap, provider spacing/circuit breaker,
+    and Retry-After-aware retries on 429/5xx — SEC/DART rate limits
+    are retried here instead of failing the whole collection on the
+    first 429, but never before the provider-specified time: a
+    Retry-After longer than the retry-wait cap abandons the retry and
+    rests the provider in the circuit breaker for the full
+    Retry-After, so collection goes partial instead of re-hitting
+    SEC/DART early and extending a block. Raises ``NetworkError``
+    with the HTTP status preserved.
+    """
+    return _transport_request(url, headers=headers, raw=raw, timeout=timeout,
+                              attempts=min(max(1, attempts), 3), max_bytes=max_bytes,
+                              public_only=True)
+
 
 # Official product pages are fetched at runtime; no fees/holdings are hard-coded.
 FUND_DOCUMENTS = {
@@ -69,7 +75,6 @@ FUND_TOPICS = {
     'fund_expenses':['total annual fund operating expenses','total annual operating expenses'],
 }
 _LOCKS = defaultdict(threading.Lock)
-_LAST = {}
 MAP_LOCK = threading.Lock()
 # Product type routing only. These are not factual evidence about leverage or fees.
 FUNDS = {
@@ -180,12 +185,13 @@ class PublicCache:
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             with _LOCKS[provider]:
-                spacing = 0.4 if provider == "SEC" else 0.6 if provider == "DART" else 0.3
-                time.sleep(max(0, spacing - (time.monotonic() - _LAST.get(provider, 0))))
+                # Spacing and the 429 circuit live in common.provider_gate
+                # (SEC 0.4s / DART 0.6s minimum start interval, process-wide);
+                # this lock only serialises cache fills per provider.
                 try:
                     full = url + ("?" + urlencode(params) if params else "")
                     value = request(
-                        full, headers=headers, raw=raw, timeout=45, attempts=1, max_bytes=40_000_000
+                        full, headers=headers, raw=raw, timeout=45, attempts=3, max_bytes=40_000_000
                     )
                 except Exception as exc:
                     # Keep the exception type: a bare "HTTP_0" hid whether
@@ -193,12 +199,11 @@ class PublicCache:
                     # refused connection, or a TLS/DNS error. HTTPError
                     # carries .status (e.g. 403/429); URLError does not,
                     # so "HTTP_0/URLError" now means "no HTTP response".
+                    category = getattr(exc, "category", None)
                     raise OfficialError(
                         provider, "HTTP_" + str(getattr(exc, "status", 0))
-                        + "/" + type(exc).__name__
+                        + "/" + (category or type(exc).__name__)
                     ) from None
-                finally:
-                    _LAST[provider] = time.monotonic()
             if (
                 provider == "DART"
                 and not raw
@@ -578,6 +583,18 @@ class SEC:
         return out
 
 
+def _listing_cut_warning(symbol, label, cut):
+    """Warning naming the actual DART listing truncation reason."""
+    if cut == "cap":
+        return symbol + f": {label} 목록 300건 상한으로 일부 누락"
+    if isinstance(cut, str) and cut.startswith("page_failed:"):
+        _, _, rest = cut.partition(":")
+        page, _, cause = rest.partition(":")
+        detail = f" ({cause})" if cause else ""
+        return symbol + f": {label} 목록 {page}페이지 조회 실패{detail}로 일부 누락"
+    return symbol + f": {label} 목록 일부 누락"
+
+
 class DART:
     def __init__(self, cache):
         self.key = os.getenv("DART_API_KEY", "").strip()
@@ -641,26 +658,46 @@ class DART:
         if regular:
             params["pblntf_ty"] = "A"
         rows = []
-        truncated = False
+        # Truncation reason, kept distinct: "cap" (more pages exist past
+        # the 3-page/300-row limit) vs "page_failed:<page>:<cause>" (a
+        # later page errored). Collapsing both into one flag mislabels
+        # a page failure as the 300-row cap in the warning.
+        truncated = None
         for page in range(1, 4):
-            response = self.get("list.json", {**params, "page_no": page})
+            try:
+                response = self.get("list.json", {**params, "page_no": page})
+            except Exception as exc:
+                if not rows:
+                    raise
+                # A later page failing must not discard the pages already
+                # collected; report the truncation instead.
+                truncated = f"page_failed:{page}:{safe_error(exc)}"
+                break
             rows += response.get("list", [])
             if page >= int(response.get("total_page", 0)):
                 break
             if page == 3:
-                truncated = True
+                truncated = "cap"
         return rows, truncated
 
     def collect(self, symbol, cfg):
         corp = self.resolve(cfg.get("issuer_symbol", symbol), cfg.get("corp_code"))
         out = {"sources": [], "records": [], "warnings": [], "filings": [], "corp_code": corp}
-        regular, cut = self.listing(corp, True)
+        try:
+            regular, cut = self.listing(corp, True)
+        except Exception as exc:
+            # Partial collection with the reason recorded: recent filings
+            # below may still succeed, and the gap stays visible instead
+            # of the whole issuer dropping out of the bundle.
+            regular, cut = [], None
+            out["warnings"].append(symbol + " 정기공시 목록: " + safe_error(exc)
+                                   + "; 재무 정규화·정기공시 본문 생략, 부분 수집으로 진행")
         if cut:
-            out["warnings"].append(symbol + ": 정기공시 목록 300건 상한으로 일부 누락")
+            out["warnings"].append(_listing_cut_warning(symbol, "정기공시", cut))
         try:
             events, cut = self.listing(corp)
             if cut:
-                out["warnings"].append(symbol + ": 최근공시 목록 300건 상한으로 일부 누락")
+                out["warnings"].append(_listing_cut_warning(symbol, "최근공시", cut))
         except Exception as exc:
             events = []
             out["warnings"].append(symbol + " 최근공시: " + safe_error(exc))

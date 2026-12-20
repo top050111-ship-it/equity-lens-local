@@ -99,14 +99,18 @@ def fetch_naver(yahoo_symbol, timeout, now=None):
         xml = payload.decode('cp949')
     root = ElementTree.fromstring(xml)
     chart = root if root.tag == 'chartdata' else root.find('.//chartdata')
-    if chart is None or chart.get('symbol', ticker) != ticker:
+    # Identity must be present and exact: a missing symbol attribute is
+    # not evidence this series belongs to the requested listing.
+    if chart is None or chart.get('symbol') != ticker:
         raise ValueError('종목이 일치하는 네이버 가격 이력이 없습니다.')
     rows = (item.get('data', '').split('|') for item in chart.findall('item'))
     # KOSPI/KOSDAQ regular close is 15:30 Asia/Seoul; before that the
     # same-day bar is partial and must not be adopted as a close.
     through = last_completed_session(SEOUL, now)
-    return _series(((row[0], row[4], row[5]) for row in rows if len(row) >= 6),
-                   '%Y%m%d', through, current_session(SEOUL, now))
+    series = _series(((row[0], row[4], row[5]) for row in rows if len(row) >= 6),
+                     '%Y%m%d', through, current_session(SEOUL, now))
+    series['currency'] = 'KRW'
+    return series
 
 
 def fetch_nasdaq(ticker, asset_type, timeout, now=None):
@@ -130,14 +134,16 @@ def fetch_nasdaq(ticker, asset_type, timeout, now=None):
                 raise
             continue
         data = reply.get('data') if isinstance(reply, dict) else None
-        if not isinstance(data, dict) or data.get('symbol', ticker) != ticker:
+        if not isinstance(data, dict) or str(data.get('symbol') or '').upper() != ticker.upper():
             continue
         table = data.get('tradesTable')
         rows = table.get('rows') if isinstance(table, dict) else None
         if isinstance(rows, list) and rows:
-            return _series(((row.get('date'), row.get('close'), row.get('volume'))
-                            for row in rows if isinstance(row, dict)), '%m/%d/%Y',
-                           through, partial_day)
+            series = _series(((row.get('date'), row.get('close'), row.get('volume'))
+                              for row in rows if isinstance(row, dict)), '%m/%d/%Y',
+                             through, partial_day)
+            series['currency'] = 'USD'
+            return series
     raise ValueError('종목이 일치하는 Nasdaq 가격 이력이 없습니다.')
 
 
@@ -153,9 +159,27 @@ def _naver_us_codes(symbol, market):
     return ticker, ticker + '.K', ticker + '.O'
 
 
+def _naver_us_acceptable_codes(symbol, market):
+    """Codes that may name this listing, in the order they are tried.
+
+    The bare/.K spellings come first (the forms verified against the
+    live API for NYSE/AMEX names), then the exchange-specific suffix
+    (.O NASDAQ, .N NYSE, .A AMEX). A suffix for a *different* exchange
+    is never acceptable when the market is known: the same ticker on
+    another exchange is a different listing.
+    """
+    ticker = re.sub(r'[.-]([A-Z])$', lambda match: match[1].lower(), symbol)
+    suffix = {'NASDAQ': '.O', 'NYSE': '.N', 'AMEX': '.A'}.get(market)
+    if market == 'NASDAQ':
+        return ticker + '.O', ticker, ticker + '.K'
+    if suffix:
+        return ticker, ticker + '.K', ticker + suffix
+    return ticker, ticker + '.K', ticker + '.O', ticker + '.N', ticker + '.A'
+
+
 def fetch_naver_us(symbol, market, timeout, now=None):
     """Read the overseas daily chart using Naver's listing-specific code."""
-    codes = _naver_us_codes(symbol, 'NASDAQ' if market == 'NASDAQ' else None)
+    codes = _naver_us_acceptable_codes(symbol, market)
     # Same completed-session policy as every other provider: US regular
     # close 16:00 America/New_York (this replaces the old hour<16 rule,
     # which also let a weekend date through as the bound).
@@ -177,6 +201,12 @@ def fetch_naver_us(symbol, market, timeout, now=None):
             raise
         if not isinstance(rows, list) or not rows:
             continue
+        # Identity fields, when the payload carries them, must name an
+        # acceptable code for this listing (NYSE/AMEX suffix included).
+        named = {str(row[key]) for row in rows if isinstance(row, dict)
+                 for key in ('reutersCode', 'itemCode', 'symbol') if row.get(key)}
+        if named and not named <= set(codes):
+            continue
         try:
             series = _series(((row.get('localDate'), row.get('closePrice'), row.get('accumulatedTradingVolume'))
                               for row in rows if isinstance(row, dict)), '%Y%m%d',
@@ -184,6 +214,7 @@ def fetch_naver_us(symbol, market, timeout, now=None):
         except ValueError:
             continue
         if series['dates'][-1] >= recent_session:
+            series['currency'] = 'USD'
             return series
     raise ValueError('네이버 해외 일봉에 해당 종목의 유효한 종가가 없습니다.')
 
@@ -206,7 +237,7 @@ def fetch_alternate(provider, symbol, yahoo_symbol, market, asset_type, timeout,
     return fetch_nasdaq(yahoo_symbol, asset_type, timeout, now)
 
 
-def fetch_naver_quote(yahoo_symbol, timeout=5):
+def fetch_naver_quote(yahoo_symbol, timeout=5, market=None):
     """Return same-listing price, currency and provider observation time."""
     symbol = yahoo_symbol.split('.')[0]
     providers = alternate_sources(symbol, yahoo_symbol)
@@ -216,9 +247,11 @@ def fetch_naver_quote(yahoo_symbol, timeout=5):
     domestic = provider == NAVER_KR
     if domestic:
         codes = (symbol,)
+    elif market in ('NASDAQ', 'NYSE', 'AMEX'):
+        codes = _naver_us_acceptable_codes(symbol, market)
     else:
-        codes = tuple(dict.fromkeys(code for market in (None, 'NYSE', 'AMEX')
-                                   for code in _naver_us_codes(symbol, market)))
+        codes = tuple(dict.fromkeys(code for known in (None, 'NYSE', 'AMEX')
+                                   for code in _naver_us_codes(symbol, known)))
     currency = 'KRW' if domestic else 'USD'
     expected_exchange = {'KS': 'KOSPI', 'KQ': 'KOSDAQ'}.get(yahoo_symbol.rsplit('.', 1)[-1])
     headers = {**_BROWSER_HEADERS, 'Referer': 'https://m.stock.naver.com/'}
@@ -241,6 +274,10 @@ def fetch_naver_quote(yahoo_symbol, timeout=5):
         else:
             observed_code = row.get('reutersCode')
             if observed_code not in codes:
+                continue
+            exchange = row.get('stockExchangeType')
+            exchange = exchange.get('code') if isinstance(exchange, dict) else exchange
+            if market in ('NASDAQ', 'NYSE', 'AMEX') and exchange not in (None, market):
                 continue
             encoded = quote(observed_code, safe='')
         try:

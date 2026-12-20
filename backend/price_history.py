@@ -33,6 +33,17 @@ BACKOFF_BASE_SECONDS = 1.0
 BACKOFF_FACTOR = 2.0
 CACHE_TTL_SECONDS = 86400  # 1 day; also invalidated when a new session completes
 FALLBACK_CACHE_DAYS = 7
+# A freshly fetched series whose last completed session is older than
+# this is stale (delisted/halted/wrong listing), not a current series:
+# it must not be returned as ok. Ten calendar days covers long holiday
+# stretches; the alternate-provider and CSV paths use the same bound.
+STALE_SERIES_DAYS = 10
+# Price basis recorded on every result (see technical_analysis): Yahoo
+# quote closes are raw (dividend/split adjustment is separate), the
+# alternate providers do not document their adjustment, so theirs is
+# recorded as unconfirmed rather than assumed raw or adjusted.
+PRICE_BASIS_RAW = '원시 종가(배당·분할 미조정)'
+PRICE_BASIS_UNCONFIRMED = '공급처 종가(조정 여부 미확인)'
 CACHE_DIR_NAME = "price_history_cache"
 # v4 records carry complete_through: only completed sessions are cached,
 # so a partial intraday bar can never be frozen as a final close.
@@ -145,7 +156,8 @@ def parse_yahoo_chart(payload) -> dict:
     return {"dates": dates, "closes": closes,
             "volumes": volumes if all(v is not None for v in volumes) else None,
             "adjusted_closes": adjusted_closes if any(v is not None for v in adjusted_closes) else None,
-            "currency": meta.get("currency"), "instrument_type": meta.get("instrumentType"),
+            "currency": meta.get("currency"), "meta_symbol": meta.get("symbol"),
+            "instrument_type": meta.get("instrumentType"),
             "exchange_timezone": zone_name if isinstance(zone_name, str) else None}
 
 
@@ -325,6 +337,39 @@ def _fetch_with_retry(fetch, yahoo_symbol, chart_range, timeout, attempts, sleep
             sleep(BACKOFF_BASE_SECONDS * BACKOFF_FACTOR ** (attempt - 1))
 
 
+def _expected_currency(symbol, yahoo_symbol, market):
+    if market in ("KOSPI", "KOSDAQ") or yahoo_symbol.endswith((".KS", ".KQ")):
+        return "KRW"
+    if market in ("NASDAQ", "NYSE", "AMEX"):
+        return "USD"
+    if yahoo_symbol == "KRW=X":
+        return "KRW"
+    if yahoo_symbol.startswith("^") or "=" in yahoo_symbol:
+        return None  # indices/FX: currency varies, do not guess
+    return "USD" if re.fullmatch(r"[A-Za-z]{1,6}(?:[.-][A-Za-z])?", symbol or "") else None
+
+
+def _check_identity(parsed, symbol, yahoo_symbol, market):
+    """Reject a series that names another instrument or currency.
+
+    Known limitation: when meta.symbol is absent the symbol check
+    cannot run; only the currency check (when expected and present)
+    guards identity then.
+    """
+    meta_symbol = parsed.get("meta_symbol")
+    if meta_symbol is not None:
+        normalise = lambda value: str(value).upper().replace(".", "-")
+        if normalise(meta_symbol) != normalise(yahoo_symbol):
+            raise ValueError(f"종목 불일치: 응답 심볼 {meta_symbol} != 요청 {yahoo_symbol}")
+    expected = _expected_currency(symbol, yahoo_symbol, market)
+    currency = parsed.get("currency")
+    if expected and currency and currency != expected:
+        raise ValueError(f"통화 불일치: 응답 {currency} != 기대 {expected}")
+    if expected and not currency:
+        parsed["currency"] = expected
+        parsed["currency_inferred"] = True
+
+
 def _missing(symbol: str, yahoo_symbol: str, reason: str, attempts: int) -> dict:
     return {"status": "missing", "symbol": symbol, "yahoo_symbol": yahoo_symbol,
             "reason": reason, "data_points": 0, "as_of": None,
@@ -343,19 +388,21 @@ def _history(symbol, yahoo_symbol, parsed, provider, attempts, chart_range, *, c
         # Explicit, never silent: today's still-open session was present
         # in the provider payload and was not adopted as a close.
         result["partial_session_excluded"] = parsed["partial_session_excluded"]
+    result["currency"] = parsed.get("currency")
+    result["price_basis"] = PRICE_BASIS_RAW if provider == YAHOO_SOURCE else PRICE_BASIS_UNCONFIRMED
     if provider == YAHOO_SOURCE:
-        result.update(adjusted_closes=parsed.get("adjusted_closes"), currency=parsed.get("currency"),
+        result.update(adjusted_closes=parsed.get("adjusted_closes"),
                       instrument_type=parsed.get("instrument_type"), exchange_timezone=parsed.get("exchange_timezone"))
     if note:
         result["reason"] = note
     return result
 
 
-def _recent(series, today):
+def _recent(series, today, days=FALLBACK_CACHE_DAYS):
     if series is None:
         return False
     age = (today - date.fromisoformat(series["dates"][-1])).days
-    return 0 <= age <= FALLBACK_CACHE_DAYS
+    return 0 <= age <= days
 
 
 def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
@@ -384,18 +431,27 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
         now_epoch = time.time() if now is None else float(now)
         today = datetime.fromtimestamp(now_epoch, timezone.utc).date()
         cached = _read_cache(path, yahoo_sym, chart_range, ttl, now_epoch)
-        if cached is not None:
-            return _history(symbol, yahoo_sym, cached, cached['provider'], 0, chart_range, cached=True)
+        if cached is not None and _recent(cached, today, STALE_SERIES_DAYS):
+            try:
+                _check_identity(cached, symbol, yahoo_sym, market)
+            except ValueError:
+                cached = None  # wrong instrument/currency in cache: refetch
+            else:
+                return _history(symbol, yahoo_sym, cached, cached['provider'], 0, chart_range, cached=True)
 
         payload, attempts_used, error = _fetch_with_retry(
             fetch or _default_fetch, yahoo_sym, chart_range, timeout, attempts, sleep or time.sleep)
         if error is None:
             try:
                 parsed = parse_yahoo_chart(payload)
+                _check_identity(parsed, symbol, yahoo_sym, market)
                 zone_name = parsed.get("exchange_timezone") or _inferred_timezone(yahoo_sym, market)
                 parsed, partial = truncate_incomplete(parsed, zone_name, now_epoch)
                 if not parsed["dates"]:
                     raise ValueError('완료된 세션의 종가가 없습니다 (미완성 당일 봉만 있음)')
+                if not _recent(parsed, today, STALE_SERIES_DAYS):
+                    raise ValueError(f"오래된 가격 이력: 마지막 세션 {parsed['dates'][-1]}이(가) "
+                                     f"{STALE_SERIES_DAYS}일보다 오래돼 현재 시리즈로 채택하지 않습니다.")
                 parsed["partial_session_excluded"] = partial
                 parsed["complete_through"] = last_completed_session(zone_name, now_epoch).isoformat()
             except ValueError as exc:
@@ -410,8 +466,9 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             try:
                 parsed = fetch_alternate(provider, symbol, yahoo_sym, market, asset_type, timeout,
                                          now=now_epoch)
-                if not _recent(parsed, today):
-                    raise ValueError('최근 거래일 자료 없음')
+                _check_identity(parsed, symbol, yahoo_sym, market)
+                if not _recent(parsed, today, STALE_SERIES_DAYS):
+                    raise ValueError('최근 거래일 자료 없음 (오래된 시리즈)')
                 parsed["complete_through"] = last_completed_session(
                     PROVIDER_TIMEZONES[provider], now_epoch).isoformat()
             except NetworkError as exc:
@@ -434,8 +491,9 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
                     parsed = read_import(file, last_completed_session(zone_name, now_epoch),
                                          current_session(zone_name, now_epoch))
                     parsed["complete_through"] = last_completed_session(zone_name, now_epoch).isoformat()
-                    if not _recent(parsed, today):
-                        raise ValueError('최근 7일 내 거래일 자료가 없습니다.')
+                    _check_identity(parsed, symbol, yahoo_sym, market)
+                    if not _recent(parsed, today, STALE_SERIES_DAYS):
+                        raise ValueError(f'최근 {STALE_SERIES_DAYS}일 내 거래일 자료가 없습니다.')
                 except (OSError, ValueError) as exc:
                     detail += ' · CSV: ' + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__)
                 else:

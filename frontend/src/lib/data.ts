@@ -134,7 +134,12 @@ export const technicalIndicatorsSchema = z.object({
     price_vs_ma200: short.nullable().optional(),
     trend_label: short.nullable().optional(),
   }).optional(),
-  support_resistance: z.object({ support: finiteNumber, resistance: finiteNumber }).optional(),
+  support_resistance: z.object({
+    support: finiteNumber, resistance: finiteNumber,
+    // Actual window length and that the levels are closing-price extremes.
+    window_sessions: z.number().int().nonnegative().optional(),
+    basis: short.optional(),
+  }).optional(),
 });
 export const technicalAnalysisSchema = z.object({
   symbol: short.min(1),
@@ -148,6 +153,10 @@ export const technicalAnalysisSchema = z.object({
   data_points: z.number().int().nonnegative().nullable().optional(),
   warnings: z.array(prose).max(100).default([]),
   disclaimer: prose.optional(),
+  // Which closes the indicators used (raw vs adjustment-unconfirmed) and
+  // in which currency; recorded by the backend, never assumed here.
+  price_basis: short.optional(),
+  currency: short.nullable().optional(),
 });
 export type TechnicalSignal = z.infer<typeof technicalSignalSchema>;
 export type TechnicalIndicators = z.infer<typeof technicalIndicatorsSchema>;
@@ -177,6 +186,10 @@ export const priceHistoryStatusSchema = z.object({
   attempts: z.number().int().nonnegative().default(0),
   reason: prose.optional(),
   source: short.optional(),
+  currency: short.nullable().optional(),
+  price_basis: short.optional(),
+  partial_session_excluded: short.optional(),
+  complete_through: short.optional(),
 });
 export type PriceHistoryStatus = z.infer<typeof priceHistoryStatusSchema>;
 

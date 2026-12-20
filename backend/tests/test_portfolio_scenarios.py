@@ -240,7 +240,7 @@ class ScenarioPriceHistoryTests(unittest.TestCase):
         }]}}
         fetch = Mock(return_value=chart)
         with TemporaryDirectory() as directory:
-            args = {'chart_range': TOTAL_RETURN_CHART_RANGE, 'cache_dir': directory, 'fetch': fetch}
+            args = {'chart_range': TOTAL_RETURN_CHART_RANGE, 'cache_dir': directory, 'fetch': fetch, 'now': epoch(7, 22)}
             first = get_price_history('ACME', **args)
             second = get_price_history('ACME', **args)
         self.assertEqual(first['dates'], ['2025-01-02', '2025-01-03', '2025-01-04'])
