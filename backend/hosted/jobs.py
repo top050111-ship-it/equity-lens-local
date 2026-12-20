@@ -28,6 +28,15 @@ def usage_in(connection, column, period, owner_id=None):
     return connection.execute(query).one()
 
 
+def tokens_in(connection, column, period, owner_id):
+    """Actual + still-reserved tokens for one account and period."""
+    return connection.scalar(
+        select(func.coalesce(func.sum(
+            JOBS.c.input_tokens + JOBS.c.output_tokens + USAGE.c.held_tokens), 0))
+        .join(USAGE, USAGE.c.job_id == JOBS.c.id)
+        .where(column == period, USAGE.c.owner_id == owner_id)) or 0
+
+
 def show_job(job):
     return {key: job[key] for key in (
         "id", "report_id", "kind", "status", "reason", "cancel_requested",
@@ -49,6 +58,7 @@ class Queue:
         account = connection.execute(select(ACCOUNTS.c.deep_allowed).join(
             SESSIONS, SESSIONS.c.owner_id == ACCOUNTS.c.id
         ).where(ACCOUNTS.c.id == job["owner_id"], ACCOUNTS.c.active,
+                ~ACCOUNTS.c.blocked,
                 SESSIONS.c.digest == job["session_digest"], ~SESSIONS.c.revoked,
                 SESSIONS.c.expires_at > now)).first()
         return account is not None and job["report_id"] is not None and (job["kind"] != "deep" or account[0])
@@ -80,11 +90,81 @@ class Queue:
         if len(active) >= 3 or connection.scalar(select(func.count()).select_from(JOBS).where(
             JOBS.c.status.in_(ACTIVE))) >= 50:
             raise Rejected(429, "queue_full")
+        # Per-account quota / global cap reached: refuse new AI work
+        # at enqueue, not only at claim, so the stop is immediate and
+        # visible. Queued jobs have no usage row yet (that lands at
+        # claim), so their ceilings are reserved here explicitly:
+        # without this, a burst of queued jobs could each pass the
+        # enqueue check against the same unspent allowance and only
+        # fail later at claim. Running jobs already hold usage, so
+        # allowance() counts them. The claim path still re-checks
+        # under the same gate (caps may shrink after enqueue).
+        limits = POLICIES[kind]
+        allowance = self.allowance(connection, owner["id"])
+        queued = connection.execute(select(
+            JOBS.c.owner_id, JOBS.c.kind).where(
+            JOBS.c.status == "queued")).mappings().all()
+        own = [row for row in queued if row["owner_id"] == owner["id"]]
+        own_cost = sum(POLICIES[row["kind"]].maximum_micro_usd for row in own)
+        own_tokens = sum(POLICIES[row["kind"]].input_tokens
+                         + POLICIES[row["kind"]].output_tokens for row in own)
+        global_cost = sum(POLICIES[row["kind"]].maximum_micro_usd
+                          for row in queued)
+        ceiling = limits.input_tokens + limits.output_tokens
+        room = min(allowance["day_micro_usd"] - own_cost,
+                   allowance["month_micro_usd"] - own_cost,
+                   allowance["global_day_micro_usd"] - global_cost,
+                   allowance["global_month_micro_usd"] - global_cost)
+        if (allowance["day_jobs"] - len(own) < 1
+                or allowance["month_jobs"] - len(own) < 1
+                or room < limits.maximum_micro_usd
+                or allowance["day_tokens"] - own_tokens < ceiling
+                or allowance["month_tokens"] - own_tokens < ceiling):
+            raise Rejected(429, "quota_exhausted")
         job = dict(id=new_id(), owner_id=owner["id"], report_id=report["id"], session_digest=session,
                    intent=intent, kind=kind, status="queued", cancel_requested=False, created_at=epoch(),
                    calls=0, in_flight=False, input_tokens=0, output_tokens=0)
         connection.execute(insert(JOBS).values(**job))
         return show_job({**job, "reason": None, "finished_at": None})
+
+    def effective_limits(self, connection, owner_id):
+        """Settings defaults merged with stage 1.5 overrides.
+
+        A NULL override means the settings default; 0 is a real
+        override (no allowance / global stop), never "unset".
+        Token quotas have no settings default: NULL means unlimited.
+        """
+        settings = self.settings
+        control = connection.execute(select(
+            CONTROL.c.global_day_micro_usd, CONTROL.c.global_month_micro_usd)
+            .where(CONTROL.c.id == 1)).mappings().one()
+        account = None
+        if owner_id is not None:
+            account = connection.execute(select(ACCOUNTS).where(
+                ACCOUNTS.c.id == owner_id)).mappings().one_or_none()
+
+        def pick(field, default):
+            value = account[field] if account is not None else None
+            return default if value is None else value
+
+        return {
+            "day_jobs": pick("quota_day_jobs", settings.account_daily_jobs),
+            "month_jobs": pick("quota_month_jobs", settings.account_monthly_jobs),
+            "day_tokens": pick("quota_day_tokens", None),
+            "month_tokens": pick("quota_month_tokens", None),
+            "day_micro_usd": pick("quota_day_micro_usd",
+                                  settings.account_daily_micro_usd),
+            "month_micro_usd": pick("quota_month_micro_usd",
+                                    settings.account_monthly_micro_usd),
+            "global_day_micro_usd": (
+                settings.global_daily_micro_usd
+                if control["global_day_micro_usd"] is None
+                else control["global_day_micro_usd"]),
+            "global_month_micro_usd": (
+                settings.global_monthly_micro_usd
+                if control["global_month_micro_usd"] is None
+                else control["global_month_micro_usd"]),
+        }
 
     def allowance(self, connection, owner_id):
         day, month = periods(epoch())
@@ -92,11 +172,30 @@ class Queue:
         mc, mu = usage_in(connection, USAGE.c.month, month, owner_id)
         _, gd = usage_in(connection, USAGE.c.day, day)
         _, gm = usage_in(connection, USAGE.c.month, month)
-        settings = self.settings
-        return {"day_jobs": max(0, settings.account_daily_jobs - dc),
-                "month_jobs": max(0, settings.account_monthly_jobs - mc),
-                "room": max(0, min(settings.account_daily_micro_usd - du, settings.account_monthly_micro_usd - mu,
-                                   settings.global_daily_micro_usd - gd, settings.global_monthly_micro_usd - gm)),
+        limits = self.effective_limits(connection, owner_id)
+        if owner_id is None:
+            day_tokens = month_tokens = 0
+        else:
+            day_tokens = tokens_in(connection, USAGE.c.day, day, owner_id)
+            month_tokens = tokens_in(connection, USAGE.c.month, month, owner_id)
+
+        def token_room(cap, used):
+            return float("inf") if cap is None else max(0, cap - used)
+
+        return {"day_jobs": max(0, limits["day_jobs"] - dc),
+                "month_jobs": max(0, limits["month_jobs"] - mc),
+                "day_tokens": token_room(limits["day_tokens"], day_tokens),
+                "month_tokens": token_room(limits["month_tokens"], month_tokens),
+                "day_micro_usd": max(0, limits["day_micro_usd"] - du),
+                "month_micro_usd": max(0, limits["month_micro_usd"] - mu),
+                "global_day_micro_usd": max(0, limits["global_day_micro_usd"] - gd),
+                "global_month_micro_usd": max(
+                    0, limits["global_month_micro_usd"] - gm),
+                "room": max(0, min(limits["day_micro_usd"] - du,
+                                   limits["month_micro_usd"] - mu,
+                                   limits["global_day_micro_usd"] - gd,
+                                   limits["global_month_micro_usd"] - gm)),
+                "limits": limits,
                 "enabled": self._ai_enabled(connection)}
 
     @staticmethod
@@ -108,7 +207,8 @@ class Queue:
         elif job["in_flight"]:
             connection.execute(update(USAGE).where(USAGE.c.job_id == job["id"]).values(uncertain=True))
         else:
-            connection.execute(update(USAGE).where(USAGE.c.job_id == job["id"]).values(held=0))
+            connection.execute(update(USAGE).where(USAGE.c.job_id == job["id"])
+                               .values(held=0, held_tokens=0))
 
     def _reap(self, connection, now):
         expired = connection.execute(select(JOBS).where(JOBS.c.status == "running",
@@ -139,13 +239,18 @@ class Queue:
                     continue
                 limits = POLICIES[job["kind"]]
                 allowance = self.allowance(connection, job["owner_id"])
-                if not allowance["day_jobs"] or not allowance["month_jobs"] or allowance["room"] < limits.maximum_micro_usd:
+                token_ceiling = limits.input_tokens + limits.output_tokens
+                if (not allowance["day_jobs"] or not allowance["month_jobs"]
+                        or allowance["room"] < limits.maximum_micro_usd
+                        or allowance["day_tokens"] < token_ceiling
+                        or allowance["month_tokens"] < token_ceiling):
                     self._terminal(connection, job, "failed", "quota_exhausted", now)
                     continue
                 day, month = periods(now)
-                connection.execute(insert(USAGE).values(job_id=job["id"], owner_id=job["owner_id"], kind=job["kind"],
-                                                        day=day, month=month, held=limits.maximum_micro_usd,
-                                                        spent=0, uncertain=False))
+                connection.execute(insert(USAGE).values(
+                    job_id=job["id"], owner_id=job["owner_id"], kind=job["kind"],
+                    day=day, month=month, held=limits.maximum_micro_usd,
+                    spent=0, uncertain=False, held_tokens=token_ceiling))
                 lease = new_id()
                 connection.execute(update(JOBS).where(JOBS.c.id == job["id"]).values(
                     status="running", lease=lease, lease_until=now + limits.seconds))
@@ -197,7 +302,10 @@ class Queue:
             breached = (actual_micro_usd > charge["held"] or input_total > limits.input_tokens
                         or output_total > limits.output_tokens)
             connection.execute(update(USAGE).where(USAGE.c.job_id == job_id).values(
-                spent=charge["spent"] + actual_micro_usd, held=max(0, charge["held"] - actual_micro_usd)))
+                spent=charge["spent"] + actual_micro_usd,
+                held=max(0, charge["held"] - actual_micro_usd),
+                held_tokens=max(0, charge["held_tokens"]
+                                - input_tokens - output_tokens)))
             connection.execute(update(JOBS).where(JOBS.c.id == job_id).values(
                 in_flight=False, input_tokens=input_total, output_tokens=output_total))
             if breached:
@@ -234,7 +342,8 @@ class Queue:
             if charge is None:
                 raise Rejected(404, "not_found")
             connection.execute(update(USAGE).where(USAGE.c.job_id == job_id).values(
-                held=0, uncertain=False, spent=charge["spent"] + extra_micro_usd))
+                held=0, held_tokens=0, uncertain=False,
+                spent=charge["spent"] + extra_micro_usd))
             if extra_micro_usd > charge["held"]:
                 connection.execute(update(CONTROL).values(ai_enabled=False))
                 self.store.cancel_jobs(connection, JOBS.c.id.is_not(None), "provider_budget_breach")

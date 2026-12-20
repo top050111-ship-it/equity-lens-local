@@ -31,17 +31,39 @@ from .terms import TERMS_VERSION
 metadata = MetaData()
 CONTROL = Table("service_control", metadata,
     Column("id", Integer, primary_key=True), Column("revision", Integer, nullable=False),
-    Column("ai_enabled", Boolean, nullable=False))
+    Column("ai_enabled", Boolean, nullable=False),
+    # Stage 1.5 global cost caps: NULL means the settings default, so
+    # an operator override (including 0 = stop new AI work) is a row
+    # update, never a redeploy.
+    Column("global_day_micro_usd", BigInteger),
+    Column("global_month_micro_usd", BigInteger))
 PUBLIC_RATE = Table("public_rate", metadata,
     Column("provider", String(24), primary_key=True), Column("next_ms", BigInteger, nullable=False))
 ACCOUNTS = Table("accounts", metadata,
     Column("id", String(36), primary_key=True), Column("subject", String(180), unique=True, nullable=False),
     Column("email", String(254), unique=True, nullable=False), Column("role", String(12), nullable=False),
-    Column("active", Boolean, nullable=False), Column("deep_allowed", Boolean, nullable=False))
+    Column("active", Boolean, nullable=False), Column("deep_allowed", Boolean, nullable=False),
+    # Stage 1.5 remote user management. created_at/last_login_at are
+    # NULL for rows that predate the columns (unknown, not epoch 0).
+    # trusted is the protected "지인" list excluded from bulk actions;
+    # blocked is separate from a forced logout: a blocked account
+    # cannot sign in again until an admin unblocks it. Per-account
+    # quota overrides are NULL = settings default, 0 = no allowance.
+    Column("created_at", BigInteger), Column("last_login_at", BigInteger),
+    Column("trusted", Boolean, nullable=False, server_default="false"),
+    Column("blocked", Boolean, nullable=False, server_default="false"),
+    Column("quota_day_jobs", Integer), Column("quota_month_jobs", Integer),
+    Column("quota_day_tokens", BigInteger), Column("quota_month_tokens", BigInteger),
+    Column("quota_day_micro_usd", BigInteger), Column("quota_month_micro_usd", BigInteger))
 INVITES = Table("invites", metadata,
     Column("id", String(36), primary_key=True), Column("token_digest", String(64), unique=True, nullable=False),
     Column("email", String(254), nullable=False, index=True), Column("expires_at", BigInteger, nullable=False),
-    Column("revoked", Boolean, nullable=False), Column("accepted_by", String(36)))
+    Column("revoked", Boolean, nullable=False), Column("accepted_by", String(36)),
+    # Invite lineage: who issued the code, when, and when it was
+    # accepted. The code itself stays digest-only. NULL on rows that
+    # predate the columns (issued_at is backfilled from expiry).
+    Column("issued_by", String(36)), Column("issued_at", BigInteger),
+    Column("accepted_at", BigInteger))
 SESSIONS = Table("sessions", metadata,
     Column("digest", String(64), primary_key=True),
     Column("owner_id", ForeignKey("accounts.id", ondelete="CASCADE"), index=True, nullable=False),
@@ -76,7 +98,11 @@ USAGE = Table("usage", metadata,
     Column("owner_id", ForeignKey("accounts.id", ondelete="SET NULL"), index=True),
     Column("kind", String(8), nullable=False), Column("day", String(10), nullable=False, index=True),
     Column("month", String(7), nullable=False, index=True), Column("held", BigInteger, nullable=False),
-    Column("spent", BigInteger, nullable=False), Column("uncertain", Boolean, nullable=False))
+    Column("spent", BigInteger, nullable=False), Column("uncertain", Boolean, nullable=False),
+    # Token reservation mirroring held/spent: the job's token ceiling
+    # is held at claim time and released as actuals land, so a
+    # per-account token quota cannot be raced by parallel claims.
+    Column("held_tokens", BigInteger, nullable=False, server_default="0"))
 Index("ix_reports_owner_created", REPORTS.c.owner_id, REPORTS.c.created_at)
 CONSENTS = Table("consents", metadata,
     Column("account_id", ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
@@ -98,16 +124,43 @@ SCHEMA_MIGRATIONS = Table("schema_migrations", metadata,
 AUDIT_EVENTS = frozenset({
     "invite_issued", "invite_revoked", "member_revoked", "ai_switch",
     "account_deleted", "account_export", "report_export", "consent_recorded",
+    # Stage 1.5 admin actions.
+    "member_trusted", "member_force_logout", "member_blocked",
+    "member_unblocked", "member_quota_changed", "global_cap_changed",
+    "member_deep_changed", "bulk_action",
+})
+# Admin action reasons are allowlisted codes, never free text, so a
+# reason can never smuggle portfolio/symbol/token material into the
+# audit log. The API accepts only these codes as well.
+REASON_CODES = frozenset({
+    "unspecified", "suspected_sharing", "cost_control", "security",
+    "policy_violation", "owner_request",
 })
 # detail is allowlisted per event, never free text: a symbol-shaped
 # token ("FAMALPHA", "005930") or any other caller-supplied string is
 # rejected at the store layer, so nothing private can ride along even
 # if a future call site passes user input by mistake. Events not
 # listed here must carry no detail at all.
+def _reasoned(*prefixes):
+    # "<state>:<reason_code>" combos, e.g. "blocked:cost_control".
+    return frozenset({None} | {f"{prefix}:{reason}" for prefix in prefixes
+                               for reason in REASON_CODES})
+
+
 _AUDIT_DETAILS = {
     "report_export": frozenset({"md", "json"}),
     "ai_switch": frozenset({"enabled", "disabled"}),
     "consent_recorded": frozenset({TERMS_VERSION}),
+    "invite_revoked": _reasoned("revoked"),
+    "member_revoked": _reasoned("revoked"),
+    "member_trusted": _reasoned("trusted", "untrusted"),
+    "member_force_logout": _reasoned("logout", "bulk_logout", "lineage_logout"),
+    "member_blocked": _reasoned("blocked", "bulk_blocked", "lineage_blocked"),
+    "member_unblocked": _reasoned("unblocked"),
+    "member_quota_changed": _reasoned("set", "reset"),
+    "global_cap_changed": _reasoned("set", "reset"),
+    "member_deep_changed": _reasoned("enabled", "disabled"),
+    "bulk_action": _reasoned("force_logout", "block"),
 }
 # actor/target are internal row ids only (accounts, invites, reports):
 # canonical UUID shape or None, never an email, symbol or free text.
@@ -354,7 +407,7 @@ class Store:
     # Sequential schema migrations. Each step is idempotent DDL so a
     # pre-migration deployment (tables exist, no version rows) upgrades
     # in place; applied versions are recorded in schema_migrations.
-    MIGRATIONS = (1, 2)
+    MIGRATIONS = (1, 2, 3)
     BASELINE_TABLES = (CONTROL, PUBLIC_RATE, ACCOUNTS, INVITES, SESSIONS,
                        PORTFOLIOS, REPORTS, JOBS, USAGE)
 
@@ -385,6 +438,54 @@ class Store:
         # Stage 1: consent records and the audit log.
         CONSENTS.create(connection, checkfirst=True)
         AUDIT_LOG.create(connection, checkfirst=True)
+
+    # Stage 1.5 columns, added idempotently so a pre-1.5 deployment
+    # (and a fresh one, whose baseline tables already carry them)
+    # both converge. Types are plain SQL understood by SQLite and
+    # PostgreSQL alike.
+    _STAGE15_COLUMNS = {
+        "service_control": (("global_day_micro_usd", "BIGINT"),
+                            ("global_month_micro_usd", "BIGINT")),
+        "accounts": (("created_at", "BIGINT"), ("last_login_at", "BIGINT"),
+                     ("trusted", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                     ("blocked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                     ("quota_day_jobs", "INTEGER"),
+                     ("quota_month_jobs", "INTEGER"),
+                     ("quota_day_tokens", "BIGINT"),
+                     ("quota_month_tokens", "BIGINT"),
+                     ("quota_day_micro_usd", "BIGINT"),
+                     ("quota_month_micro_usd", "BIGINT")),
+        "invites": (("issued_by", "VARCHAR(36)"), ("issued_at", "BIGINT"),
+                    ("accepted_at", "BIGINT")),
+        "usage": (("held_tokens", "BIGINT NOT NULL DEFAULT 0"),),
+    }
+
+    def _migrate_3(self, connection):
+        # Stage 1.5: remote user management fields.
+        for table, columns in self._STAGE15_COLUMNS.items():
+            existing = {column["name"] for column in
+                        inspect(connection).get_columns(table)}
+            for name, ddl in columns:
+                if name not in existing:
+                    connection.execute(text(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+        # A pre-1.5 revoked member (active=false) is a blocked
+        # account in the new vocabulary; unblocking restores it.
+        connection.execute(update(ACCOUNTS).where(~ACCOUNTS.c.active)
+                           .values(blocked=True))
+        # Best available join time for existing accounts is their
+        # earliest consent; accounts without one stay NULL (unknown).
+        consents = connection.execute(
+            select(CONSENTS.c.account_id, func.min(CONSENTS.c.accepted_at))
+            .group_by(CONSENTS.c.account_id)).all()
+        for account_id, accepted_at in consents:
+            connection.execute(update(ACCOUNTS).where(
+                ACCOUNTS.c.id == account_id, ACCOUNTS.c.created_at.is_(None))
+                .values(created_at=accepted_at))
+        # Invite issue time is recoverable from the fixed TTL.
+        connection.execute(update(INVITES).where(
+            INVITES.c.issued_at.is_(None))
+            .values(issued_at=INVITES.c.expires_at - INVITE_TTL))
 
     def initialize(self):
         """Initialize/migrate the schema as a deployment step, outside API requests."""
@@ -480,20 +581,30 @@ class Store:
         )).mappings().one_or_none()
 
     def require(self, connection, identity: Identity, sid: str | None, *, admin: bool = False,
-                consent_exempt: bool = False):
+                consent_exempt: bool = False, data_rights: bool = False):
+        # data_rights is the narrowest exemption: it additionally
+        # tolerates a blocked/inactive account, but only the routes
+        # that pass it (profile, logout, account export/delete) ever
+        # answer. Consent recording and every general/admin route
+        # still require an active, unblocked account, so a blocked
+        # data-rights session cannot consent its way back in, run
+        # jobs, or reach any general feature.
         if not sid or len(sid) != 43:
             raise Rejected(401, "session_required")
-        owner = connection.execute(
-            select(ACCOUNTS).join(SESSIONS, SESSIONS.c.owner_id == ACCOUNTS.c.id).where(
+        query = select(ACCOUNTS).join(
+            SESSIONS, SESSIONS.c.owner_id == ACCOUNTS.c.id).where(
                 ACCOUNTS.c.subject == identity.subject, ACCOUNTS.c.email == identity.email,
-                ACCOUNTS.c.active, SESSIONS.c.digest == digest(sid), ~SESSIONS.c.revoked,
+                SESSIONS.c.digest == digest(sid), ~SESSIONS.c.revoked,
                 SESSIONS.c.expires_at > epoch())
-        ).mappings().one_or_none()
+        if not data_rights:
+            query = query.where(ACCOUNTS.c.active, ~ACCOUNTS.c.blocked)
+        owner = connection.execute(query).mappings().one_or_none()
         if owner is None:
             raise Rejected(401, "session_required")
         if admin and owner["role"] != "admin":
             raise Rejected(403, "permission_required")
-        if not consent_exempt and not self.consented(connection, owner["id"]):
+        if (not consent_exempt and not data_rights
+                and not self.consented(connection, owner["id"])):
             raise Rejected(403, "consent_required")
         return owner
 
@@ -524,22 +635,36 @@ class Store:
                 raise Rejected(403, "permission_required")
             account = dict(id=new_id(), subject=identity.subject, email=identity.email,
                            role="admin" if identity.email in self.settings.admin_emails else "member",
-                           active=True, deep_allowed=False)
+                           active=True, deep_allowed=False, created_at=epoch(),
+                           last_login_at=None, trusted=False, blocked=False)
             connection.execute(insert(ACCOUNTS).values(**account))
-        if not account["active"]:
+        if (not account["active"] or account["blocked"]) and not data_rights:
+            # Blocked (or legacy-revoked): no general session, and an
+            # invite code presented here is not consumed, so
+            # unblocking later is not defeated by a burnt code. The
+            # one exception is a data-rights-only session (export /
+            # delete / logout): blocking must not lock the owner out
+            # of their own data, and require(data_rights=True) keeps
+            # that session off every other route.
             raise Rejected(403, "permission_required")
         # Consent gates account creation / invite acceptance / a terms
         # version bump. Rejecting here leaves the invite unconsumed.
         # A data-rights session skips recording consent and stays
-        # limited by require(): without consent only the exempt
-        # routes (profile, consent, logout, account export/delete)
-        # answer; every general route still returns consent_required.
+        # limited by require(): only profile, logout and account
+        # export/delete answer (for a blocked account, not even
+        # consent recording); every general route still refuses.
         if not data_rights and not self.consented(connection, account["id"]):
             if consent_version != TERMS_VERSION:
                 raise Rejected(403, "consent_required")
             self.record_consent(connection, account["id"])
         if invite:
-            connection.execute(update(INVITES).where(INVITES.c.id == invite["id"]).values(accepted_by=account["id"]))
+            connection.execute(update(INVITES).where(INVITES.c.id == invite["id"])
+                               .values(accepted_by=account["id"], accepted_at=epoch()))
+        if account["active"] and not account["blocked"]:
+            # A blocked data-rights entry is not a login; do not
+            # refresh the admin screen's last-login stamp for it.
+            connection.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == account["id"])
+                               .values(last_login_at=epoch()))
         # Session cap + hygiene: expired/revoked rows are pruned, and
         # beyond the per-account cap the oldest live sessions are
         # revoked (newest sign-in wins) instead of accumulating.
@@ -567,15 +692,18 @@ class Store:
             expires_at=epoch() + SESSION_TTL, revoked=False, created_seq=sequence))
         return sid
 
-    def create_invite(self, connection, address: str):
+    def create_invite(self, connection, address: str, issued_by: str | None = None):
         # One pending code per address. Replacement atomically invalidates the old code.
         connection.execute(update(INVITES).where(
             INVITES.c.email == address, INVITES.c.accepted_by.is_(None)
         ).values(revoked=True))
         token, invite_id = secrets.token_urlsafe(32), new_id()
-        expires = epoch() + INVITE_TTL
-        connection.execute(insert(INVITES).values(id=invite_id, token_digest=digest(token), email=address,
-                                                  expires_at=expires, revoked=False))
+        issued = epoch()
+        expires = issued + INVITE_TTL
+        connection.execute(insert(INVITES).values(
+            id=invite_id, token_digest=digest(token), email=address,
+            expires_at=expires, revoked=False, issued_by=issued_by,
+            issued_at=issued))
         return {"id": invite_id, "code": token, "expires_at": expires}
 
     def cancel_jobs(self, connection, condition, reason):
@@ -589,23 +717,176 @@ class Store:
         connection.execute(update(SESSIONS).where(SESSIONS.c.digest == session).values(revoked=True))
         self.cancel_jobs(connection, JOBS.c.session_digest == session, "session_revoked")
 
-    def revoke_member(self, connection, owner_id: str, actor_id: str | None = None):
-        if not connection.execute(update(ACCOUNTS).where(
-            ACCOUNTS.c.id == owner_id, ACCOUNTS.c.role == "member"
-        ).values(active=False, deep_allowed=False)).rowcount:
+    # --- Stage 1.5 admin actions -----------------------------------
+    # Every action is member-only: the owner/admin account can never
+    # be a target, so a bulk or lineage action cannot cut the
+    # operator's own session. There is deliberately no way to grant
+    # or revoke the admin role itself (single-operator assumption).
+    @staticmethod
+    def _member(connection, owner_id: str):
+        member = connection.execute(select(ACCOUNTS).where(
+            ACCOUNTS.c.id == owner_id, ACCOUNTS.c.role == "member")
+        ).mappings().one_or_none()
+        if member is None:
             raise Rejected(404, "not_found")
-        connection.execute(update(SESSIONS).where(SESSIONS.c.owner_id == owner_id).values(revoked=True))
-        self.cancel_jobs(connection, JOBS.c.owner_id == owner_id, "membership_revoked")
-        self.audit(connection, actor_id, owner_id, "member_revoked")
+        return member
 
-    def revoke_invite(self, connection, invite_id: str, actor_id: str | None = None):
+    @staticmethod
+    def _reason(reason):
+        return reason if reason in REASON_CODES else "unspecified"
+
+    def _revoke_sessions_and_jobs(self, connection, owner_id, job_reason):
+        connection.execute(update(SESSIONS).where(
+            SESSIONS.c.owner_id == owner_id).values(revoked=True))
+        self.cancel_jobs(connection, JOBS.c.owner_id == owner_id, job_reason)
+
+    def force_logout_member(self, connection, owner_id, actor_id=None,
+                            reason=None, *, scope="logout"):
+        """Revoke every session and cancel jobs; re-login stays open.
+
+        This is the soft action: unlike blocking, the account can
+        sign in again immediately, so it only ends current access.
+        """
+        self._member(connection, owner_id)
+        self._revoke_sessions_and_jobs(connection, owner_id, "session_revoked")
+        self.audit(connection, actor_id, owner_id, "member_force_logout",
+                   f"{scope}:{self._reason(reason)}")
+
+    def block_member(self, connection, owner_id, actor_id=None,
+                     reason=None, *, scope="blocked"):
+        """Block sign-in entirely until unblocked (sessions+jobs cut)."""
+        self._member(connection, owner_id)
+        connection.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == owner_id)
+                           .values(blocked=True, active=False, deep_allowed=False))
+        self._revoke_sessions_and_jobs(connection, owner_id, "membership_revoked")
+        self.audit(connection, actor_id, owner_id, "member_blocked",
+                   f"{scope}:{self._reason(reason)}")
+
+    def unblock_member(self, connection, owner_id, actor_id=None, reason=None):
+        self._member(connection, owner_id)
+        # Deep permission is not restored implicitly; re-grant it
+        # explicitly if still intended.
+        connection.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == owner_id)
+                           .values(blocked=False, active=True))
+        self.audit(connection, actor_id, owner_id, "member_unblocked",
+                   f"unblocked:{self._reason(reason)}")
+
+    def set_trusted(self, connection, owner_id, enabled, actor_id=None,
+                    reason=None):
+        self._member(connection, owner_id)
+        connection.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == owner_id)
+                           .values(trusted=bool(enabled)))
+        self.audit(connection, actor_id, owner_id, "member_trusted",
+                   f"{'trusted' if enabled else 'untrusted'}:{self._reason(reason)}")
+
+    QUOTA_FIELDS = ("quota_day_jobs", "quota_month_jobs", "quota_day_tokens",
+                    "quota_month_tokens", "quota_day_micro_usd",
+                    "quota_month_micro_usd")
+
+    def set_member_quota(self, connection, owner_id, overrides,
+                         actor_id=None, reason=None):
+        self._member(connection, owner_id)
+        values = {field: overrides.get(field) for field in self.QUOTA_FIELDS}
+        connection.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == owner_id)
+                           .values(**values))
+        state = "reset" if all(value is None for value in values.values()) else "set"
+        self.audit(connection, actor_id, owner_id, "member_quota_changed",
+                   f"{state}:{self._reason(reason)}")
+
+    def set_global_caps(self, connection, day_micro_usd, month_micro_usd,
+                        actor_id=None, reason=None):
+        connection.execute(update(CONTROL).where(CONTROL.c.id == 1).values(
+            global_day_micro_usd=day_micro_usd,
+            global_month_micro_usd=month_micro_usd))
+        state = ("reset" if day_micro_usd is None and month_micro_usd is None
+                 else "set")
+        self.audit(connection, actor_id, None, "global_cap_changed",
+                   f"{state}:{self._reason(reason)}")
+
+    def bulk_targets(self, connection, action):
+        """Accounts a bulk action would hit right now.
+
+        Trusted (지인) members and the admin/owner are always
+        excluded. Force-logout targets only members with a live
+        session; block targets only members not already blocked.
+        Recomputed from the database on every call, so a preview can
+        never freeze a stale target list into the execution.
+        """
+        query = select(ACCOUNTS.c.id, ACCOUNTS.c.email).where(
+            ACCOUNTS.c.role == "member", ~ACCOUNTS.c.trusted)
+        if action == "force_logout":
+            query = query.where(ACCOUNTS.c.id.in_(
+                select(SESSIONS.c.owner_id).where(
+                    ~SESSIONS.c.revoked, SESSIONS.c.expires_at > epoch())))
+        elif action == "block":
+            query = query.where(~ACCOUNTS.c.blocked, ACCOUNTS.c.active)
+        else:
+            raise Rejected(422, "invalid_input")
+        return [dict(row) for row in connection.execute(
+            query.order_by(ACCOUNTS.c.email)).mappings()]
+
+    def bulk_action(self, connection, action, actor_id=None, reason=None):
+        # Server-side recalculation at execution time: whatever the
+        # preview showed, trusted/owner exclusion is re-derived here
+        # under the write gate.
+        targets = self.bulk_targets(connection, action)
+        for target in targets:
+            if action == "force_logout":
+                self.force_logout_member(connection, target["id"], actor_id,
+                                         reason, scope="bulk_logout")
+            else:
+                self.block_member(connection, target["id"], actor_id,
+                                  reason, scope="bulk_blocked")
+        self.audit(connection, actor_id, None, "bulk_action",
+                   f"{action}:{self._reason(reason)}")
+        return targets
+
+    def lineage_action(self, connection, invite_id, action, actor_id=None,
+                       reason=None):
+        """Act on the account(s) that joined through one invite.
+
+        Separate from revoking the code itself. Trusted members are
+        protected here too: untrust first if the action is intended.
+        """
+        invitation = connection.execute(select(INVITES).where(
+            INVITES.c.id == invite_id)).mappings().one_or_none()
+        if invitation is None:
+            raise Rejected(404, "not_found")
+        if not invitation["accepted_by"]:
+            raise Rejected(409, "invite_unused")
+        member = self._member(connection, invitation["accepted_by"])
+        if member["trusted"]:
+            raise Rejected(409, "trusted_protected")
+        if action == "force_logout":
+            self.force_logout_member(connection, member["id"], actor_id,
+                                     reason, scope="lineage_logout")
+        elif action == "block":
+            self.block_member(connection, member["id"], actor_id,
+                              reason, scope="lineage_blocked")
+        else:
+            raise Rejected(422, "invalid_input")
+        return {"id": member["id"], "email": member["email"]}
+
+    def revoke_member(self, connection, owner_id: str, actor_id: str | None = None):
+        # Legacy combined action kept for API compatibility; the
+        # admin UI uses force-logout / block separately.
+        self._member(connection, owner_id)
+        connection.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == owner_id)
+                           .values(active=False, blocked=True, deep_allowed=False))
+        self._revoke_sessions_and_jobs(connection, owner_id, "membership_revoked")
+        self.audit(connection, actor_id, owner_id, "member_revoked",
+                   "revoked:unspecified")
+
+    def revoke_invite(self, connection, invite_id: str, actor_id: str | None = None,
+                      reason=None):
+        # Code revocation only: an already-accepted code's account is
+        # untouched here; use lineage_action for that account.
         invitation = connection.execute(select(INVITES).where(INVITES.c.id == invite_id)).mappings().one_or_none()
         if invitation is None:
             raise Rejected(404, "not_found")
         connection.execute(update(INVITES).where(INVITES.c.id == invite_id).values(revoked=True))
-        self.audit(connection, actor_id, invite_id, "invite_revoked")
-        if invitation["accepted_by"]:
-            self.revoke_member(connection, invitation["accepted_by"], actor_id)
+        self.audit(connection, actor_id, invite_id, "invite_revoked",
+                   f"revoked:{self._reason(reason)}")
 
     def delete_account(self, connection, owner):
         self.audit(connection, owner["id"], owner["id"], "account_deleted")

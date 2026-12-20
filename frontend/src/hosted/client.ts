@@ -25,6 +25,8 @@ const errors: Record<string, string> = {
   invalid_response: "서버 응답 형식이 예상과 다릅니다. 다시 불러와 주세요.",
   consent_required: "이용 약관·개인정보·면책 안내에 동의해야 계속할 수 있습니다.",
   rate_limited: "요청이 너무 잦습니다. 잠시 후 다시 시도해 주세요.",
+  trusted_protected: "지인으로 표시된 계정은 보호되어 있습니다. 먼저 지인 표시를 해제하세요.",
+  invite_unused: "아직 사용되지 않은 초대 코드입니다. 계보 조치는 가입한 계정에만 가능합니다.",
 };
 
 export class ApiError extends Error {
@@ -50,9 +52,11 @@ const isNumber = (value: unknown): value is number =>
 
 export const validSession = (value: unknown) => isRecord(value) &&
   (["login", "invitation"].includes(String(value.state)) && isString(value.terms_version) &&
-   typeof value.consent_required === "boolean" && typeof value.account_exists === "boolean") ||
-  (isRecord(value) && value.state === "consent" && isString(value.terms_version) &&
-   isString(value.account_id) && isNumber(value.backup_retention_days)) ||
+   typeof value.consent_required === "boolean" && typeof value.account_exists === "boolean" &&
+   typeof value.blocked === "boolean") ||
+  (isRecord(value) && (value.state === "consent" || value.state === "data_rights") &&
+   isString(value.terms_version) && isString(value.account_id) &&
+   isNumber(value.backup_retention_days)) ||
   (isRecord(value) && value.state === "authenticated" && isString(value.account_id) &&
    isString(value.email) && (value.role === "admin" || value.role === "member") &&
    isRecord(value.quota) && isNumber(value.quota.day_jobs) && isNumber(value.quota.month_jobs) &&
@@ -71,7 +75,14 @@ export const validSavedReport = (value: unknown) => isRecord(value) && isString(
   isRecord(value.snapshot) && Array.isArray(value.snapshot.positions);
 export const validInvite = (value: unknown) => isRecord(value) && isString(value.code);
 export const validAdminState = (value: unknown) => isRecord(value) &&
-  Array.isArray(value.members) && Array.isArray(value.invites) &&
+  isString(value.admin_id) &&
+  Array.isArray(value.members) && value.members.every(member =>
+    isRecord(member) && isString(member.id) && isString(member.email) &&
+    typeof member.trusted === "boolean" && typeof member.blocked === "boolean" &&
+    isRecord(member.usage) && isRecord(member.quota)) &&
+  Array.isArray(value.invites) && Array.isArray(value.recent_members) &&
+  isRecord(value.global_caps) && isRecord(value.global_caps.day) &&
+  isRecord(value.global_caps.month) &&
   Array.isArray(value.usage) && isRecord(value.queue) && Array.isArray(value.audit);
 export type Terms = {version: string; draft: boolean; notice: string;
   backup_retention_days: number; disclaimer: string;

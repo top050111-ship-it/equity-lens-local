@@ -2,7 +2,7 @@
 
 ## 현재 기준선 · 2026년 12월 20일 KST 실측
 
-아래 수치는 2026-12-20 심층 분석 후속 수정(PR 1~5 묶음)을 적용한
+아래 수치는 2026-12-20 심층 분석 후속 수정(PR 1~5 묶음)과 초대 단계 1·1.5를 적용한
 작업 트리에서 합성 데이터만으로 실측한 현재 기준선입니다. 이 문서의
 그 아래 기록(v2.0 이하)은 당시 수치의 역사 기록이며 현재 개수가
 아닙니다.
@@ -10,9 +10,9 @@
 | 검증 | 결과 |
 |---|---|
 | 백엔드 회귀 검사 | 490개 통과 (`cd backend && python -m unittest discover -s tests`) |
-| 호스팅 백엔드 검사 | 22개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
+| 호스팅 백엔드 검사 | 40개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
 | 프런트엔드 계약 검사 | 28개 단언 통과 (`node frontend/tests/contracts.mjs`) |
-| 호스팅·Sites 계약 검사 | 17개 통과 (`node --experimental-transform-types --test frontend/tests/hosted-contracts.mjs deployment/sites/tests.mjs`) |
+| 호스팅·Sites 계약 검사 | 19개 통과 (`node --experimental-transform-types --test frontend/tests/hosted-contracts.mjs deployment/sites/tests.mjs`) |
 | 타입 검사 | 로컬·호스팅 모두 통과 (`tsc --noEmit`, `tsc --noEmit -p tsconfig.hosted.json`) |
 | 빌드 | 로컬·공개·호스팅 빌드 통과 (`vite build`, `vite build --mode public --outDir dist-public`, `vite build --config vite.hosted.config.ts`). CI가 커밋된 `dist`/`dist-public` 신선도를 강제합니다. `dist-hosted`는 gitignore 대상이고 패키징 때 `deployment/sites/build.mjs`가 다시 빌드하므로 커밋본 신선도가 아니라 CI 호스팅 빌드 성공(`hosted.html` 생성 포함)을 게이트로 둡니다 |
 | doctor | 파일 31개·의존성 7개 점검 통과 (`python backend/doctor.py`). httpx는 테스트 전용, yfinance는 미사용이라 요구하지 않습니다 |

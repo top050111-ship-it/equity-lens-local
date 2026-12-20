@@ -187,10 +187,14 @@ import { validAdminState, validInvite, validJobList, validReportList,
          validSavedPortfolio, validSavedReport, validSession } from "../src/hosted/client.ts";
 
 test("hosted API validators accept real shapes and reject drift", () => {
-  assert.equal(validSession({state: "login", terms_version: "v1", consent_required: false, account_exists: true}), true);
-  assert.equal(validSession({state: "invitation", terms_version: "v1", consent_required: true, account_exists: false}), true);
+  assert.equal(validSession({state: "login", terms_version: "v1", consent_required: false, account_exists: true, blocked: false}), true);
+  assert.equal(validSession({state: "login", terms_version: "v1", consent_required: true, account_exists: true, blocked: true}), true);
+  assert.equal(validSession({state: "invitation", terms_version: "v1", consent_required: true, account_exists: false, blocked: false}), true);
+  assert.equal(validSession({state: "login", terms_version: "v1", consent_required: true, account_exists: true}), false);
   assert.equal(validSession({state: "login", terms_version: "v1", consent_required: true}), false);
   assert.equal(validSession({state: "consent", terms_version: "v1", account_id: "a", backup_retention_days: 7}), true);
+  assert.equal(validSession({state: "data_rights", terms_version: "v1", account_id: "a", backup_retention_days: 7}), true);
+  assert.equal(validSession({state: "data_rights", terms_version: "v1"}), false);
   assert.equal(validSession({state: "consent", terms_version: "v1"}), false);
   assert.equal(validSession({state: "login"}), false);
   assert.equal(validSession({state: "authenticated", account_id: "a",
@@ -211,7 +215,10 @@ test("hosted API validators accept real shapes and reject drift", () => {
   assert.equal(validSavedReport({id: "r", basic: {}}), false);
   assert.equal(validInvite({code: "x".repeat(43)}), true);
   assert.equal(validInvite({}), false);
-  assert.equal(validAdminState({members: [], invites: [], usage: [], queue: {}, audit: []}), true);
+  assert.equal(validAdminState({admin_id: "owner", members: [], invites: [],
+    recent_members: [], global_caps: {day: {}, month: {}},
+    usage: [], queue: {}, audit: []}), true);
+  assert.equal(validAdminState({members: [], invites: [], usage: [], queue: {}, audit: []}), false);
   assert.equal(validAdminState({members: []}), false);
 });
 
@@ -293,9 +300,36 @@ test("data rights stay reachable without consent, even after expiry", () => {
   assert.match(hosted, /function DataRights/);
   assert.match(hosted, /downloadExport\("\/account\/export"/);
   assert.match(hosted, /api\("\/account", "DELETE"\)/);
-  // Expired session: data-rights-only entry, only for an existing
-  // account that still owes consent (never for a fresh invite).
-  assert.match(hosted, /session\.state === "login" && session\.consent_required && session\.account_exists/);
+  // Expired session or blocked account: data-rights-only entry,
+  // only for an existing account (never for a fresh invite), and a
+  // blocked account gets no general login form.
+  assert.match(hosted, /session\.state === "login" && session\.account_exists &&\s+\(session\.consent_required \|\| session\.blocked\)/);
   assert.match(hosted, /data_rights: true/);
   assert.match(hosted, /내보내기·삭제만 열기/);
+  assert.match(hosted, /session\.state === "data_rights"/);
+  assert.match(hosted, /차단된 계정의 데이터 권리/);
+  assert.match(hosted, /enteredSites && !blockedLogin/);
+});
+
+test("stage 1.5 admin remote user management is wired", () => {
+  const admin = fs.readFileSync(
+    new URL("../src/hosted/admin.tsx", import.meta.url), "utf8");
+  // User list with lineage/usage/quota, trusted protection, bulk
+  // preview-then-confirm for logout and block as separate actions,
+  // global caps with threshold badges, and recent signups.
+  for (const marker of ["사용자 목록", "초대 계보", "지인으로 표시",
+                        "지인 제외 전원 로그아웃 미리보기",
+                        "지인 제외 전원 차단 미리보기",
+                        "/admin/bulk/preview", "/admin/bulk",
+                        "expected_target_ids", "전체 비용 상한",
+                        "상한 {cap.level}% 도달", "최근 가입",
+                        "계보 로그아웃", "계보 차단", "쿼터 저장",
+                        "강제 로그아웃", "계정 차단", "차단 해제",
+                        "reason_code"]) {
+    assert.match(admin, new RegExp(marker.replace(/[{}]/g, "\\$&")), marker);
+  }
+  // Period filter + usage sorting controls exist.
+  for (const marker of ["오늘", "이번 달", "전체", "비용 순", "토큰 순"]) {
+    assert.match(admin, new RegExp(marker), marker);
+  }
 });
