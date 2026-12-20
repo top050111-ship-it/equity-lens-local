@@ -436,12 +436,24 @@ def fred(series_id, key):
     metadata = request('https://api.stlouisfed.org/fred/series?' + urlencode(params))
     if not isinstance(metadata, dict) or not metadata.get('seriess'):
         raise CollectionError('no FRED series metadata', request_error_label())
-    meta = metadata['seriess'][0]
     observations = request('https://api.stlouisfed.org/fred/series/observations?' + urlencode({
         **params, 'sort_order': 'desc', 'limit': 40}))
     if not isinstance(observations, dict) or not isinstance(observations.get('observations'), list):
         raise CollectionError('invalid FRED observations response', request_error_label())
-    obs = observations['observations']
+    return [fred_evidence(series_id, metadata['seriess'][0],
+                          observations['observations'])]
+
+
+def fred_evidence(series_id, meta, obs):
+    """One FRED indicator source from metadata + observations.
+
+    Shared by the local collector above and the hosted collector
+    (hosted.market), which fetches the same two payloads through
+    the shared cache/spacing layer with the account's own or the
+    operator's key: the evidence shape and code calculations must
+    not drift between the two paths. Raises ValueError when no
+    usable observation exists; callers label that failure.
+    """
     usable = [x for x in obs if x.get('value') not in (None, '.')][:3]
     if not usable:
         raise ValueError('no FRED observations')
@@ -461,10 +473,9 @@ def fred(series_id, key):
                    seasonal_adjustment=meta.get('seasonal_adjustment'),
                    last_updated=meta.get('last_updated'), observations=usable, code_calculations=computed,
                    note='date는 지표 대상 기간입니다. 발표 시각·컨센서스가 아닙니다. 수정치가 포함될 수 있습니다.')
-    source=evidence('FRED', meta['title'], 'https://fred.stlouisfed.org/series/' + series_id,
+    return evidence('FRED', meta['title'], 'https://fred.stlouisfed.org/series/' + series_id,
                     details, None, kind='indicator',structured=True,observation_period=usable[0]['date'],
                     content_scope='공식 시계열 최신 조회; 과거 빈티지 아님')
-    return [source]
 
 
 def _labeled(fn, *args, **kwargs):

@@ -118,6 +118,14 @@ class ByokInput(StrictModel):
                          pattern=r"^[A-Za-z0-9_\-\.]+$")
 
 
+class DataKeyInput(StrictModel):
+    # FRED/OpenDART key, write-only under the same contract as
+    # ByokInput. Length bounds cover both providers' issued keys
+    # (FRED 32 chars, OpenDART 40) without pinning either format.
+    api_key: str = Field(min_length=16, max_length=128,
+                         pattern=r"^[A-Za-z0-9_\-]+$")
+
+
 class RevokeOthers(StrictModel):
     confirm: Literal[True]
 
@@ -453,6 +461,12 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                     "byok_enabled": config.byok_enabled,
                     "byok_present": storage.byok_status(
                         db, member["id"]) is not None,
+                    "data_byok_enabled": config.data_byok_enabled,
+                    "data_keys_present": {
+                        provider: status is not None
+                        for provider, status in
+                        storage.data_key_statuses(
+                            db, member["id"]).items()},
                     "encryption_enabled": config.encryption_configured,
                     "oidc_enabled": config.oidc_configured,
                     # Deep availability is distinct from the account
@@ -566,6 +580,46 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         with storage.transaction() as db:
             member = owner(db, request, principal, data_rights=True)
             storage.delete_byok_key(db, member["id"])
+
+    # --- Data BYOK (FRED/OpenDART user keys) -----------------------
+    def _data_keys_payload(db, member_id):
+        return {"enabled": config.data_byok_enabled,
+                "encryption_enabled": config.encryption_configured,
+                "operator": {"fred": config.fred_configured,
+                             "dart": config.dart_configured},
+                "keys": storage.data_key_statuses(db, member_id)}
+
+    @app.get(PREFIX + "/data-keys")
+    def data_keys_status(request: Request,
+                         principal: Identity = Depends(identity)):
+        with storage.transaction(read_only=True) as db:
+            member = owner(db, request, principal)
+            return _data_keys_payload(db, member["id"])
+
+    @app.put(PREFIX + "/data-keys/{provider}")
+    def data_key_set(provider: Literal["fred", "dart"],
+                     body: DataKeyInput, request: Request,
+                     principal: Identity = Depends(identity)):
+        if not config.data_byok_enabled:
+            raise Rejected(403, "data_byok_unavailable")
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            rate_check("data-key", principal, member["id"],
+                       EXPORT_LIMITS)
+            storage.set_data_key(
+                db, member["id"], provider, body.api_key)
+            return _data_keys_payload(db, member["id"])
+
+    @app.delete(PREFIX + "/data-keys/{provider}", status_code=204)
+    def data_key_delete(provider: Literal["fred", "dart"],
+                        request: Request,
+                        principal: Identity = Depends(identity)):
+        # Deletion stays available even if data BYOK was switched
+        # off, and in a data-rights session: turning the feature
+        # off must not strand stored keys.
+        with storage.transaction() as db:
+            member = owner(db, request, principal, data_rights=True)
+            storage.delete_data_key(db, member["id"], provider)
 
     @app.get(PREFIX + "/portfolio")
     def read_portfolio(request: Request, principal: Identity = Depends(identity)):
@@ -734,6 +788,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             # fingerprint (a correlation handle the restore path
             # does not need): presence and timestamps only.
             byok = storage.byok_status(db, member["id"])
+            # Data keys follow the same export policy: presence
+            # and timestamps only, never the key or fingerprint.
+            data_keys = storage.data_key_statuses(db, member["id"])
             payload = {
                 "portfolio": ({"revision": portfolio["revision"],
                                "data": storage.decode_field(
@@ -745,7 +802,13 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                           "key_registered": True,
                           "created_at": byok["created_at"],
                           "updated_at": byok["updated_at"]}
-                         if byok else None)}
+                         if byok else None),
+                "data_keys": [
+                    {"provider": provider, "key_registered": True,
+                     "created_at": status["created_at"],
+                     "updated_at": status["updated_at"]}
+                    for provider, status in data_keys.items()
+                    if status]}
         payload, headers = _export_payload(payload)
         response = attachment("equity-lens-account.json", payload,
                               headers=headers)
@@ -925,6 +988,13 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                     "byok_usage": byok_buckets[row["id"]],
                     "byok_present": storage.byok_status(
                         db, row["id"]) is not None,
+                    # Presence only, as with BYOK: never a data
+                    # key or its fingerprint in the admin view.
+                    "data_keys_present": {
+                        provider: status is not None
+                        for provider, status in
+                        storage.data_key_statuses(
+                            db, row["id"]).items()},
                     "quota": {
                         "effective": limits,
                         "overrides": {field: row[field] for field in (
@@ -1068,6 +1138,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                     "inventory": storage.encryption_inventory(db),
                 },
                 "byok_enabled": config.byok_enabled,
+                "data_byok_enabled": config.data_byok_enabled,
                 "oidc_enabled": config.oidc_configured,
                 "alert_webhook_configured": alerts.enabled,
             }
@@ -1110,6 +1181,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                     "sec": config.sec_configured,
                     "dart": config.dart_configured,
                     "dart_daily_limit": config.dart_daily_limit,
+                    "fred": config.fred_configured,
+                    "data_byok": config.data_byok_enabled,
                     "price": config.price_configured,
                     "price_providers": sorted(config.price_providers),
                 },

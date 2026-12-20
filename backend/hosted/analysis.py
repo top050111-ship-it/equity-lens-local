@@ -601,19 +601,41 @@ def _deadline_partial_result(snapshot, portfolio, macro, reason):
     return result
 
 
+def _supported_kwargs(func, kwargs):
+    """Only the kwargs ``func`` declares (all of them on **kwargs).
+
+    Signature inspection, never a blanket TypeError retry: a
+    TypeError raised *inside* collection must surface as itself,
+    not trigger a second collection that silently drops
+    ``data_keys`` and re-collects on the operator path.
+    """
+    from inspect import Parameter, signature
+    try:
+        parameters = signature(func).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(parameter.kind is Parameter.VAR_KEYWORD
+           for parameter in parameters.values()):
+        return dict(kwargs)
+    return {name: value for name, value in kwargs.items()
+            if name in parameters}
+
+
 def deep_report(snapshot, base, market, call, deadline=None,
-                now_fn=time.time):
+                now_fn=time.time, data_keys=None,
+                data_key_failures=()):
     at = base["report_at"]
     collection_deadline = (None if deadline is None else
                            deadline - COLLECTION_RESERVE_SECONDS)
-    try:
-        portfolio, macro = market.research_bundles(
-            snapshot["positions"], at, deadline=collection_deadline)
-    except TypeError:
-        # A market double without the deadline parameter: collection
-        # is then bounded only by the model/finish reserves below.
-        portfolio, macro = market.research_bundles(
-            snapshot["positions"], at)
+    # A market double without the newer parameters simply does
+    # not receive them; the real markets declare all three, so
+    # data_keys always reach collection exactly once.
+    portfolio, macro = market.research_bundles(
+        snapshot["positions"], at,
+        **_supported_kwargs(market.research_bundles, {
+            "deadline": collection_deadline,
+            "data_keys": data_keys,
+            "data_key_failures": data_key_failures}))
     model = HostedResearchModel(call)
     positions = {row["symbol"]: row for row in snapshot["positions"]}
     price_deadline = (None if deadline is None else
@@ -621,16 +643,12 @@ def deep_report(snapshot, base, market, call, deadline=None,
 
     def daily(symbol, *, yahoo_symbol):
         row = positions.get(symbol, {})
-        try:
-            return market.daily(
-                symbol, yahoo_symbol=yahoo_symbol, at=at,
-                market=row.get("market"),
-                asset_type=row.get("asset_type"),
-                deadline=price_deadline)
-        except TypeError:
-            return market.daily(symbol, yahoo_symbol=yahoo_symbol,
-                                at=at, market=row.get("market"),
-                                asset_type=row.get("asset_type"))
+        return market.daily(
+            symbol, yahoo_symbol=yahoo_symbol, at=at,
+            **_supported_kwargs(market.daily, {
+                "market": row.get("market"),
+                "asset_type": row.get("asset_type"),
+                "deadline": price_deadline}))
 
     # The legacy progress output includes tickers. The hosted worker logs only job state.
     try:
@@ -724,12 +742,28 @@ def execute(queue, job_id, lease, provider_factory=SyntheticProvider,
         if mode == "summary":
             queue.finish(job_id, lease, "completed", summarize(base, call))
         else:
+            effective_market = market or SyntheticMarket()
+            # Data BYOK keys are decrypted only for deep
+            # collection, only for this job's owner (jobs.data_keys
+            # enforces the lease and the feature gate) -- and
+            # never for the synthetic market, which cannot use
+            # them: local mode must not decrypt a live credential
+            # just to discard it.
+            data_keys_fn = getattr(queue, "data_keys", None)
+            if data_keys_fn and not getattr(
+                    effective_market, "synthetic", False):
+                data_keys, data_key_failures = data_keys_fn(
+                    job_id, lease)
+            else:
+                data_keys, data_key_failures = None, ()
             # Each job collects and analyses independently: the
             # shared cache holds public originals only, and a deep
             # result is never reused across accounts.
             status, packet = deep_report(
-                snapshot, base, market or SyntheticMarket(), call,
-                deadline=deadline, now_fn=now_fn)
+                snapshot, base, effective_market, call,
+                deadline=deadline, now_fn=now_fn,
+                data_keys=data_keys,
+                data_key_failures=data_key_failures)
             queue.finish(job_id, lease, status, packet, "stage_incomplete" if status != "completed" else None)
     except BillingUncertain:
         # in_flight stays set, so finish() marks the ledger

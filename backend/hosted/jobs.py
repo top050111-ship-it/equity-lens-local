@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 from sqlalchemy import delete, func, insert, select, update
 
 from .settings import DEEP_SYMBOLS, POLICIES
-from .store import ACCOUNTS, CONTROL, INVITES, JOBS, REPORTS, SESSIONS, USAGE, Rejected, Store, epoch, new_id
+from .store import (ACCOUNTS, CONTROL, DATA_PROVIDERS, INVITES, JOBS,
+                    REPORTS, SESSIONS, USAGE, Rejected, Store, epoch,
+                    new_id)
 
 ACTIVE = ("queued", "running")
 MAX_QUEUE_AGE = 3600
@@ -504,6 +506,33 @@ class Queue:
             if key is None:
                 raise StopWork("byok_key_required")
             return funding, key
+
+    def data_keys(self, job_id, lease):
+        """({provider: plaintext key}, failed_providers) for a job.
+
+        Data BYOK keys are decrypted only here, only for the job
+        owner's deep collection holding a live lease, and only
+        into worker memory. With data BYOK disabled nothing is
+        decrypted or used, however many keys are stored. A key
+        that cannot be decrypted is reported by provider name so
+        collection can name the gap and fall back to the operator
+        path; the key material itself never enters a reason.
+        """
+        if not self.settings.data_byok_enabled:
+            return {}, ()
+        keys, failed = {}, []
+        with self.store.transaction(read_only=True) as connection:
+            job = self._leased(connection, job_id, lease)
+            for provider in DATA_PROVIDERS:
+                try:
+                    key = self.store.data_key(
+                        connection, job["owner_id"], provider)
+                except Rejected:
+                    failed.append(provider)
+                    continue
+                if key:
+                    keys[provider] = key
+        return keys, tuple(failed)
 
     def lease_until(self, job_id, lease):
         with self.store.transaction(read_only=True) as connection:

@@ -60,7 +60,7 @@ def main():
         if not args.confirm_plaintext_rollback:
             raise SystemExit(
                 "refusing: pass --confirm-plaintext-rollback "
-                "(content returns to plaintext, BYOK keys deleted)")
+                "(content returns to plaintext, BYOK and data keys deleted)")
         with store.transaction() as db:
             print(store.decrypt_all(db))
     elif args.command == "cleanup":

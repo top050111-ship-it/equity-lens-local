@@ -400,7 +400,7 @@ test("stage 1.5 admin remote user management is wired", () => {
                         "계보 로그아웃", "계보 차단", "쿼터 저장",
                         "강제 로그아웃", "계정 차단", "차단 해제",
                         "reason_code"]) {
-    assert.match(admin, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), marker);
+    assert.match(admin, new RegExp(marker.replace(/[{}]/g, "\\$&")), marker);
   }
   // Period filter + usage sorting controls exist.
   for (const marker of ["오늘", "이번 달", "전체", "비용 순", "토큰 순"]) {
@@ -439,6 +439,21 @@ test("stage 4 sessions, BYOK, observability and OIDC are wired", () => {
   assert.ok(client.includes("funding_conflict"));
   assert.ok(client.includes("byok_key_required"));
   assert.ok(client.includes("data_unavailable"));
+  // Data BYOK: FRED/OpenDART key inputs are write-only server
+  // registration, never browser storage or a mock vault.
+  const connections = read("connections.tsx");
+  for (const marker of ["/data-keys", "FRED 거시 지표", "OpenDART 공시",
+                        "개인 키 설정됨", "키 삭제",
+                        "type=\"password\""]) {
+    assert.ok(connections.includes(marker), marker);
+  }
+  assert.ok(!connections.includes("localStorage"),
+            "data key in browser storage");
+  assert.ok(!connections.includes("mock-fred"),
+            "mock FRED vault still wired");
+  assert.ok(client.includes("data_byok_unavailable"));
+  assert.ok(admin.includes("data_keys_present"));
+  assert.ok(admin.includes("data_key_set"));
   // OIDC PKCE authorize URL + state-checked callback parsing.
   const url = new URL(authorizeUrl(
     {issuer: "https://idp.example.test", clientId: "client-1",

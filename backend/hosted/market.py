@@ -22,7 +22,8 @@ class MarketData:
               asset_type=None, deadline=None):
         return {"status": "missing", "reason": "활성화된 가격 이력 공급처 없음"}
 
-    def research_bundles(self, positions, at, deadline=None):
+    def research_bundles(self, positions, at, deadline=None,
+                         data_keys=None, data_key_failures=()):
         warning = "공식 공시 수집이 활성화되지 않았습니다."
         return ({"sources": [], "warnings": [warning], "dossiers": {}},
                 {"sources": [], "warnings": [warning]})
@@ -61,7 +62,10 @@ class SyntheticMarket(MarketData):
                  if (anchor - timedelta(days=i)).weekday() < 5]
         return self.history(dates, 2, FIXTURES[symbol][1])
 
-    def research_bundles(self, positions, at, deadline=None):
+    def research_bundles(self, positions, at, deadline=None,
+                         data_keys=None, data_key_failures=()):
+        # Synthetic fixtures never touch a data key, registered
+        # or not: local mode must stay incapable of live calls.
         rows = [row for row in positions if FIXTURES.get(row["symbol"]) == (row["market"], row["currency"])]
         sources, dossiers = [], {}
         for row in rows:
@@ -79,11 +83,13 @@ class SyntheticMarket(MarketData):
 
 
 # --- Stage 3 real-data market -------------------------------------------
-# Official filings (SEC/DART) and daily prices are collected through
-# the shared cache/global spacing layer in hosted.public_data.
-# Every source is default-disabled in settings; a disabled or
-# failing source produces an explicit partial reason, never
-# synthetic data dressed as real. Macro (FRED/news) and fund
+# Official filings (SEC/DART), FRED macro series and daily prices
+# are collected through the shared cache/global spacing layer in
+# hosted.public_data. Every source is default-disabled in
+# settings; a disabled or failing source produces an explicit
+# partial reason, never synthetic data dressed as real. FRED and
+# DART prefer the job owner's own registered key (data BYOK) over
+# the operator key when data BYOK is enabled. News and fund
 # product documents are not connected in hosted mode yet, so deep
 # reports state that gap and finish partial until they are.
 
@@ -114,12 +120,23 @@ from price_history_sources import (BROWSER_HEADERS, NASDAQ, NASDAQ_HEADERS,
                                    naver_kr_url, naver_us_url, parse_nasdaq,
                                    parse_naver_kr, parse_naver_us)
 
-from .public_data import FeedUnavailable, OfficialCacheAdapter
+from collectors import fred_evidence
+from official_sources import OfficialError as _OfficialError
+from .public_data import (FRED_SERIES, FeedUnavailable,
+                          OfficialCacheAdapter)
 
 _CODE_REASONS = {
     "sec_disabled": "SEC 수집이 활성화되지 않음",
-    "dart_disabled": "DART 운영자 키가 활성화되지 않음",
+    "dart_disabled": "DART 키가 활성화되지 않음",
     "dart_daily_limit": "DART 일일 요청 한도 소진",
+    "dart_user_key_invalid": "등록한 개인 DART 키가 거부됨(키 확인 필요)",
+    "fred_disabled": "FRED 키가 활성화되지 않음",
+    "fred_user_key_invalid": "등록한 개인 FRED 키가 거부됐을 수 있음(키 확인 필요)",
+    "data_key_unverified_cache": "개인 키 미검증(공유 캐시 재사용)",
+    "shared_cache_without_key": "키 없이 공유 캐시 공개 원본 재사용",
+    "data_key_unavailable": "등록된 개인 키 복호화 불가",
+    "fred_rate_limit": "FRED 요청 간격 제한",
+    "fred_deadline": "작업 수집 마감으로 FRED 수집 중단",
     "sec_rate_limit": "SEC 요청 간격 제한",
     "dart_rate_limit": "DART 요청 간격 제한",
     "source_not_connected": "호스팅에 연결되지 않은 출처",
@@ -188,8 +205,77 @@ class RealMarket(MarketData):
         self.cache = cache
         self.now_fn = now_fn
 
+    # -- FRED macro -----------------------------------------------------
+    def _fred_macro(self, adapter, at):
+        """FRED indicator sources, or an honest partial warning.
+
+        The effective key (the owner's own first, else the
+        operator's) is resolved by the adapter. With no key at
+        all the adapter is cache-only: a series another account
+        already fetched is reused from the shared public cache
+        (disclosed in terms section 9) and a cache miss is the
+        named ``fred_disabled`` gap, never a live request and
+        never synthetic macro data. A rejected user key fails
+        its series as partial and is never masked by silently
+        retrying on the operator key; a user key served only
+        from cache is named unverified by the caller.
+        """
+        key, _user = adapter.effective_key("fred")
+        sources, warnings = [], []
+        for series_id in FRED_SERIES:
+            params = {"series_id": series_id, "api_key": key or "",
+                      "file_type": "json"}
+            try:
+                metadata = adapter.get(
+                    "https://api.stlouisfed.org/fred/series",
+                    provider="FRED", params=params, ttl=86400)
+                observations = adapter.get(
+                    "https://api.stlouisfed.org/fred/series/"
+                    "observations",
+                    provider="FRED",
+                    params={**params, "sort_order": "desc",
+                            "limit": 40},
+                    ttl=3600)
+                sources.append(fred_evidence(
+                    series_id, metadata["seriess"][0],
+                    observations["observations"]))
+            except _OfficialError as exc:
+                warnings.append(
+                    f"FRED {series_id}: 수집 실패 [{exc.code}]")
+                if exc.code == "fred_user_key_invalid":
+                    # A rejected key will reject every series;
+                    # stop instead of spending nine live requests
+                    # (and nine identical warnings) proving it.
+                    break
+            except (ValueError, KeyError, IndexError, TypeError):
+                warnings.append(
+                    f"FRED {series_id}: 수집 실패 "
+                    "[fred_invalid_response]")
+        if not key and not sources:
+            # Nothing warm in cache either: one named gap with
+            # the registration hint, not nine identical misses.
+            hint = (" 데이터 연결 탭에서 개인 FRED 키를 등록하면 "
+                    "그 키로 수집합니다."
+                    if self.settings.data_byok_enabled else "")
+            return {"sources": [],
+                    "warnings": ["FRED 키가 활성화되지 않아 거시 "
+                                 "지표를 수집하지 못했습니다 "
+                                 "[fred_disabled]." + hint],
+                    "collected_at": at,
+                    "coverage": "FRED 거시 수집 미활성화"}
+        if not key:
+            warnings.append(
+                "개인·운영자 FRED 키가 없어 공유 캐시에 있던 공개 "
+                "원본만 재사용했습니다 [shared_cache_without_key].")
+        return {"sources": sources,
+                "warnings": _explain(warnings),
+                "collected_at": at,
+                "coverage": "FRED 공식 거시 시계열 최신 관측; "
+                            "누락은 시리즈별 표시"}
+
     # -- official filings ---------------------------------------------
-    def research_bundles(self, positions, at, deadline=None):
+    def research_bundles(self, positions, at, deadline=None,
+                         data_keys=None, data_key_failures=()):
         # Deadline-aware collection: live requests must finish by
         # ``deadline`` (the job's collection budget, leaving model/
         # render/finish reserve in analysis.execute). Cache hits
@@ -197,8 +283,17 @@ class RealMarket(MarketData):
         # the deadline; live misses fail fast with a deadline code
         # and the packet is partial with the reason named.
         adapter = OfficialCacheAdapter(
-            self.cache, self.settings, deadline=deadline)
+            self.cache, self.settings, deadline=deadline,
+            data_keys=data_keys)
         sources, warnings, dossiers = [], [], {}
+        for provider in data_key_failures:
+            # A registered key that cannot be decrypted is treated
+            # as absent (operator path or honest partial below),
+            # but the substitution is named, never silent.
+            warnings.append(
+                f"등록된 개인 {provider.upper()} 키를 복호화할 수 "
+                "없어 그 키로 수집하지 못했습니다 "
+                "[data_key_unavailable].")
         for row in positions:
             symbol = row["symbol"]
             asset_type = ("fund" if symbol in FUNDS
@@ -210,18 +305,34 @@ class RealMarket(MarketData):
                     symbol + ": ETF/펀드 공식 상품문서 수집이 호스팅에 "
                     "연결되지 않아 기업 재무비율을 적용하지 않습니다.")
             elif row["market"] in ("KOSPI", "KOSDAQ"):
-                if not self.settings.dart_configured:
+                dart_key, _user = adapter.effective_key("dart")
+                try:
+                    # No key: cache-only reuse of an already
+                    # cached public original (terms section 9);
+                    # a miss surfaces as dart_disabled below.
+                    out = DART(adapter, api_key=dart_key or "",
+                               cache_only=not dart_key
+                               ).collect(symbol, {})
+                except Exception as exc:
                     out["warnings"].append(
-                        symbol + ": DART 운영자 키가 활성화되지 않아 "
-                        "공식 공시를 수집하지 못했습니다 [dart_disabled].")
-                else:
-                    try:
-                        out = DART(adapter,
-                                   api_key=self.settings.dart_api_key
-                                   ).collect(symbol, {})
-                    except Exception as exc:
+                        symbol + " 공식자료: " + safe_error(exc))
+                if not dart_key:
+                    if out["records"] or out["sources"]:
                         out["warnings"].append(
-                            symbol + " 공식자료: " + safe_error(exc))
+                            symbol + ": 개인·운영자 DART 키가 없어 "
+                            "공유 캐시에 있던 공개 원본만 "
+                            "재사용했습니다 "
+                            "[shared_cache_without_key].")
+                    elif any("dart_disabled" in warning
+                             for warning in out["warnings"]):
+                        hint = (" 데이터 연결 탭에서 개인 DART 키를 "
+                                "등록하면 그 키로 수집합니다."
+                                if self.settings.data_byok_enabled
+                                else "")
+                        out["warnings"].append(
+                            symbol + ": DART 운영자 키가 활성화되지 "
+                            "않아 공식 공시를 수집하지 못했습니다 "
+                            "[dart_disabled]." + hint)
             elif row["market"] in ("NASDAQ", "NYSE", "AMEX"):
                 if not self.settings.sec_configured:
                     out["warnings"].append(
@@ -274,14 +385,31 @@ class RealMarket(MarketData):
             "coverage": "SEC·DART 공시 재무/본문 발췌와 코드 계산; "
                         "누락은 종목별 표시",
         }
-        macro = {
-            "sources": [],
-            "warnings": ["거시 출처(FRED·뉴스)가 호스팅에 연결되지 "
-                         "않아 거시 분석과 기업·거시 연결을 수행하지 "
-                         "못했습니다."],
-            "collected_at": at,
-            "coverage": "호스팅 거시 수집 미연결",
-        }
+        macro = self._fred_macro(adapter, at)
+        # A registered key served only from the shared cache was
+        # never exercised: name it unverified so a dead key does
+        # not look healthy behind warm cache hits. A key already
+        # named rejected needs no second warning.
+        for provider in adapter.unverified_user_keys():
+            label = provider.upper()
+            target = macro if provider == "fred" else portfolio
+            if any(provider + "_user_key_invalid" in warning
+                   for warning in target["warnings"]):
+                continue
+            target["warnings"] = list(dict.fromkeys(
+                target["warnings"] + [
+                    f"등록한 개인 {label} 키는 이번 수집에서 공유 "
+                    "캐시 원본만 재사용해 검증되지 않았습니다. "
+                    "키가 만료·거부 상태여도 이 보고서만으로는 "
+                    "알 수 없으니 키 상태를 확인하세요 "
+                    "[data_key_unverified_cache]."]))
+        # News is still not connected in hosted mode: say so even
+        # when FRED succeeded, so the macro stage never looks
+        # complete on indicators alone.
+        macro["warnings"] = list(dict.fromkeys(
+            macro["warnings"] + [
+                "뉴스 출처가 호스팅에 연결되지 않아 뉴스 기반 "
+                "거시 맥락은 수행하지 못했습니다."]))
         return portfolio, macro
 
     # -- daily prices ---------------------------------------------------
@@ -647,6 +775,7 @@ def market_for(settings, store):
         return SyntheticMarket()
     if settings.environment == "staging" and not (
             settings.sec_configured or settings.dart_configured
+            or settings.fred_configured or settings.data_byok_enabled
             or settings.price_configured):
         return SyntheticMarket()
     return RealMarket(settings, SharedPublicCache(store))

@@ -39,6 +39,7 @@ const errors: Record<string, string> = {
   provider_budget_breach: "예산 상한 초과로 해당 비용 부담의 분석이 잠시 중단됐습니다. 잠시 후 다시 시도하세요.",
   byok_key_deleted: "개인 API 키가 삭제되어 작업이 취소됐습니다.",
   byok_unavailable: "현재 개인 API 키(BYOK) 사용이 켜져 있지 않습니다.",
+  data_byok_unavailable: "현재 개인 데이터 키 등록이 켜져 있지 않습니다.",
   byok_key_required: "등록된 개인 API 키가 없습니다. 계정 설정에서 키를 먼저 등록하세요.",
   data_unavailable: "저장 데이터를 현재 읽을 수 없습니다. 운영자에게 문의하세요.",
   // Job cancellation/failure reasons (reasonLabel): every code the
