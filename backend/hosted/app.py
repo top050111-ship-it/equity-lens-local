@@ -1,0 +1,377 @@
+"""Hosted API. Every private route validates a Sites assertion and an app session."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from typing import Literal
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+import jwt
+from pydantic import Field
+from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy.exc import SQLAlchemyError
+
+from .identity import Identity, digest, verify_assertion
+from .jobs import Queue, show_job
+from .market import MarketData, SyntheticMarket
+from .portfolio import Portfolio, StrictModel, basic_report, render_report
+from .settings import DEEP_SYMBOLS, POLICIES, SESSION_TTL, Settings, email_address
+from .store import ACCOUNTS, CONTROL, INVITES, JOBS, PORTFOLIOS, REPORTS, USAGE, Rejected, Store, epoch, new_id
+
+PREFIX = "/api/hosted"
+MAX_BODY = 65_536
+MAX_REPORTS = 100
+
+
+class LimitedBody:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["method"] in {"GET", "HEAD", "OPTIONS"}:
+            return await self.app(scope, receive, send)
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            chunk = message.get("body", b"")
+            if len(body) + len(chunk) > MAX_BODY:
+                return await JSONResponse({"error": "request_too_large"}, 413,
+                                          headers={"Cache-Control": "no-store"})(scope, receive, send)
+            body.extend(chunk)
+            if not message.get("more_body"):
+                break
+        pending = True
+
+        async def replay():
+            nonlocal pending
+            if pending:
+                pending = False
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        return await self.app(scope, replay, send)
+
+
+class SessionInput(StrictModel):
+    code: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class InviteInput(StrictModel):
+    email: str = Field(max_length=254)
+
+
+class SavePortfolio(StrictModel):
+    expected_revision: UUID | None
+    data: Portfolio
+
+
+class CreateReport(StrictModel):
+    revision: UUID
+
+
+class StartJob(StrictModel):
+    kind: Literal["summary", "deep"]
+    report_id: UUID
+    intent: UUID
+
+
+class Toggle(StrictModel):
+    enabled: bool = Field(strict=True)
+
+
+def public_report(row):
+    return {key: row[key] for key in ("id", "revision", "created_at", "snapshot", "basic", "summary", "deep")}
+
+
+def attachment(filename, value, media_type="application/json"):
+    content = json.dumps(value, ensure_ascii=False, allow_nan=False) if media_type == "application/json" else value
+    return Response(content, media_type=media_type,
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+def create_app(settings: Settings | None = None, store: Store | None = None):
+    config = settings or Settings.from_env()
+    storage = store or Store(config)
+    queue = Queue(storage)
+    market = SyntheticMarket() if config.environment in {"local", "staging"} else MarketData()
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(LimitedBody)
+    app.state.storage = storage
+
+    @app.middleware("http")
+    async def boundary(request, call_next):
+        origin = request.headers.get("origin")
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and origin and origin != config.issuer:
+            response = JSONResponse({"error": "origin_denied"}, 403)
+        else:
+            try:
+                response = await call_next(request)
+            except SQLAlchemyError:
+                response = JSONResponse({"error": "service_unavailable"}, 503)
+        response.headers.update({"Cache-Control": "no-store, private", "Referrer-Policy": "no-referrer",
+                                 "X-Content-Type-Options": "nosniff"})
+        return response
+
+    @app.exception_handler(Rejected)
+    async def rejected(_, exc):
+        return JSONResponse({"error": exc.code}, exc.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(_, exc):
+        issues = [{"field": ".".join(str(part) for part in issue["loc"]), "type": issue["type"]}
+                  for issue in exc.errors()[:10]]
+        return JSONResponse({"error": "invalid_input", "issues": issues}, 422)
+
+    def identity(request: Request) -> Identity:
+        try:
+            if request.url.query:
+                raise ValueError("query strings are not supported")
+            return verify_assertion(request.headers.get("authorization"), request.method, request.url.path, config)
+        except (jwt.InvalidTokenError, ValueError, TypeError, AttributeError):
+            raise Rejected(401, "sign_in_required") from None
+
+    def cookie(request: Request):
+        return request.cookies.get(config.cookie_name)
+
+    def owner(connection, request, principal, *, admin=False):
+        return storage.require(connection, principal, cookie(request), admin=admin)
+
+    @app.get("/health")
+    def health():
+        storage.ready()
+        return {"ok": True}
+
+    @app.get(PREFIX + "/session")
+    def profile(request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = storage.account(db, principal)
+            if member is not None and not member["active"]:
+                raise Rejected(403, "permission_required")
+            try:
+                member = owner(db, request, principal)
+            except Rejected:
+                return {"state": "login" if member or principal.email in config.admin_emails else "invitation"}
+            allowance = queue.allowance(db, member["id"])
+            return {"state": "authenticated", "account_id": member["id"], "role": member["role"],
+                    "email": member["email"], "synthetic": market.synthetic, "deep_allowed": member["deep_allowed"],
+                    "ai_enabled": allowance["enabled"], "quota": {key: allowance[key] for key in ("day_jobs", "month_jobs")},
+                    "analysis_limits": {"deep_symbols": DEEP_SYMBOLS, "summary_calls": POLICIES["summary"].calls,
+                                        "deep_calls": POLICIES["deep"].calls}}
+
+    @app.post(PREFIX + "/session", status_code=204)
+    def sign_in(body: SessionInput, response: Response, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            sid = storage.start_session(db, principal, body.code)
+        response.set_cookie(config.cookie_name, sid, max_age=SESSION_TTL, httponly=True,
+                            secure=config.environment != "local", samesite="lax", path="/")
+
+    @app.delete(PREFIX + "/session", status_code=204)
+    def sign_out(request: Request, response: Response, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            try:
+                owner(db, request, principal)
+            except Rejected:
+                pass
+            else:
+                storage.logout(db, cookie(request))
+        response.delete_cookie(config.cookie_name, path="/", secure=config.environment != "local", httponly=True)
+
+    @app.get(PREFIX + "/portfolio")
+    def read_portfolio(request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            row = db.execute(select(PORTFOLIOS.c.revision, PORTFOLIOS.c.data).where(
+                PORTFOLIOS.c.owner_id == member["id"])).mappings().one_or_none()
+            return dict(row) if row else None
+
+    @app.put(PREFIX + "/portfolio")
+    def save_portfolio(body: SavePortfolio, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            revision = str(body.expected_revision) if body.expected_revision else None
+            return storage.replace_portfolio(db, member["id"], revision, body.data.model_dump(mode="json", exclude_none=True))
+
+    @app.delete(PREFIX + "/portfolio/{revision}", status_code=204)
+    def delete_portfolio(revision: UUID, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            if not db.execute(delete(PORTFOLIOS).where(PORTFOLIOS.c.owner_id == member["id"],
+                                                       PORTFOLIOS.c.revision == str(revision))).rowcount:
+                raise Rejected(404, "not_found")
+
+    @app.post(PREFIX + "/reports", status_code=201)
+    def create_report(body: CreateReport, request: Request, principal: Identity = Depends(identity)):
+        revision = str(body.revision)
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            existing = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"],
+                                  REPORTS.c.revision == revision)).mappings().one_or_none()
+            if existing:
+                return public_report(existing)
+            row = db.execute(select(PORTFOLIOS.c.data).where(PORTFOLIOS.c.owner_id == member["id"],
+                                                               PORTFOLIOS.c.revision == revision)).scalar_one_or_none()
+            if row is None:
+                raise Rejected(409, "portfolio_changed")
+        snapshot = Portfolio.model_validate(row).freeze()
+        at = datetime.now(timezone.utc).isoformat()
+        basic = basic_report(snapshot, market, at)
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            existing = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"],
+                                  REPORTS.c.revision == revision)).mappings().one_or_none()
+            if existing:
+                return public_report(existing)
+            if db.scalar(select(func.count()).select_from(REPORTS).where(REPORTS.c.owner_id == member["id"])) >= MAX_REPORTS:
+                raise Rejected(409, "report_limit")
+            packet = dict(id=new_id(), owner_id=member["id"], created_at=epoch(), revision=revision, snapshot=snapshot,
+                          basic=basic, summary=None, deep=None)
+            db.execute(insert(REPORTS).values(**packet))
+            return public_report(packet)
+
+    @app.get(PREFIX + "/reports")
+    def list_reports(request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            rows = db.execute(select(REPORTS.c.id, REPORTS.c.created_at, REPORTS.c.basic).where(
+                REPORTS.c.owner_id == member["id"]).order_by(REPORTS.c.created_at.desc(), REPORTS.c.id)).mappings()
+            return [{"id": row["id"], "created_at": row["created_at"], "as_of": row["basic"]["as_of"],
+                     "position_count": row["basic"]["position_count"]} for row in rows]
+
+    @app.get(PREFIX + "/reports/{report_id}")
+    def read_report(report_id: UUID, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            return public_report(storage.owned(db, REPORTS, member["id"], str(report_id)))
+
+    @app.get(PREFIX + "/reports/{report_id}/export/{fmt}")
+    def download_report(report_id: UUID, fmt: Literal["md", "json"], request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            report = public_report(storage.owned(db, REPORTS, member["id"], str(report_id)))
+        filename = f"equity-lens-{report_id}.{fmt}"
+        return attachment(filename, render_report(report), "text/markdown") if fmt == "md" else attachment(filename, report)
+
+    @app.delete(PREFIX + "/reports/{report_id}", status_code=204)
+    def delete_report(report_id: UUID, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            report = storage.owned(db, REPORTS, member["id"], str(report_id))
+            storage.cancel_jobs(db, JOBS.c.report_id == report["id"], "report_deleted")
+            db.execute(delete(REPORTS).where(REPORTS.c.id == report["id"], REPORTS.c.owner_id == member["id"]))
+
+    @app.post(PREFIX + "/jobs", status_code=202)
+    def start_job(body: StartJob, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            report = storage.owned(db, REPORTS, member["id"], str(body.report_id))
+            return queue.enqueue(db, member, digest(cookie(request)), report, body.kind, str(body.intent))
+
+    @app.get(PREFIX + "/jobs")
+    def list_jobs(request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            rows = db.execute(select(JOBS).where(JOBS.c.owner_id == member["id"], JOBS.c.report_id.is_not(None))
+                              .order_by(JOBS.c.created_at.desc(), JOBS.c.id.desc()).limit(100)).mappings()
+            return [show_job(row) for row in rows]
+
+    @app.get(PREFIX + "/jobs/{job_id}")
+    def job_status(job_id: UUID, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            return show_job(storage.owned(db, JOBS, member["id"], str(job_id)))
+
+    @app.delete(PREFIX + "/jobs/{job_id}", status_code=204)
+    def cancel_job(job_id: UUID, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            job = storage.owned(db, JOBS, member["id"], str(job_id))
+            storage.cancel_jobs(db, JOBS.c.id == job["id"], "user_cancelled")
+
+    @app.get(PREFIX + "/account/export")
+    def export_account(request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            owned_reports = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"])).mappings()
+            reports = [public_report(row) for row in owned_reports]
+            owned_jobs = db.execute(select(JOBS).where(JOBS.c.owner_id == member["id"])).mappings()
+            jobs = [show_job(row) for row in owned_jobs]
+            portfolio = db.execute(select(PORTFOLIOS.c.revision, PORTFOLIOS.c.data).where(
+                PORTFOLIOS.c.owner_id == member["id"])).mappings().one_or_none()
+            return attachment("equity-lens-account.json", {"portfolio": dict(portfolio) if portfolio else None,
+                                                          "reports": reports, "jobs": jobs})
+
+    @app.delete(PREFIX + "/account", status_code=204)
+    def remove_account(request: Request, response: Response, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            storage.delete_account(db, owner(db, request, principal))
+        response.delete_cookie(config.cookie_name, path="/", secure=config.environment != "local", httponly=True)
+
+    @app.get(PREFIX + "/admin")
+    def admin_status(request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            owner(db, request, principal, admin=True)
+            members = db.execute(select(ACCOUNTS.c.id, ACCOUNTS.c.email, ACCOUNTS.c.active, ACCOUNTS.c.deep_allowed)
+                                 .where(ACCOUNTS.c.role == "member").order_by(ACCOUNTS.c.email)).mappings()
+            invites = db.execute(select(INVITES.c.id, INVITES.c.email, INVITES.c.expires_at, INVITES.c.accepted_by,
+                INVITES.c.revoked).where(INVITES.c.expires_at > epoch()).order_by(INVITES.c.expires_at.desc())).mappings()
+            usage = db.execute(select(USAGE.c.kind, func.count().label("jobs"),
+                func.sum(USAGE.c.spent).label("spent_micro_usd"), func.sum(USAGE.c.held).label("held_micro_usd"))
+                .where(USAGE.c.month == datetime.now(timezone.utc).date().isoformat()[:7]).group_by(USAGE.c.kind)).mappings()
+            statuses = db.execute(select(JOBS.c.status, func.count()).group_by(JOBS.c.status))
+            return {"members": [dict(row) for row in members], "invites": [dict(row) for row in invites],
+                    "usage": [dict(row) for row in usage], "ai_enabled": queue.allowance(db, None)["enabled"],
+                    "provider": config.provider,
+                    "queue": {status: count for status, count in statuses}}
+
+    @app.post(PREFIX + "/admin/invites", status_code=201)
+    def invite_member(body: InviteInput, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            owner(db, request, principal, admin=True)
+            try:
+                address = email_address(body.email)
+            except ValueError:
+                raise Rejected(422, "invalid_input") from None
+            if (config.environment == "local" and not address.endswith("@example.test")
+                    or address in config.admin_emails
+                    or db.scalar(select(ACCOUNTS.c.id).where(ACCOUNTS.c.email == address))):
+                raise Rejected(422, "invitation_invalid")
+            return storage.create_invite(db, address)
+
+    @app.delete(PREFIX + "/admin/invites/{invite_id}", status_code=204)
+    def revoke_invite(invite_id: UUID, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            owner(db, request, principal, admin=True)
+            storage.revoke_invite(db, str(invite_id))
+
+    @app.put(PREFIX + "/admin/members/{account_id}/deep", status_code=204)
+    def deep_access(account_id: UUID, body: Toggle, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            owner(db, request, principal, admin=True)
+            if not db.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == str(account_id),
+                ACCOUNTS.c.role == "member", ACCOUNTS.c.active).values(deep_allowed=body.enabled)).rowcount:
+                raise Rejected(404, "not_found")
+            if not body.enabled:
+                storage.cancel_jobs(db, (JOBS.c.owner_id == str(account_id)) & (JOBS.c.kind == "deep"), "permission_revoked")
+
+    @app.delete(PREFIX + "/admin/members/{account_id}", status_code=204)
+    def revoke_member(account_id: UUID, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            owner(db, request, principal, admin=True)
+            storage.revoke_member(db, str(account_id))
+
+    @app.put(PREFIX + "/admin/ai", status_code=204)
+    def switch_ai(body: Toggle, request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            owner(db, request, principal, admin=True)
+            if body.enabled and config.provider == "disabled":
+                raise Rejected(403, "analysis_unavailable")
+            db.execute(update(CONTROL).values(ai_enabled=body.enabled))
+            if not body.enabled:
+                storage.cancel_jobs(db, JOBS.c.id.is_not(None), "ai_stopped")
+
+    return app

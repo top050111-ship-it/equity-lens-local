@@ -61,6 +61,10 @@ v2.0에서는 기술적 분석 에이전트를 추가하고, 로컬·클라우�
 | Data | Toss Securities Open API · SEC · DART · FRED · 공개 시세 |
 | Outputs & Validation | Markdown · JSON · 백엔드 회귀 테스트 · 프런트엔드 데이터 계약 검사 |
 
+## 비공개 호스팅 준비
+
+합성 데이터로 검증한 Sites 연동의 [설계](docs/PRIVATE_SITES_ADR.md), [재현과 운영 준비](docs/PRIVATE_SITES_RUNBOOK.md), [검증 기록](docs/PRIVATE_SITES_VALIDATION.md)을 확인할 수 있습니다.
+
 ## 처음 실행하기
 
 저장소를 내려받거나 ZIP을 압축 해제한 뒤 `backend`와 `frontend`가 보이는 폴더에서 터미널을 열고 실행하세요. 빌드된 프런트엔드가 포함된 배포본은 별도 Node.js 빌드 없이 Python 환경으로 시작할 수 있습니다. 빌드 결과가 없는 경우 아래 프런트엔드 설치·빌드 절차를 먼저 진행하세요. 실행 안내는 macOS와 Linux 기준입니다.
