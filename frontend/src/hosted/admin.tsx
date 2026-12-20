@@ -91,10 +91,14 @@ export type InviteDraft = {email: string; code: string};
 // The invite draft (including a freshly issued one-time code, which the
 // server cannot show again) lives in the workspace so switching tabs
 // does not lose it; the workspace also guards logout/page close.
-export function Admin({refreshProfile, invite, setInvite}: {
+export function Admin({refreshProfile, invite, setInvite, inviteGuard}: {
   refreshProfile: () => Promise<void>;
   invite: InviteDraft;
   setInvite(invite: InviteDraft): void;
+  // Workspace-owned in-flight guard for invite issuance: this panel
+  // unmounts on tab switch, which would reset a local busy ref and
+  // let a second submit issue a duplicate one-time code.
+  inviteGuard: {current: boolean};
 }) {
   const [state, setState] = useState<AdminState>();
   const [error, setError] = useState("");
@@ -258,8 +262,12 @@ export function Admin({refreshProfile, invite, setInvite}: {
       <p>24시간 동안 한 번 사용할 수 있는 이메일 전용 코드입니다. Sites 보기 권한은 Site 설정에서 관리합니다.
         코드 철회는 코드만 무효화하고, 이미 가입한 계정은 계보 조치로 따로 처리합니다.</p>
       <form className="inline-form" onSubmit={e => {e.preventDefault(); void run(async () => {
-        const issued = await api<{code: string}>("/admin/invites", "POST", {email}, validInvite);
-        setInvite({email: "", code: issued.code});
+        if (inviteGuard.current) return;
+        inviteGuard.current = true;
+        try {
+          const issued = await api<{code: string}>("/admin/invites", "POST", {email}, validInvite);
+          setInvite({email: "", code: issued.code});
+        } finally {inviteGuard.current = false;}
       });}}>
         <label>초대 이메일<input type="email" value={email} onChange={e => setInvite({...invite, email: e.target.value})} required /></label>
         <button type="submit" disabled={busy}>일회용 코드 만들기</button>

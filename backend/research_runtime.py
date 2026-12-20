@@ -760,9 +760,17 @@ def collect_research(model, snapshot, config, *, on_base_report=None):
             # Intermediate save: explicitly preliminary, never complete,
             # and the comparison baseline must not advance on it.
             result['preliminary'] = True
+            # record_section_status folds preliminary into complete=False;
+            # that must not latch: restore the pre-save value so the
+            # final record below judges completeness on the finished
+            # sections, not on the intermediate save.
+            complete_before = result.get('complete')
             record_section_status(result, portfolio, macro)
-            on_base_report(result)
-            result['preliminary'] = False
+            try:
+                on_base_report(result)
+            finally:
+                result['preliminary'] = False
+                result['complete'] = complete_before
         try:
             result.update(price_sections.result())
         except Exception as exc:

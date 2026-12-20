@@ -183,6 +183,7 @@ AUDIT_EVENTS = frozenset({
     # Stage 4 self-service / BYOK. Details stay allowlisted codes;
     # a BYOK key or its fingerprint never enters the audit log.
     "session_revoked", "sessions_revoked_others",
+    "admin_role_synced",
     "byok_key_set", "byok_key_deleted",
     "alerts_dispatched",
 })
@@ -227,6 +228,7 @@ _AUDIT_DETAILS = {
     "member_deep_changed": _reasoned("enabled", "disabled"),
     "bulk_action": _reasoned("force_logout", "block"),
     "session_revoked": frozenset({"self", "current"}),
+    "admin_role_synced": frozenset({"promoted", "demoted"}),
     "sessions_revoked_others": frozenset({"others"}),
     "byok_key_set": frozenset({"set", "replaced"}),
     "byok_key_deleted": frozenset({"deleted"}),
@@ -888,6 +890,23 @@ class Store:
             # refresh the admin screen's last-login stamp for it.
             connection.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == account["id"])
                                .values(last_login_at=epoch()))
+        # Role follows the operator's admin list (env), not whatever
+        # was stored at signup: promotion/demotion takes effect at
+        # sign-in and is audited. Demotion also revokes every other
+        # live session and cancels its jobs, so a session minted
+        # while admin cannot keep acting (the new session below is
+        # a plain member session).
+        desired_role = ("admin" if identity.email in self.settings.admin_emails
+                        else "member")
+        if account["role"] != desired_role:
+            connection.execute(update(ACCOUNTS).where(
+                ACCOUNTS.c.id == account["id"]).values(role=desired_role))
+            if desired_role == "member":
+                self._revoke_sessions_and_jobs(
+                    connection, account["id"], "session_revoked")
+            self.audit(connection, None, account["id"], "admin_role_synced",
+                       "promoted" if desired_role == "admin" else "demoted")
+            account = {**account, "role": desired_role}
         # Session cap + hygiene: expired/revoked rows are pruned, and
         # beyond the per-account cap the oldest live sessions are
         # revoked (newest sign-in wins) instead of accumulating.
@@ -906,6 +925,11 @@ class Store:
         if excess:
             connection.execute(update(SESSIONS).where(
                 SESSIONS.c.digest.in_(excess)).values(revoked=True))
+            # Jobs bound to a cap-revoked session are cancelled like
+            # any other revoked session's, not left to run.
+            self.cancel_jobs(
+                connection, JOBS.c.session_digest.in_(excess),
+                "session_revoked")
         sid = secrets.token_urlsafe(32)
         # Assigned inside the serialized write gate, so sequences are
         # strictly increasing in sign-in order.
@@ -1028,6 +1052,15 @@ class Store:
 
     def set_global_caps(self, connection, day_micro_usd, month_micro_usd,
                         actor_id=None, reason=None):
+        # An override may raise the env-configured default only so
+        # far (10x): a typo'd extra zero must not silently become a
+        # hundredfold spending ceiling. Raising further means
+        # raising the env default itself, deliberately.
+        for value, default in (
+                (day_micro_usd, self.settings.global_daily_micro_usd),
+                (month_micro_usd, self.settings.global_monthly_micro_usd)):
+            if value is not None and not 0 <= value <= 10 * default:
+                raise Rejected(422, "global_cap_too_large")
         connection.execute(update(CONTROL).where(CONTROL.c.id == 1).values(
             global_day_micro_usd=day_micro_usd,
             global_month_micro_usd=month_micro_usd))

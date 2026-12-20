@@ -170,8 +170,10 @@ class QuotaInput(StrictModel):
 
 
 class GlobalCapsInput(StrictModel):
-    day_micro_usd: int | None = Field(default=None, ge=0, le=10_000_000_000, strict=True)
-    month_micro_usd: int | None = Field(default=None, ge=0, le=100_000_000_000, strict=True)
+    # Outer bound only (10x the largest env default settings accept);
+    # Store.set_global_caps enforces 10x the actual env default.
+    day_micro_usd: int | None = Field(default=None, ge=0, le=1_000_000_000, strict=True)
+    month_micro_usd: int | None = Field(default=None, ge=0, le=1_000_000_000, strict=True)
     reason_code: ReasonCode | None = None
 
 

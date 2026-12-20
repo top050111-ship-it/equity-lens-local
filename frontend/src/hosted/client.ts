@@ -90,6 +90,12 @@ const isString = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0;
 const isNumber = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
+// Optional field: absent is fine, present-but-wrong-type is drift the
+// render would trip over (e.g. `.slice` / `.map` on a non-string/array).
+const optional = (value: unknown, check: (item: unknown) => boolean) =>
+  value === undefined || check(value);
+const stringList = (value: unknown) =>
+  Array.isArray(value) && value.every(item => typeof item === "string");
 
 export const validSession = (value: unknown) => isRecord(value) &&
   (["login", "invitation"].includes(String(value.state)) && isString(value.terms_version) &&
@@ -100,43 +106,150 @@ export const validSession = (value: unknown) => isRecord(value) &&
    isNumber(value.backup_retention_days)) ||
   (isRecord(value) && value.state === "authenticated" && isString(value.account_id) &&
    isString(value.email) && (value.role === "admin" || value.role === "member") &&
+   isNumber(value.backup_retention_days) &&
    isRecord(value.quota) && isNumber(value.quota.day_jobs) && isNumber(value.quota.month_jobs) &&
-   isRecord(value.analysis_limits));
+   // The reports panel prints all three limits unconditionally.
+   isRecord(value.analysis_limits) && isNumber(value.analysis_limits.deep_symbols) &&
+   isNumber(value.analysis_limits.summary_calls) && isNumber(value.analysis_limits.deep_calls));
 export const validSavedPortfolio = (value: unknown) => value === null ||
   (isRecord(value) && isString(value.revision) && isRecord(value.data) &&
-   Array.isArray(value.data.positions) && isString(value.data.as_of));
+   isString(value.data.as_of) &&
+   ["priced", "value", "weight"].includes(String(value.data.basis)) &&
+   // Every row is bound into editor inputs; a null or shapeless row
+   // crashes the panel instead of surfacing as a readable error.
+   Array.isArray(value.data.positions) && value.data.positions.every(row =>
+     isRecord(row) && typeof row.symbol === "string" &&
+     typeof row.market === "string" && typeof row.currency === "string"));
 export const validReportList = (value: unknown) => Array.isArray(value) &&
   value.every(item => isRecord(item) && isString(item.id) && isNumber(item.created_at) &&
     isString(item.as_of) && isNumber(item.position_count));
 export const validJobList = (value: unknown) => Array.isArray(value) &&
   value.every(item => isRecord(item) && isString(item.id) && isString(item.status) &&
+    isString(item.report_id) &&
+    (item.reason === null || item.reason === undefined || typeof item.reason === "string") &&
     (item.kind === "summary" || item.kind === "deep"));
+// Scenario distribution: the panel calls `.toLocaleString` on the
+// numeric fields whenever a method reports status "ok".
+const validScenarioMethod = (value: unknown) => isRecord(value) &&
+  isString(value.status) && (value.status !== "ok" ||
+    (isNumber(value.median) && isNumber(value.p10) && isNumber(value.p90) &&
+     isNumber(value.loss_frequency) && isNumber(value.sample_count)));
+const validScenario = (value: unknown) => isRecord(value) &&
+  typeof value.currency === "string" &&
+  (value.reason === null || typeof value.reason === "string") &&
+  // `coverage_pct !== null` gates a percent() call, so undefined crashes.
+  (value.coverage_pct === null || isNumber(value.coverage_pct)) &&
+  Array.isArray(value.horizons) && value.horizons.every(row =>
+    isRecord(row) && isNumber(row.months) &&
+    validScenarioMethod(row.rolling) && validScenarioMethod(row.monte_carlo)) &&
+  Array.isArray(value.price_sources) && value.price_sources.every(source =>
+    isRecord(source) && typeof source.symbol === "string") &&
+  optional(value.fx_source, source => source === null ||
+    (isRecord(source) && typeof source.symbol === "string"));
 export const validSavedReport = (value: unknown) => isRecord(value) && isString(value.id) &&
-  isRecord(value.basic) && isString(value.basic.as_of) && isRecord(value.basic.scenario) &&
-  isRecord(value.snapshot) && Array.isArray(value.snapshot.positions);
+  isNumber(value.created_at) &&
+  // Basic metrics are printed unconditionally (percent/toFixed/won).
+  isRecord(value.basic) && isString(value.basic.as_of) &&
+  typeof value.basic.valuation_source === "string" &&
+  (value.basic.total_krw === null || typeof value.basic.total_krw === "string") &&
+  isNumber(value.basic.position_count) && isNumber(value.basic.top_weight_pct) &&
+  isNumber(value.basic.top_three_weight_pct) && isNumber(value.basic.concentration_hhi) &&
+  validScenario(value.basic.scenario) &&
+  isRecord(value.snapshot) &&
+  optional(value.snapshot.warnings, stringList) &&
+  Array.isArray(value.snapshot.positions) && value.snapshot.positions.every(row =>
+    isRecord(row) && typeof row.symbol === "string" &&
+    typeof row.market === "string" && typeof row.currency === "string" &&
+    (row.value_krw === null || typeof row.value_krw === "string") &&
+    isNumber(row.weight_pct) && typeof row.price_source === "string") &&
+  // Summary/deep are optional, but when present the panel maps over
+  // their inner lists and joins evidence ids without guards.
+  optional(value.summary, summary => summary === null ||
+    (isRecord(summary) && Array.isArray(summary.takeaways) &&
+     summary.takeaways.every(point => isRecord(point) &&
+       typeof point.metric === "string" && typeof point.text === "string"))) &&
+  optional(value.deep, deep => deep === null ||
+    (isRecord(deep) && isString(deep.status) && isRecord(deep.report) &&
+     optional(deep.report.partial_reasons, stringList) &&
+     optional(deep.report.warnings, stringList) &&
+     optional(deep.report.sources, sources => Array.isArray(sources) &&
+       sources.every(source => isRecord(source) &&
+         typeof source.id === "string" && typeof source.title === "string" &&
+         typeof source.provider === "string")) &&
+     optional(deep.report.technical_analysis, rows => isRecord(rows) &&
+       Object.values(rows).every(row => isRecord(row) &&
+         optional(row.warnings, stringList) &&
+         optional(row.signals, signals => Array.isArray(signals) &&
+           signals.every(signal => isRecord(signal) &&
+             typeof signal.indicator === "string" &&
+             typeof signal.observation === "string")))) &&
+     ["portfolio", "macro", "synthesis"].every(stage =>
+       optional((deep.report as Record<string, unknown>)[stage], value =>
+         isRecord(value) && optional(value.report, report =>
+           isRecord(report) &&
+           optional(report.findings, findings => Array.isArray(findings) &&
+             findings.every(finding => isRecord(finding) &&
+               typeof finding.subject === "string" &&
+               typeof finding.claim === "string" &&
+               stringList(finding.evidence_ids))) &&
+           optional(report.limitations, stringList) &&
+           optional(report.watchlist, stringList))))));
 export const validInvite = (value: unknown) => isRecord(value) && isString(value.code);
+// Admin rows dereference usage buckets, quota parts and cap amounts
+// while sorting/rendering, so those inner fields are checked too.
+const validUsageBucket = (value: unknown) => isRecord(value) &&
+  isNumber(value.reports) && isNumber(value.jobs) && isNumber(value.tokens) &&
+  isNumber(value.spent_micro_usd) && isNumber(value.held_micro_usd) &&
+  isNumber(value.total_micro_usd);
+const validCap = (value: unknown) => isRecord(value) &&
+  isNumber(value.cap_micro_usd) && isNumber(value.used_micro_usd) &&
+  isNumber(value.default_micro_usd);
 export const validAdminState = (value: unknown) => isRecord(value) &&
   isString(value.admin_id) &&
   Array.isArray(value.members) && value.members.every(member =>
     isRecord(member) && isString(member.id) && isString(member.email) &&
     typeof member.trusted === "boolean" && typeof member.blocked === "boolean" &&
-    isRecord(member.usage) && isRecord(member.quota)) &&
-  Array.isArray(value.invites) && Array.isArray(value.recent_members) &&
-  isRecord(value.global_caps) && isRecord(value.global_caps.day) &&
-  isRecord(value.global_caps.month) &&
-  Array.isArray(value.usage) && isRecord(value.queue) && Array.isArray(value.audit) &&
+    isRecord(member.usage) && validUsageBucket(member.usage.today) &&
+    validUsageBucket(member.usage.month) && validUsageBucket(member.usage.total) &&
+    isRecord(member.quota) && isRecord(member.quota.overrides) &&
+    isRecord(member.quota.effective) && isNumber(member.quota.effective.day_jobs) &&
+    isNumber(member.quota.effective.month_jobs) &&
+    isRecord(member.quota.remaining) && isNumber(member.quota.remaining.day_jobs) &&
+    isNumber(member.quota.remaining.month_jobs) && isRecord(member.quota.ratio)) &&
+  Array.isArray(value.invites) && value.invites.every(invite =>
+    isRecord(invite) && isString(invite.id) && isString(invite.email) &&
+    isNumber(invite.expires_at) && typeof invite.revoked === "boolean") &&
+  Array.isArray(value.recent_members) && value.recent_members.every(member =>
+    isRecord(member) && isString(member.id) && isString(member.email) &&
+    isNumber(member.created_at)) &&
+  isRecord(value.global_caps) && validCap(value.global_caps.day) &&
+  validCap(value.global_caps.month) &&
+  Array.isArray(value.usage) && value.usage.every(row =>
+    isRecord(row) && isString(row.kind) && isNumber(row.jobs) &&
+    isNumber(row.spent_micro_usd) && isNumber(row.held_micro_usd)) &&
+  isRecord(value.queue) &&
+  Array.isArray(value.audit) && value.audit.every(row =>
+    isRecord(row) && isString(row.event) && isNumber(row.created_at)) &&
   (value.observability === undefined || (isRecord(value.observability) &&
     isRecord(value.observability.worker) &&
-    Array.isArray(value.observability.alerts))) &&
+    Array.isArray(value.observability.alerts) &&
+    isRecord(value.observability.jobs_24h) &&
+    isRecord(value.observability.uncertain) &&
+    isRecord(value.observability.encryption) &&
+    isRecord(value.observability.encryption.inventory))) &&
   isString(value.provider) && typeof value.provider_configured === "boolean" &&
   (value.provider_model === null || isString(value.provider_model)) &&
   typeof value.ai_enabled === "boolean";
 export type Terms = {version: string; draft: boolean; notice: string;
   backup_retention_days: number; disclaimer: string;
   sections: {title: string; body: string}[]};
+// Consent must never be recorded against an empty terms body or a
+// missing disclaimer: both are required, non-empty content.
 export const validTerms = (value: unknown) => isRecord(value) && isString(value.version) &&
-  isString(value.notice) && isNumber(value.backup_retention_days) &&
-  Array.isArray(value.sections) && value.sections.every(section =>
+  isString(value.notice) && isString(value.disclaimer) &&
+  isNumber(value.backup_retention_days) &&
+  Array.isArray(value.sections) && value.sections.length > 0 &&
+  value.sections.every(section =>
     isRecord(section) && isString(section.title) && isString(section.body));
 
 export async function api<T>(route: string, method = "GET", body?: unknown,

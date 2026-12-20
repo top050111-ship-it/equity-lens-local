@@ -40,7 +40,8 @@ function Brand() {
 // logout stay available on the consent screen; the backend exempts
 // exactly those routes from the consent gate.
 function DataRights({accountId, backupRetentionDays, onLogout, blocked = false}: {
-  accountId: string; backupRetentionDays: number; onLogout(): void; blocked?: boolean;
+  accountId: string; backupRetentionDays: number;
+  onLogout(afterDelete?: boolean): void; blocked?: boolean;
 }) {
   const [confirm, setConfirm] = useState<"" | "export" | "delete">("");
   const [busy, setBusy] = useState(false);
@@ -80,7 +81,7 @@ function DataRights({accountId, backupRetentionDays, onLogout, blocked = false}:
         })}>포트폴리오 복원 파일</button>
       {confirm !== "delete" && <button type="button" className="secondary" disabled={busy}
         onClick={() => setConfirm("delete")}>계정 삭제</button>}
-      <button type="button" className="secondary" disabled={busy} onClick={onLogout}>
+      <button type="button" className="secondary" disabled={busy} onClick={() => onLogout()}>
         <LogOut size={17}/>로그아웃</button>
     </div>
     {confirm === "delete" && <div className="notice">
@@ -90,7 +91,7 @@ function DataRights({accountId, backupRetentionDays, onLogout, blocked = false}:
         <button type="button" className="danger" disabled={busy} onClick={() => void run(async () => {
           await api("/account", "DELETE");
           new DeviceVault(accountId, localStorage).remove();
-          onLogout();
+          onLogout(true);
         })}>계정과 저장물 삭제 확인</button>
         <button type="button" className="secondary" onClick={() => setConfirm("")}>취소</button>
       </div>
@@ -100,7 +101,7 @@ function DataRights({accountId, backupRetentionDays, onLogout, blocked = false}:
 
 function Gate({session, config, authenticate, consent, onLogout}: {session: Session; config: Config;
   authenticate(code?: string, consentVersion?: string, dataRights?: boolean): Promise<void>;
-  consent(version: string): Promise<void>; onLogout(): void}) {
+  consent(version: string): Promise<void>; onLogout(afterDelete?: boolean): void}) {
   const [code, setCode] = useState("");
   const [agreed, setAgreed] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -185,7 +186,10 @@ function Gate({session, config, authenticate, consent, onLogout}: {session: Sess
 }
 
 function Workspace({profile, refreshProfile, onLogout}: {
-  profile: Capability; refreshProfile: () => Promise<void>; onLogout: () => void;
+  profile: Capability; refreshProfile: () => Promise<void>;
+  // Resolves false when the logout request failed and the user is
+  // still signed in here, so callers can restore their guards.
+  onLogout: (alreadyRevoked?: boolean) => Promise<boolean>;
 }) {
   const [tab, setTab] = useState<Tab>("portfolio");
   const [data, setData] = useState<SavedPortfolio | null>(null);
@@ -212,9 +216,23 @@ function Workspace({profile, refreshProfile, onLogout}: {
   // recovery. The dirty banner says exactly that.
   const [draft, setDraft] = useState<Portfolio | null>(null);
   const [baseline, setBaseline] = useState<Portfolio | null>(null);
+  // The revision `baseline` was loaded/saved at. Saves must expect
+  // THIS revision, not whatever a later reload adopted into `data`:
+  // otherwise a dirty draft silently overwrites a newer saved copy
+  // instead of hitting the server's portfolio_changed conflict.
+  const [baselineRevision, setBaselineRevision] = useState<string | null>(null);
+  // In-flight guards for actions whose panels unmount on tab switch
+  // (report generation, invite issuance): a panel-local busy ref
+  // resets on remount and would allow a duplicate submit, so these
+  // live here, above the tabs.
+  const generateGuard = useRef(false);
+  const inviteGuard = useRef(false);
   const [preview, setPreview] = useState<ParsedPortfolioFile | null>(null);
   const [invite, setInvite] = useState<InviteDraft>({email: "", code: ""});
   const dirty = draft !== null && baseline !== null && !samePortfolio(draft, baseline);
+  // A reload adopted a newer saved revision while edits were dirty:
+  // surface the conflict instead of letting the next save clobber it.
+  const revisionConflict = dirty && (data?.revision ?? null) !== baselineRevision;
   const draftVersion = useRef(0);
   const updateDraft = (next: Portfolio) => {draftVersion.current += 1; setDraft(next);};
   const leaving = useRef(false);
@@ -239,7 +257,11 @@ function Workspace({profile, refreshProfile, onLogout}: {
         samePortfolio(current.draft, current.baseline)) {
       const next = portfolio?.data ?? emptyPortfolio();
       setDraft(next); setBaseline(next);
+      setBaselineRevision(portfolio?.revision ?? null);
     }
+    // Dirty: keep draft, baseline AND baselineRevision untouched, so
+    // the adopted `data` revision cannot disarm the save conflict
+    // check; `revisionConflict` above tells the user what happened.
     setReady(true); setLoadFailed(false);
   }, []);
 
@@ -257,11 +279,23 @@ function Workspace({profile, refreshProfile, onLogout}: {
     return () => window.removeEventListener("beforeunload", warn);
   }, [hasUnsaved]);
 
-  function requestLogout() {
-    if (hasUnsaved && !window.confirm(
-        `${unsavedRisks.join("과 ")}이(가) 있습니다. 로그아웃하면 사라집니다. 계속할까요?`)) return;
+  // Unsaved-work confirmation shared by every logout path (sidebar,
+  // account-settings current-session logout): the check must run
+  // BEFORE the session is revoked, not after.
+  function confirmLogout() {
+    return !hasUnsaved || window.confirm(
+      `${unsavedRisks.join("과 ")}이(가) 있습니다. 로그아웃하면 사라집니다. 계속할까요?`);
+  }
+  async function performLogout(alreadyRevoked = false) {
     leaving.current = true;
-    onLogout();
+    const done = await onLogout(alreadyRevoked);
+    // Logout request failed: still signed in here, so the
+    // beforeunload warning for unsaved work applies again.
+    if (!done) leaving.current = false;
+    return done;
+  }
+  function requestLogout() {
+    if (confirmLogout()) void performLogout();
   }
 
   useEffect(() => {void reload().catch(err => {setLoadFailed(true); fail(err);});}, [reload, fail]);
@@ -289,8 +323,10 @@ function Workspace({profile, refreshProfile, onLogout}: {
   async function save(value: Portfolio) {
     const versionAtStart = draftVersion.current;
     const saved = await api<SavedPortfolio>("/portfolio", "PUT",
-      {expected_revision: data?.revision ?? null, data: value}, validSavedPortfolio);
-    setData(saved); setBaseline(saved.data);
+      // Bound to the baseline revision (see above), never to a
+      // revision a reload adopted while the draft was dirty.
+      {expected_revision: baselineRevision, data: value}, validSavedPortfolio);
+    setData(saved); setBaseline(saved.data); setBaselineRevision(saved.revision);
     // Adopt the stored copy as the draft unless the user kept editing
     // while the save was in flight; those edits stay dirty, not lost.
     if (draftVersion.current === versionAtStart) setDraft(saved.data);
@@ -298,15 +334,22 @@ function Workspace({profile, refreshProfile, onLogout}: {
     return saved;
   }
   async function generate(revision?: string) {
+    // Workspace-level guard: switching tabs remounts the portfolio
+    // panel and resets its busy ref, but this one survives, so a
+    // second click cannot create a duplicate report.
+    if (generateGuard.current) return;
     const target = revision ?? data?.revision;
     if (!target) return;
-    const report = await api<SavedReport>("/reports", "POST", {revision: target}, validSavedReport);
-    await reload(); setSelected(report); setTab("reports");
+    generateGuard.current = true;
+    try {
+      const report = await api<SavedReport>("/reports", "POST", {revision: target}, validSavedReport);
+      await reload(); setSelected(report); setTab("reports");
+    } finally {generateGuard.current = false;}
   }
   async function removePortfolio() {
     if (data) await api(`/portfolio/${data.revision}`, "DELETE");
     const empty = emptyPortfolio();
-    setData(null); setDraft(empty); setBaseline(empty); setPreview(null);
+    setData(null); setDraft(empty); setBaseline(empty); setBaselineRevision(null); setPreview(null);
   }
   function select(id: string) {
     if (!id) {setSelected(null); return;}
@@ -339,22 +382,32 @@ function Workspace({profile, refreshProfile, onLogout}: {
         <span className="pill"><ShieldCheck size={15}/>{profile.synthetic ? "합성 검증 환경" : "초대 전용"}</span></header>
       <main className="content">
         {error && <p role="alert" className="alert">{error}</p>}{notice && <p role="status" className="notice">{notice}</p>}
+        {revisionConflict && <p role="alert" className="alert">다른 곳에서 저장한 포트폴리오가 먼저 변경됐습니다.
+          지금 편집 내용은 그대로이지만, 이 상태로 저장하면 충돌로 거부됩니다.
+          편집 내용을 따로 복사해 둔 뒤 새로고침해 최신 저장본을 확인하세요.</p>}
         {!ready && loadFailed && <section className="card" role="alert">
           <h2>저장 내역을 불러오지 못했습니다</h2>
           <p>연결을 확인한 뒤 다시 시도하세요. 저장된 데이터는 그대로입니다.</p>
           <button type="button" disabled={busy} onClick={() => void run(reload)}>다시 불러오기</button>
         </section>}
         {!ready && !loadFailed && tab === "portfolio" && <p role="status">저장 내역 확인 중</p>}
-        {ready && tab === "portfolio" && draft && <PortfolioPanel saved={data} draft={draft}
+        {/* Per-tab boundaries: a panel crash must not unmount the
+            workspace, so the draft, preview and invite code held
+            above the tabs (and the sidebar itself) survive it. */}
+        {ready && tab === "portfolio" && draft && <ErrorBoundary compact label="portfolio">
+          <PortfolioPanel saved={data} draft={draft}
           setDraft={updateDraft} dirty={dirty} preview={preview} setPreview={setPreview}
-          save={save} generate={generate} remove={removePortfolio}/>}
-        {tab === "reports" && <Reports key={selected?.id ?? "list"} profile={profile} items={items} selected={selected} jobs={jobs}
+          save={save} generate={generate} remove={removePortfolio}/></ErrorBoundary>}
+        {tab === "reports" && <ErrorBoundary compact label="reports">
+          <Reports key={selected?.id ?? "list"} profile={profile} items={items} selected={selected} jobs={jobs}
           select={select} start={start} cancel={id => void run(async () => {await api(`/jobs/${id}`, "DELETE"); setJobs(await api<Job[]>("/jobs", "GET", undefined, validJobList));})}
-          remove={() => void run(async () => {if (selected) await api(`/reports/${selected.id}`, "DELETE"); await reload(); setSelected(null);})} />}
-        {tab === "connections" && <Connections key={profile.account_id} account={profile.account_id}/>}
-        {tab === "admin" && profile.role === "admin" && <Admin refreshProfile={refreshProfile}
-          invite={invite} setInvite={setInvite}/>}
-        {tab === "account" && <>
+          remove={() => void run(async () => {if (selected) await api(`/reports/${selected.id}`, "DELETE"); await reload(); setSelected(null);})} /></ErrorBoundary>}
+        {tab === "connections" && <ErrorBoundary compact label="connections">
+          <Connections key={profile.account_id} account={profile.account_id}/></ErrorBoundary>}
+        {tab === "admin" && profile.role === "admin" && <ErrorBoundary compact label="admin">
+          <Admin refreshProfile={refreshProfile}
+          invite={invite} setInvite={setInvite} inviteGuard={inviteGuard}/></ErrorBoundary>}
+        {tab === "account" && <ErrorBoundary compact label="account"><>
           <div className="heading"><div><h1>계정 설정</h1><p>{profile.email}</p></div></div>
           <section className="card"><h2>내 데이터</h2><p>저장한 포트폴리오, 보고서와 작업 상태를 내보낼 수 있습니다.</p>
             {dirty && <p role="alert" className="alert">저장되지 않은 포트폴리오 변경은 내보내기 파일에 포함되지 않습니다. 먼저 저장하세요.</p>}
@@ -380,15 +433,15 @@ function Workspace({profile, refreshProfile, onLogout}: {
               <div className="actions"><button className="danger" disabled={busy} onClick={() => void run(async () => {
                 await api("/account", "DELETE");
                 new DeviceVault(profile.account_id, localStorage).remove();
-                leaving.current = true;
-                onLogout();
+                await performLogout(true);  // account (and session) already deleted
               })}>계정과 저장물 삭제 확인</button><button className="secondary" onClick={() => setConfirm(false)}>취소</button></div>
             </div>}
           </section>
           <AccountPanels byokEnabled={profile.byok_enabled}
             encryptionEnabled={profile.encryption_enabled}
-            onLogout={onLogout}/>
-        </>}
+            confirmLogout={confirmLogout}
+            onLogout={() => performLogout(true)}/>
+        </></ErrorBoundary>}
       </main>
     </div>
   </div>;
@@ -398,12 +451,29 @@ function App() {
   const [session, setSession] = useState<Session>({state: "loading"});
   const [config, setConfig] = useState<Config>({synthetic_login: false, sign_in: "/signin-with-chatgpt", sign_out: "/signout-with-chatgpt"});
   const [failure, setFailure] = useState("");
+  const [logoutFailed, setLogoutFailed] = useState(false);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const refresh = useCallback(async () => {
-    try {setSession(await api<Session>("/session", "GET", undefined, validSession)); setFailure("");}
-    catch (error) {
-      if (error instanceof ApiError && error.status === 401) setSession({state: "platform"});
-      else if (error instanceof ApiError && error.status === 403) setSession({state: "denied"});
-      else {setSession({state: "platform"}); setFailure(describe(error));}
+    try {
+      setSession(await api<Session>("/session", "GET", undefined, validSession));
+      setFailure(""); setLogoutFailed(false);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setSession({state: "platform"}); setFailure(""); setLogoutFailed(false);
+      } else if (error instanceof ApiError && error.status === 403) {
+        setSession({state: "denied"}); setFailure(""); setLogoutFailed(false);
+      }
+      else if (sessionRef.current.state === "loading") {
+        // Nothing established yet: fall back to the sign-in gate.
+        setSession({state: "platform"}); setFailure(describe(error));
+      } else {
+        // Transient failure (network/5xx/invalid response): keep the
+        // last known session and workspace mounted -- unsaved drafts
+        // and invite codes must not die on a blip -- and offer retry.
+        // The next successful refresh clears this banner.
+        setFailure(`세션 확인에 실패했습니다. ${describe(error)} 화면과 저장되지 않은 편집 내용은 그대로 유지됩니다.`);
+      }
     }
   }, []);
   useEffect(() => {
@@ -419,19 +489,35 @@ function App() {
     window.addEventListener("storage", sessionChange);
     return () => {clearInterval(timer); document.removeEventListener("visibilitychange", visibility); window.removeEventListener("storage", sessionChange);};
   }, [refresh]);
-  async function logout() {
-    try {await api("/session", "DELETE");}
-    finally {
-      localStorage.setItem(SESSION_CHANGED, crypto.randomUUID());
-      setSession({state: "platform"});
-      location.assign(config.sign_out);
+  // alreadyRevoked: the caller already ended this session (account
+  // deletion, current-session revoke), so only the navigation and
+  // cross-tab broadcast remain; re-DELETEing a dead session would
+  // surface as a spurious logout failure.
+  async function logout(alreadyRevoked = false): Promise<boolean> {
+    try {if (!alreadyRevoked) await api("/session", "DELETE");}
+    catch (error) {
+      // Do not navigate away pretending the session ended: it may
+      // still be live server-side. Stay, say so, and offer retry.
+      setLogoutFailed(true);
+      setFailure(`로그아웃 요청이 실패했습니다. ${describe(error)} 아직 로그인 상태일 수 있으니 다시 시도하세요.`);
+      return false;
     }
+    setFailure(""); setLogoutFailed(false);
+    localStorage.setItem(SESSION_CHANGED, crypto.randomUUID());
+    setSession({state: "platform"});
+    location.assign(config.sign_out);
+    return true;
   }
+  const banner = failure && <div role="alert" className="alert global-alert"><p>{failure}</p>
+    <div className="actions">
+      {logoutFailed && <button type="button" onClick={() => void logout()}>로그아웃 다시 시도</button>}
+      <button type="button" onClick={() => void refresh()}>세션 다시 확인</button>
+    </div></div>;
   return session.state === "authenticated" ?
-    <Workspace key={session.account_id} profile={session} refreshProfile={refresh} onLogout={() => {void logout().catch(() => {});}}/> :
-    <>{failure && <div role="alert" className="alert global-alert"><p>{failure}</p>
-        <button type="button" onClick={() => void refresh()}>세션 다시 확인</button></div>}
-      <Gate session={session} config={config} onLogout={() => {void logout().catch(() => {});}}
+    <>{banner}
+      <Workspace key={session.account_id} profile={session} refreshProfile={refresh} onLogout={logout}/></> :
+    <>{banner}
+      <Gate session={session} config={config} onLogout={afterDelete => {void logout(afterDelete);}}
         authenticate={async (code, consentVersion, dataRights) => {
         await api("/session", "POST", {...(code ? {code} : {}),
           ...(consentVersion ? {consent_version: consentVersion} : {}),

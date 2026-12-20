@@ -340,6 +340,7 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
         partial = record.get("partial_session_excluded")
         return {"dates": list(dates), "closes": [float(c) for c in closes], "provider": provider,
                 "adjusted_closes": adjusted, "currency": record.get("currency"),
+                "meta_symbol": record.get("meta_symbol"),
                 "instrument_type": record.get("instrument_type"), "exchange_timezone": zone_name,
                 "complete_through": complete_through,
                 "partial_session_excluded": partial if isinstance(partial, str) else None,
@@ -357,7 +358,8 @@ def _write_cache(path: Path, symbol: str, yahoo_symbol: str, chart_range: str,
                   "fetched_at": now_epoch, "provider": provider, "dates": parsed["dates"],
                   "closes": parsed["closes"], "volumes": parsed["volumes"],
                   "adjusted_closes": parsed.get("adjusted_closes"),
-                  "currency": parsed.get("currency"), "instrument_type": parsed.get("instrument_type"),
+                  "currency": parsed.get("currency"), "meta_symbol": parsed.get("meta_symbol"),
+                  "instrument_type": parsed.get("instrument_type"),
                   "exchange_timezone": parsed.get("exchange_timezone"),
                   "complete_through": parsed["complete_through"],
                   "partial_session_excluded": parsed.get("partial_session_excluded")}
@@ -593,6 +595,14 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
 
         cached = _read_cache(path, yahoo_sym, chart_range, FALLBACK_CACHE_DAYS * 86400, now_epoch,
                              require_current=False, market=market)
+        if cached is not None:
+            try:
+                # The stale fallback gets the same identity check as
+                # the fresh-cache read: a wrong instrument/currency
+                # record is a miss, never a fallback series.
+                _check_identity(cached, symbol, yahoo_sym, market)
+            except ValueError:
+                cached = None
         if _recent(cached, today):
             return _history(symbol, yahoo_sym, cached, cached['provider'], attempts_used, chart_range, cached=True,
                             note='공개 조회 실패로 최근에 저장한 종가를 사용했습니다.')

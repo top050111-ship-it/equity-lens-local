@@ -215,7 +215,7 @@ def financial_evidence(records, symbol, cik=None):
             batch = rows[offset:offset+2]
             body = dict(symbol=symbol, period_start=start or None, period_end=end, basis=basis,
                         scope=scope, unit=unit, filed=batch[0]['filed'], accession=acc,
-                        period_label=('3개월 단일분기' if basis=='quarter' else ('누적 '+str((iso(end).month-iso(start).month+1))+'개월' if basis=='ytd' else '연간' if basis=='annual' else '기말 시점')),
+                        period_label=('3개월 단일분기' if basis=='quarter' else ('누적 '+str(((iso(end).year-iso(start).year)*12+iso(end).month-iso(start).month+1))+'개월' if basis=='ytd' else '연간' if basis=='annual' else '기말 시점')),
                         facts=[{**{k:r.get(k) for k in ('metric','value','tag','amount_field')},
                                 'display': (str((decimal(r['value'])/decimal('100000000')).quantize(decimal('0.01')))+' 억 '+unit) if unit=='KRW' else (str((decimal(r['value'])/decimal('1000000')).quantize(decimal('0.01')))+' million '+unit)} for r in batch])
             content = json.dumps(body, ensure_ascii=False, separators=(',', ':'))

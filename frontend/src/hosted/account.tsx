@@ -21,9 +21,13 @@ const validByok = (value: unknown) => isRecord(value) &&
   (value.key === null || (isRecord(value.key) &&
     typeof value.key.fingerprint === "string"));
 
-export function AccountPanels({byokEnabled, encryptionEnabled, onLogout}: {
+export function AccountPanels({byokEnabled, encryptionEnabled, confirmLogout, onLogout}: {
   byokEnabled?: boolean; encryptionEnabled?: boolean;
-  onLogout(): void;
+  // Workspace unsaved-work confirmation (requestLogout's check):
+  // logging out the current session discards the draft/invite code
+  // exactly like the sidebar logout, so it must ask first.
+  confirmLogout(): boolean;
+  onLogout(): Promise<boolean>;
 }) {
   const [sessions, setSessions] = useState<SessionRow[]>([]);
   const [byok, setByok] = useState<ByokStatus>();
@@ -66,8 +70,11 @@ export function AccountPanels({byokEnabled, encryptionEnabled, onLogout}: {
             {row.network ? ` · 네트워크 ${row.network}` : ""}</small></div>
         <button type="button" className="secondary" disabled={busy}
           onClick={() => void run(async () => {
+            // Confirm before revoking: afterwards there is no way
+            // back to the unsaved draft this logout discards.
+            if (row.current && !confirmLogout()) return;
             await api(`/sessions/${row.id}`, "DELETE");
-            if (row.current) { onLogout(); return; }
+            if (row.current) { await onLogout(); return; }
             await load(); setNotice("세션을 종료했습니다.");
           })}>{row.current ? "이 세션 로그아웃" : "세션 종료"}</button>
       </li>)}</ul>

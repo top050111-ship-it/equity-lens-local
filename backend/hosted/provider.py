@@ -236,9 +236,14 @@ class OpenAIProvider:
             context = ssl.create_default_context(cafile=certifi.where())
         except Exception:
             context = ssl.create_default_context()
+        # Redirects are never followed: the API key must not ride a
+        # 3xx to another host. A redirect surfaces as HTTPError and
+        # stays BillingUncertain like any provider rejection.
+        from common import NoRedirect
+        opener = urllib.request.build_opener(
+            NoRedirect(), urllib.request.HTTPSHandler(context=context))
         try:
-            with urllib.request.urlopen(request, timeout=seconds,
-                                        context=context) as response:
+            with opener.open(request, timeout=seconds) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
                 status = response.status
         except urllib.error.HTTPError as error:

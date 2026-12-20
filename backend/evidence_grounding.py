@@ -369,6 +369,9 @@ _PROHIBITED_PATTERNS = (
     ('instruction', r'(?:매수|매도)(?:가|는|이|를|을)?\s*(?:바람직|유리|적절)(?:합니다|하다|해요|함|하다고)'),
     ('instruction', r'(?:포트폴리오에\s*)?편입(?:하세요|하십시오|해야|하는\s*것이\s*(?:좋|바람직)|을\s*(?:권고|추천|권유))'),
     ('instruction', r'(?:지금|즉시)?\s*(?:담으세요|담으십시오)'),
+    # Polite recommendation / stop-loss & take-profit imperatives.
+    ('instruction', r'(?:매수|매도)(?:을|를)?\s*(?:추천드립니다|추천합니다|권고드립니다|권고합니다)'),
+    ('instruction', r'(?:손절|익절)(?:하세요|하십시오|하라|해야\s*(?:한다|합니다|해요))'),
     ('target', r'(?:매수|매도)\s*의견(?:을|를)?\s*(?:제시|유지|낸다|밝혔|이다|입니다)'),
     ('target', r'투자\s*의견(?:은|는|을|를|:|：|=)?\s*(?:매수|매도|보유|비중\s*(?:확대|축소))'),
     ('target', r'의견\s*[:：]\s*(?:매수|매도|보유|비중\s*(?:확대|축소))'),
@@ -393,6 +396,8 @@ _PROHIBITED_PATTERNS = (
     ('instruction', r'\b(?:we\s+)?recommend(?:s|ed)?\s+(?:buying|selling|a\s+buy|a\s+sell)\b'),
     ('instruction', r'\b(?:strong\s+)?(?:buy|sell)\s+(?:now|immediately|the\s+stock|shares?)\b'),
     ('target', r'\bprice\s+target\s+(?:of|is|:)\s*\$?[\d,]+'),
+    ('target', r'\b(?:target\s+price|price\s+target)(?:\s*(?:of|is|:|=)\s*\$?[\d,]+(?:\.\d+)?|\s+\$[\d,]+(?:\.\d+)?|(?:를|을)?\s*(?:제시|설정)(?:한다|합니다|했다|함)?)'),
+    ('target', r'\brating\s*[:：=]\s*(?:strong\s+)?(?:buy|sell|hold|overweight|underweight)\b'),
     ('target', r'\bwe\s+rate\s+(?:it|the\s+stock|shares?)?\s*(?:a\s+)?(?:buy|sell|hold|overweight|underweight)\b'),
     ('target', r'\bour\s+(?:rating\s+is\s+(?:a\s+)?(?:buy|sell|hold|overweight|underweight)|(?:price\s+)?target\s+(?:is|of|:)\s*\$?[\d,]+)'),
     ('instruction', r'\b(?:investors|you|traders)\s+should\s+(?:buy|sell|add|trim|exit)\b'),
@@ -403,7 +408,8 @@ _PROHIBITED_PATTERNS = (
 _PROHIBITED_RE = [(kind, re.compile(pattern, re.I)) for kind, pattern in _PROHIBITED_PATTERNS]
 _ATTRIBUTION_RE = re.compile(
     r'(?:에\s*따르면|라고\s*(?:밝혔|전했|보도|말했|설명했)|인용|증권사|애널리스트|'
-    r'투자은행|리서치\s*센터|보고서(?:는|에서)|리포트(?:는|에서)|컨센서스)')
+    r'투자은행|리서치\s*센터|보고서(?:는|에서)|리포트(?:는|에서)|컨센서스|'
+    r'according\s+to|analysts?|brokerage|research\s+(?:report|note)|consensus)', re.I)
 # One disclaimer clause. It is stripped before checking, never a pass for
 # the whole sentence: what follows it is the model's own prose.
 _DISCLAIMER_CLAUSE_RE = re.compile(
@@ -430,6 +436,29 @@ _OWN_VOICE_RE = re.compile(
     r'|\b(?:our|we)\b[^.!?]{0,24}$', re.I)
 
 
+_AMOUNT_RE = re.compile(
+    r'(\$|USD|KRW)?\s*(\d[\d,]*(?:\.\d+)?)\s*(만|억|조)?\s*(원|달러|USD|KRW)?', re.I)
+_AMOUNT_MULTIPLIERS = {'만': 10 ** 4, '억': 10 ** 8, '조': 10 ** 12}
+_AMOUNT_CURRENCIES = {'원': 'KRW', 'KRW': 'KRW', '달러': 'USD', 'USD': 'USD', '$': 'USD'}
+
+
+def _amounts(text):
+    """(normalised value, currency-or-None) for each amount in text.
+
+    The Korean scale words are part of the value: 15만원 and
+    150,000원은 the same amount, 15원과 15만원 are not, and a dollar
+    amount never matches a won amount.
+    """
+    amounts = set()
+    for prefix, number, scale, suffix in _AMOUNT_RE.findall(text):
+        value = decimal(number.replace(',', '')) * _AMOUNT_MULTIPLIERS.get(scale, 1)
+        currency = _AMOUNT_CURRENCIES.get((suffix or prefix or '').upper()
+                                           if (suffix or prefix) not in ('원', '달러')
+                                           else (suffix or prefix))
+        amounts.add((value, currency))
+    return amounts
+
+
 def _attributed_reporting_ok(prose, match, references):
     """Attribution + term + value must be linked to one source sentence.
 
@@ -438,33 +467,56 @@ def _attributed_reporting_ok(prose, match, references):
     the term, so "증권사들도 보지만 우리 목표주가는 120,000원이다"
     passed. Now: no own-voice marker governing the match, an
     attribution expression in the sentence, and a single source
-    sentence carrying the same term and the same value (or rating
-    word). A different value than the source stated is the model's
-    own target, however it is dressed.
+    sentence carrying the same term and the same amount (scale word
+    and currency normalised, so 15만원 matches a source's
+    150,000원 but never 15원 or 150,000달러) or the same rating. A
+    target stated with neither amount nor rating is never exempted
+    by attribution alone.
     """
     if _OWN_VOICE_RE.search(prose[:match.start()]):
         return False
     if not _ATTRIBUTION_RE.search(prose):
         return False
     matched = match.group(0)
-    term = ('적정주가' if '적정' in matched else
-            '목표주가' if '목표주가' in matched.replace(' ', '') else
-            '목표가' if '목표' in matched else
-            '의견' if '의견' in matched else 'price target')
-    values = numeric_tokens(matched)
+    compact_matched = matched.replace(' ', '')
+    lowered = matched.casefold()
+    if '적정' in matched:
+        terms = ('적정주가',)
+    elif '목표주가' in compact_matched:
+        terms = ('목표주가',)
+    elif '목표' in matched:
+        terms = ('목표가',)
+    elif '의견' in matched:
+        terms = ('의견',)
+    elif 'rating' in lowered or 'rate' in lowered:
+        terms = ('rating', 'rate')
+    else:
+        terms = ('targetprice', 'pricetarget')
+    amounts = _amounts(matched)
     rating = next((word for word in ('매수', '매도', '보유', '비중확대', '비중축소')
-                   if word in matched.replace(' ', '')), None)
+                   if word in compact_matched), None)
+    if rating is None:
+        rating = next((word for word in
+                       ('overweight', 'underweight', 'buy', 'sell', 'hold')
+                       if re.search(r'\b' + word + r'\b', lowered)), None)
+    if not amounts and not rating:
+        return False
     for reference in references:
         for sentence in re.split(r'(?<=[.!?。])\s+', reference):
-            compact = sentence.replace(' ', '')
-            if term not in compact and term not in sentence.casefold():
+            compact = sentence.replace(' ', '').casefold()
+            if not any(term in compact for term in terms):
                 continue
-            if values:
-                if values <= numeric_tokens(sentence):
+            if amounts:
+                source_amounts = _amounts(sentence)
+                if all(any(value == source_value
+                           and (currency is None or source_currency is None
+                                or currency == source_currency)
+                           for source_value, source_currency in source_amounts)
+                       for value, currency in amounts):
                     return True
-            elif rating and rating in compact:
-                return True
-            elif not rating:
+            elif rating and (rating in compact
+                             or re.search(r'\b' + rating + r'\b',
+                                          sentence.casefold())):
                 return True
     return False
 

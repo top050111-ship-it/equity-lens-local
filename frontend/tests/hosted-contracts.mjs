@@ -184,7 +184,8 @@ test("draft state survives tab switches and dirty generation warns", () => {
 // trusts them, both apps render inside an error boundary, initial
 // load failures offer a retry, and duplicate submits are guarded.
 import { validAdminState, validInvite, validJobList, validReportList,
-         validSavedPortfolio, validSavedReport, validSession } from "../src/hosted/client.ts";
+         validSavedPortfolio, validSavedReport, validSession,
+         validTerms } from "../src/hosted/client.ts";
 
 test("hosted API validators accept real shapes and reject drift", () => {
   assert.equal(validSession({state: "login", terms_version: "v1", consent_required: false, account_exists: true, blocked: false}), true);
@@ -198,28 +199,89 @@ test("hosted API validators accept real shapes and reject drift", () => {
   assert.equal(validSession({state: "consent", terms_version: "v1"}), false);
   assert.equal(validSession({state: "login"}), false);
   assert.equal(validSession({state: "authenticated", account_id: "a",
-    email: "a@example.test", role: "member",
-    quota: {day_jobs: 1, month_jobs: 2}, analysis_limits: {}}), true);
+    email: "a@example.test", role: "member", backup_retention_days: 7,
+    quota: {day_jobs: 1, month_jobs: 2},
+    analysis_limits: {deep_symbols: 5, summary_calls: 3, deep_calls: 9}}), true);
+  // analysis_limits inner fields are printed unconditionally.
+  assert.equal(validSession({state: "authenticated", account_id: "a",
+    email: "a@example.test", role: "member", backup_retention_days: 7,
+    quota: {day_jobs: 1, month_jobs: 2}, analysis_limits: {}}), false);
   assert.equal(validSession({state: "authenticated"}), false);
   assert.equal(validSession("<html>gateway error</html>"), false);
   assert.equal(validSession(null), false);
   assert.equal(validSavedPortfolio(null), true);
-  assert.equal(validSavedPortfolio({revision: "r", data: {as_of: "2025-02-01", positions: []}}), true);
+  assert.equal(validSavedPortfolio({revision: "r", data: {basis: "value",
+    as_of: "2025-02-01", positions: [{symbol: "FAMALPHA", market: "NASDAQ",
+    currency: "USD", asset_type: "auto", value_krw: "100000"}]}}), true);
   assert.equal(validSavedPortfolio({revision: "r", data: {positions: "nope"}}), false);
+  // A null/shapeless position row would crash the editor render.
+  assert.equal(validSavedPortfolio({revision: "r", data: {basis: "value",
+    as_of: "2025-02-01", positions: [null]}}), false);
+  assert.equal(validSavedPortfolio({revision: "r", data: {basis: "value",
+    as_of: "2025-02-01", positions: [{market: "NASDAQ"}]}}), false);
+  assert.equal(validSavedPortfolio({revision: "r", data: {basis: "sideways",
+    as_of: "2025-02-01", positions: []}}), false);
   assert.equal(validReportList([{id: "r", created_at: 1, as_of: "2025-02-01", position_count: 2}]), true);
   assert.equal(validReportList([{id: "r"}]), false);
-  assert.equal(validJobList([{id: "j", status: "queued", kind: "deep"}]), true);
-  assert.equal(validJobList([{id: "j", status: "queued", kind: "paid"}]), false);
-  assert.equal(validSavedReport({id: "r", basic: {as_of: "2025-02-01", scenario: {}},
-    snapshot: {positions: []}}), true);
+  assert.equal(validJobList([{id: "j", report_id: "r", status: "queued",
+    kind: "deep", reason: null}]), true);
+  assert.equal(validJobList([{id: "j", report_id: "r", status: "queued", kind: "paid"}]), false);
+  assert.equal(validJobList([{id: "j", report_id: "r", status: "failed",
+    kind: "deep", reason: 42}]), false);
+  const savedReport = {id: "r", created_at: 1,
+    basic: {as_of: "2025-02-01", valuation_source: "fixture", total_krw: null,
+      position_count: 1, top_weight_pct: 100, top_three_weight_pct: 100,
+      concentration_hhi: 1, synthetic: true,
+      scenario: {currency: "KRW", reason: "fixture", coverage_pct: null,
+        horizons: [{months: 12, return_basis: "cumulative",
+          rolling: {status: "unavailable"}, monte_carlo: {status: "unavailable"}}],
+        price_sources: [], fx_source: null}},
+    snapshot: {positions: [{symbol: "FAMALPHA", market: "NASDAQ",
+      currency: "USD", value_krw: null, weight_pct: 100,
+      price_source: "fixture"}]},
+    summary: null, deep: null};
+  assert.equal(validSavedReport(savedReport), true);
   assert.equal(validSavedReport({id: "r", basic: {}}), false);
+  // Core basic/snapshot fields the panel dereferences unconditionally.
+  assert.equal(validSavedReport({...savedReport,
+    basic: {...savedReport.basic, concentration_hhi: undefined}}), false);
+  assert.equal(validSavedReport({...savedReport,
+    snapshot: {positions: [null]}}), false);
+  assert.equal(validSavedReport({...savedReport,
+    basic: {...savedReport.basic, scenario: {currency: "KRW"}}}), false);
+  assert.equal(validSavedReport({...savedReport,
+    basic: {...savedReport.basic, scenario: {...savedReport.basic.scenario,
+      coverage_pct: undefined}}}), false);
+  assert.equal(validSavedReport({...savedReport,
+    summary: {takeaways: [{metric: "m"}]}}), false);
+  assert.equal(validSavedReport({...savedReport,
+    deep: {status: "partial", report: {partial_reasons: "nope"}}}), false);
+  // Terms: consent needs a non-empty body and the disclaimer.
+  const terms = {version: "v1", draft: true, notice: "안내",
+    backup_retention_days: 7, disclaimer: "면책",
+    sections: [{title: "약관", body: "본문"}]};
+  assert.equal(validTerms(terms), true);
+  assert.equal(validTerms({...terms, sections: []}), false);
+  assert.equal(validTerms({...terms, disclaimer: ""}), false);
+  assert.equal(validTerms({...terms, disclaimer: undefined}), false);
   assert.equal(validInvite({code: "x".repeat(43)}), true);
   assert.equal(validInvite({}), false);
+  const cap = {cap_micro_usd: 100, used_micro_usd: 1,
+    override_micro_usd: null, default_micro_usd: 100, ratio: 0.01,
+    level: 0, badge: false};
   assert.equal(validAdminState({admin_id: "owner", members: [], invites: [],
-    recent_members: [], global_caps: {day: {}, month: {}},
+    recent_members: [], global_caps: {day: cap, month: cap},
     provider: "openai", provider_configured: true,
     provider_model: "gpt-5.4-mini", ai_enabled: false,
     usage: [], queue: {}, audit: []}), true);
+  // Member usage buckets / quota parts are dereferenced while sorting.
+  assert.equal(validAdminState({admin_id: "owner",
+    members: [{id: "m", email: "m@example.test", trusted: false,
+      blocked: false, usage: {}, quota: {}}],
+    invites: [], recent_members: [], global_caps: {day: cap, month: cap},
+    provider: "openai", provider_configured: true,
+    provider_model: null, ai_enabled: false,
+    usage: [], queue: {}, audit: []}), false);
   assert.equal(validAdminState({admin_id: "owner", members: [], invites: [],
     recent_members: [], global_caps: {day: {}, month: {}},
     provider: "openai", provider_configured: "yes",
@@ -418,4 +480,55 @@ test("export round-trip warning, restore file, reason labels, draft scope", () =
   // does not (beforeunload warning, not browser-storage recovery).
   assert.match(panel, /탭을 오가는 동안은 유지되지만, 새로고침하거나 페이지를 떠나면 사라집니다/);
   assert.doesNotMatch(hosted, /localStorage\.setItem\([^)]*draft/);
+});
+
+test("cross-review fixes: session keep, revision conflict, guards, logout", () => {
+  const read = name => fs.readFileSync(
+    new URL(`../src/hosted/${name}`, import.meta.url), "utf8");
+  const main = read("main.tsx"), account = read("account.tsx");
+  const admin = read("admin.tsx"), panel = read("portfolio-panel.tsx");
+  const boundary = fs.readFileSync(
+    new URL("../src/components/error-boundary.tsx", import.meta.url), "utf8");
+  const console_ = fs.readFileSync(
+    new URL("../src/components/research-console.tsx", import.meta.url), "utf8");
+  // 1. Transient session-refresh failure keeps the last session and
+  // workspace (only 401/403 transition away), with a retry banner
+  // rendered above the workspace too.
+  assert.match(main, /sessionRef\.current\.state === "loading"/);
+  assert.match(main, /저장되지 않은 편집 내용은 그대로 유지됩니다/);
+  assert.doesNotMatch(main, /else \{setSession\(\{state: "platform"\}\); setFailure/);
+  // 2. Saves expect the baseline revision, and a dirty draft facing a
+  // newer adopted revision shows the conflict instead of clobbering.
+  assert.match(main, /expected_revision: baselineRevision/);
+  assert.doesNotMatch(main, /expected_revision: data\?\.revision/);
+  assert.match(main, /revisionConflict/);
+  assert.match(main, /충돌로 거부됩니다/);
+  // 3. Account-settings current-session logout runs the workspace
+  // unsaved confirmation before revoking the session.
+  assert.match(main, /confirmLogout=\{confirmLogout\}/);
+  assert.match(account, /row\.current && !confirmLogout\(\)/);
+  assert.ok(account.indexOf("confirmLogout()") <
+            account.indexOf("/sessions/${row.id}"),
+            "confirm precedes session revoke");
+  // 4. Generate/invite in-flight guards live in the workspace, above
+  // the tab panels that unmount on tab switch.
+  assert.match(main, /const generateGuard = useRef\(false\)/);
+  assert.match(main, /const inviteGuard = useRef\(false\)/);
+  assert.match(main, /inviteGuard=\{inviteGuard\}/);
+  assert.match(admin, /inviteGuard\.current/);
+  // 5. Applying an import preview over dirty edits asks first.
+  assert.match(panel, /dirty && !window\.confirm/);
+  assert.match(panel, /미리보기를 적용하면 현재 편집 내용/);
+  // 7. Logout API failure stays put with a retry, never navigates
+  // away as if the session had ended.
+  assert.match(main, /로그아웃 요청이 실패했습니다/);
+  assert.match(main, /로그아웃 다시 시도/);
+  assert.doesNotMatch(main, /finally \{\s+localStorage\.setItem\(SESSION_CHANGED/);
+  // 9. Local report carries the one-line disclaimer.
+  assert.match(console_, /투자 자문이나 특정 종목의 매수·매도 추천이 아닙니다/);
+  // 10. Each hosted tab panel has its own compact boundary so a panel
+  // crash cannot unmount the workspace holding the draft/invite.
+  assert.equal((main.match(/<ErrorBoundary compact/g) ?? []).length, 5);
+  assert.match(boundary, /compact/);
+  assert.match(boundary, /초대 코드도 유지됩니다/);
 });
