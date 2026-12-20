@@ -9,11 +9,19 @@ type AdminState = {
   queue: Record<string, number>;
 };
 
-export function Admin({refreshProfile}: {refreshProfile: () => Promise<void>}) {
+export type InviteDraft = {email: string; code: string};
+
+// The invite draft (including a freshly issued one-time code, which the
+// server cannot show again) lives in the workspace so switching tabs
+// does not lose it; the workspace also guards logout/page close.
+export function Admin({refreshProfile, invite, setInvite}: {
+  refreshProfile: () => Promise<void>;
+  invite: InviteDraft;
+  setInvite(invite: InviteDraft): void;
+}) {
   const [state, setState] = useState<AdminState>();
-  const [email, setEmail] = useState("");
-  const [code, setCode] = useState("");
   const [error, setError] = useState("");
+  const {email, code} = invite;
   async function load() { setState(await api<AdminState>("/admin")); }
   useEffect(() => {load().catch(err => setError(describe(err)));}, []);
   async function run(action: () => Promise<unknown>) {
@@ -27,14 +35,16 @@ export function Admin({refreshProfile}: {refreshProfile: () => Promise<void>}) {
       <h2>앱 초대 코드</h2>
       <p>24시간 동안 한 번 사용할 수 있는 이메일 전용 코드입니다. Sites 보기 권한은 Site 설정에서 관리합니다.</p>
       <form className="inline-form" onSubmit={e => {e.preventDefault(); void run(async () => {
-        const invite = await api<{code: string}>("/admin/invites", "POST", {email});
-        setCode(invite.code); setEmail("");
+        const issued = await api<{code: string}>("/admin/invites", "POST", {email});
+        setInvite({email: "", code: issued.code});
       });}}>
-        <label>초대 이메일<input type="email" value={email} onChange={e => setEmail(e.target.value)} required /></label>
+        <label>초대 이메일<input type="email" value={email} onChange={e => setInvite({...invite, email: e.target.value})} required /></label>
         <button type="submit">일회용 코드 만들기</button>
       </form>
       {code && <div className="notice"><label>초대 코드<input readOnly value={code} onFocus={e => e.currentTarget.select()}/></label>
-        <button className="secondary" onClick={() => setCode("")}>코드 닫기</button></div>}
+        <p role="alert" className="alert">이 코드는 다시 표시할 수 없습니다. 탭을 이동해도 이 화면에 남아 있지만
+          로그아웃하거나 페이지를 닫으면 사라지니, 지금 복사해 전달하세요.</p>
+        <button className="secondary" onClick={() => setInvite({...invite, code: ""})}>코드 닫기</button></div>}
       {!!state?.invites.length && <ul className="report-list">{state.invites.map(invite => <li key={invite.id}>
         <div><strong>{invite.email}</strong><small>{invite.revoked ? "철회됨" : invite.accepted_by ? "사용됨" : timestamp(invite.expires_at) + " 만료"}</small></div>
         {!invite.revoked && !invite.accepted_by && <button className="secondary" onClick={() => void run(() =>

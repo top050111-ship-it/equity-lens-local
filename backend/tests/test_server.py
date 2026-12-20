@@ -84,6 +84,51 @@ class BridgeTests(unittest.TestCase):
         server.job={'status':'running'}
         self.assertEqual(self.post('/api/jobs').status_code,409)
 
+    def hosted_snapshot(self, basis):
+        # Shape of Portfolio.freeze() in backend/hosted/portfolio.py
+        # inside a hosted report JSON ({snapshot, basic, ...}).
+        at='2025-02-01T00:00:00+00:00'
+        rows=[dict(symbol='FAMALPHA',name='FAMALPHA',market='NASDAQ',currency='USD',
+                   asset_type='auto',price_source='사용자 입력',price_at=at,price_quality='입력 기준일'),
+              dict(symbol='010009',name='010009',market='KOSPI',currency='KRW',
+                   asset_type='auto',price_source='사용자 입력',price_at=at,price_quality='입력 기준일')]
+        if basis=='value':
+            rows[0].update(value_krw='300000',weight_pct=75.0)
+            rows[1].update(value_krw='100000',weight_pct=25.0)
+            total='400000'
+        else:
+            rows[0].update(value_krw=None,weight_pct=75.0)
+            rows[1].update(value_krw=None,weight_pct=25.0)
+            total=None
+        return dict(as_of=at,valuation_at=at,holdings_source='manual',scope='입력한 주식·ETF',
+                    basis=basis,positions=rows,calculated_equity_value_krw=total)
+
+    def test_hosted_value_snapshot_imports_with_placeholder_warning(self):
+        result=self.post('/api/workspace',json={'snapshot':self.hosted_snapshot('value')})
+        self.assertEqual(result.status_code,200)
+        # The conversion is announced at import time, not silent.
+        self.assertTrue(any('자리표시자' in warning for warning in result.json()['warnings']))
+        snapshot=self.client.get('/api/workspace').json()['snapshot']
+        self.assertEqual(snapshot['calculated_equity_value_krw'],400000)
+        self.assertEqual([p['value_krw'] for p in snapshot['positions']],[300000,100000])
+        self.assertEqual([p['weight_pct'] for p in snapshot['positions']],[75,25])
+        # Quantity/price cannot be derived from a KRW valuation; the
+        # placeholder preserves the value and is labelled as unknown.
+        self.assertEqual([(p['quantity'],p['price']) for p in snapshot['positions']],
+                         [(1,300000),(1,100000)])
+        self.assertTrue(all(p['price_quality']=='수량·가격 미확인' for p in snapshot['positions']))
+        self.assertTrue(any('자리표시자' in warning for warning in snapshot['warnings']))
+
+    def test_hosted_weight_snapshot_rejected_with_reason_and_alternative(self):
+        result=self.post('/api/workspace',json={'snapshot':self.hosted_snapshot('weight')})
+        self.assertEqual(result.status_code,422)
+        error=result.json()['error']
+        self.assertIn('비중만 있는 호스팅 스냅샷은 로컬 포트폴리오로 가져올 수 없습니다',error)
+        self.assertIn('원화 평가액 방식으로 다시 입력',error)
+        self.assertIn('로컬 수기 입력',error)
+        # Nothing was stored from the rejected import.
+        self.assertIsNone(self.client.get('/api/workspace').json()['snapshot'])
+
 
 if __name__=='__main__':
     unittest.main()

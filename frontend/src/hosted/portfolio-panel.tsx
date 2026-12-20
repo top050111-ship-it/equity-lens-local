@@ -1,25 +1,33 @@
 import { useState } from "react";
 import { FileUp, Plus, Save, Trash2 } from "lucide-react";
-import { type Basis, type Portfolio, type Row, type SavedPortfolio, currency, emptyPortfolio,
-         emptyRow, markets, parsePortfolioFile, validatePortfolio } from "./portfolio-input";
+import { type Basis, type ParsedPortfolioFile, type Portfolio, type Row, type SavedPortfolio,
+         ACCOUNT_EXPORT_MAX_BYTES, currency, emptyRow, markets, parsePortfolioFileDetailed,
+         validatePortfolio } from "./portfolio-input";
 import { describe } from "./client";
 
 const basisLabel: Record<Basis, string> = {priced: "수량과 가격", value: "종목별 원화 평가액", weight: "비중만"};
 
-export function PortfolioPanel({saved, save, remove, generate}: {
+// The draft lives in the workspace, not in this panel: switching tabs
+// unmounts the panel and must not lose unsaved edits. `dirty` is the
+// workspace's comparison against the last saved (or initial) portfolio.
+export function PortfolioPanel({saved, draft, setDraft, dirty, preview, setPreview, save, remove, generate}: {
   saved: SavedPortfolio | null;
-  save(data: Portfolio): Promise<void>;
+  draft: Portfolio;
+  setDraft(data: Portfolio): void;
+  dirty: boolean;
+  preview: ParsedPortfolioFile | null;
+  setPreview(preview: ParsedPortfolioFile | null): void;
+  save(data: Portfolio): Promise<SavedPortfolio>;
   remove(): Promise<void>;
-  generate(): Promise<void>;
+  generate(revision?: string): Promise<void>;
 }) {
-  const [draft, setDraft] = useState<Portfolio>(() => saved?.data ?? emptyPortfolio());
-  const [preview, setPreview] = useState<Portfolio | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmGenerate, setConfirmGenerate] = useState(false);
 
   function updateRow(index: number, patch: Partial<Row>) {
-    setDraft(current => ({...current, positions: current.positions.map((row, i) => i === index ? {...row, ...patch} : row)}));
+    setDraft({...draft, positions: draft.positions.map((row, i) => i === index ? {...row, ...patch} : row)});
   }
 
   async function run(action: () => Promise<void>) {
@@ -31,10 +39,23 @@ export function PortfolioPanel({saved, save, remove, generate}: {
     if (!file) return;
     setError(""); setPreview(null);
     try {
-      if (file.size > 262_144) throw new Error("256KB 이하의 파일을 선택하세요.");
+      // Only the absolute ceiling is checked before reading: whether
+      // the 256KB portfolio limit or the 12MB account-export limit
+      // applies depends on the file's shape, which
+      // parsePortfolioFileDetailed judges after parsing.
+      if (file.size > ACCOUNT_EXPORT_MAX_BYTES) {
+        throw new Error("12MB 이하의 파일을 선택하세요. 계정 내보내기 파일도 12MB를 넘으면 가져올 수 없습니다.");
+      }
       if (!/\.(json|csv)$/i.test(file.name)) throw new Error("Equity Lens JSON 또는 CSV 파일을 선택하세요.");
-      setPreview(parsePortfolioFile(await file.text(), file.name));
+      setPreview(parsePortfolioFileDetailed(await file.text(), file.name));
     } catch (err) { setError(err instanceof SyntaxError ? "JSON 파일 형식을 확인하세요." : describe(err)); }
+  }
+
+  function requestGenerate() {
+    // A report is generated from the saved revision only. With unsaved
+    // edits that would silently report the old portfolio, so ask first.
+    if (dirty) { setConfirmGenerate(true); return; }
+    if (saved) void run(() => generate());
   }
 
   return <>
@@ -48,17 +69,20 @@ export function PortfolioPanel({saved, save, remove, generate}: {
     </div>
     {error && <p role="alert" className="alert">{error}</p>}
     {preview && <section className="card" aria-label="파일 미리보기">
-      <h2>파일 미리보기</h2><p>{preview.as_of} · {basisLabel[preview.basis]} · {preview.positions.length}종목</p>
+      <h2>파일 미리보기</h2><p>{preview.portfolio.as_of} · {basisLabel[preview.portfolio.basis]} · {preview.portfolio.positions.length}종목</p>
+      {preview.warnings.map(warning => <p key={warning} role="alert" className="alert">{warning}</p>)}
       <div className="table-wrap"><table><thead><tr><th>종목</th><th>시장</th><th>통화</th><th>입력값</th></tr></thead><tbody>
-        {preview.positions.map(row => <tr key={row.symbol}><td>{row.symbol}</td><td>{row.market}</td><td>{row.currency}</td>
-          <td>{preview.basis === "priced" ? `${row.quantity} × ${row.price}` : (row.value_krw ?? row.weight_pct)}</td></tr>)}
+        {preview.portfolio.positions.map(row => <tr key={row.symbol}><td>{row.symbol}</td><td>{row.market}</td><td>{row.currency}</td>
+          <td>{preview.portfolio.basis === "priced" ? `${row.quantity} × ${row.price}` : (row.value_krw ?? row.weight_pct)}</td></tr>)}
       </tbody></table></div>
-      <div className="actions"><button type="button" onClick={() => {setDraft(preview); setPreview(null);}}>미리보기 적용</button>
+      <div className="actions"><button type="button" onClick={() => {setDraft(preview.portfolio); setPreview(null);}}>미리보기 적용</button>
         <button type="button" className="secondary" onClick={() => setPreview(null)}>취소</button></div>
       <p className="muted">편집 화면에서 저장을 눌러야 보유 내역이 바뀝니다.</p>
     </section>}
-    <form className="card" onSubmit={event => {event.preventDefault(); void run(() => save(validatePortfolio(draft)));}}>
-      <div className="card-title"><h2>보유 종목</h2><span className="tag">{saved ? "저장됨" : "저장 전"}</span></div>
+    <form className="card" onSubmit={event => {event.preventDefault(); void run(async () => { await save(validatePortfolio(draft)); });}}>
+      <div className="card-title"><h2>보유 종목</h2>
+        <span className="tag" role="status">{dirty ? "저장되지 않은 변경 있음" : saved ? "저장됨" : "저장 전"}</span></div>
+      {dirty && <p className="muted">탭을 이동해도 편집 내용은 유지되지만, 저장하기 전에는 보고서와 내보내기에 반영되지 않습니다.</p>}
       <div className="form-grid">
         <label>평가 기준일<input type="date" value={draft.as_of} onChange={e => setDraft({...draft, as_of: e.target.value})}/></label>
         <label>평가 방식<select value={draft.basis} onChange={e => setDraft({...draft, basis: e.target.value as Basis})}>
@@ -96,12 +120,27 @@ export function PortfolioPanel({saved, save, remove, generate}: {
     <section className="card">
       <h2>기본 보고서</h2>
       <p>저장한 내역에서 원화 평가액, 비중과 집중도를 계산합니다. 검증된 공통 이력이 있으면 수익률 시나리오를 표시합니다.</p>
+      {dirty && <p role="alert" className="alert">저장되지 않은 변경이 있습니다. 보고서는 저장한 내역으로만 생성됩니다.</p>}
       <div className="actions">
-        <button disabled={!saved || busy} onClick={() => void run(generate)}>기본 보고서 생성·저장</button>
+        <button disabled={(!saved && !dirty) || busy} onClick={requestGenerate}>기본 보고서 생성·저장</button>
         {saved && !confirmDelete && <button className="secondary" onClick={() => setConfirmDelete(true)}>포트폴리오 삭제</button>}
         {confirmDelete && <><button className="danger" onClick={() => void run(remove)}>삭제 확인</button>
           <button className="secondary" onClick={() => setConfirmDelete(false)}>취소</button></>}
       </div>
+      {confirmGenerate && <div className="notice" role="alert">
+        <p>저장되지 않은 변경은 보고서에 반영되지 않습니다. 먼저 저장하고 생성할까요?</p>
+        <div className="actions">
+          <button disabled={busy} onClick={() => void run(async () => {
+            const stored = await save(validatePortfolio(draft));
+            setConfirmGenerate(false);
+            await generate(stored.revision);
+          })}>저장하고 생성</button>
+          {saved && <button className="secondary" disabled={busy} onClick={() => {
+            setConfirmGenerate(false); void run(() => generate());
+          }}>저장본으로 생성</button>}
+          <button className="secondary" onClick={() => setConfirmGenerate(false)}>취소</button>
+        </div>
+      </div>}
     </section>
   </>;
 }

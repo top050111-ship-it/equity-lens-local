@@ -1,10 +1,11 @@
 """Validated minimal inputs and an independent, code-only basic report."""
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
 import re
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -51,7 +52,9 @@ class Portfolio(StrictModel):
 
     @model_validator(mode="after")
     def allocation(self):
-        if self.as_of > datetime.now(timezone.utc).date() or self.as_of < date(1900, 1, 1):
+        # Valuation dates are Korean calendar dates: judging "future"
+        # in UTC rejects a KST-today portfolio every morning.
+        if self.as_of > datetime.now(ZoneInfo("Asia/Seoul")).date() or self.as_of < date(1900, 1, 1):
             raise ValueError("invalid valuation date")
         if len({row.symbol for row in self.positions}) != len(self.positions):
             raise ValueError("duplicate symbols")

@@ -16,11 +16,51 @@ const rawPositionSchema = z.object({
 export const positionSchema = z.preprocess(value => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const row = value as Record<string, unknown>;
-  return row.value_krw === undefined && row.val_krw !== undefined
-    ? { ...row, value_krw: row.val_krw }
-    : row;
+  return { ...row,
+    ...(row.value_krw === undefined && row.val_krw !== undefined ? {value_krw: row.val_krw} : {}),
+    ...(row.name === undefined && row.symbol !== undefined ? {name: row.symbol} : {}) };
 }, rawPositionSchema);
-export const snapshotSchema = z.object({
+// Hosted report snapshots come in priced/value/weight bases; the
+// local model requires quantity, price and a KRW total. A value
+// snapshot converts with explicit placeholders (mirroring
+// backend/server.py snapshot(), same warning text); a weight-only
+// snapshot has no KRW amount to convert and is rejected with the
+// reason and the alternative, never a bare schema error.
+const VALUE_SNAPSHOT_WARNING =
+  "원화 평가액만 있는 스냅샷을 로컬 형식으로 변환했습니다. 수량 1과 가격은 실제 보유 수량·주당 가격이 " +
+  "아니라 종목별 원화 평가액을 보존하기 위한 자리표시자입니다(USD 종목의 가격 자리표시자도 원화 평가액입니다). " +
+  "실제 수량·가격이 필요하면 수기 입력으로 다시 입력하세요.";
+const WEIGHT_SNAPSHOT_REJECTION =
+  "비중만 있는 호스팅 스냅샷은 로컬 포트폴리오로 가져올 수 없습니다. 로컬 모델은 종목별 원화 평가액" +
+  "(또는 수량·가격과 총액)이 필요해 비중만으로는 평가액을 만들 수 없습니다. 호스팅에서 수량·가격 또는 " +
+  "원화 평가액 방식으로 다시 입력해 만든 보고서·내보내기를 가져오거나, 로컬 수기 입력에 직접 입력하세요.";
+function convertHostedSnapshot(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const snapshot = value as Record<string, unknown>;
+  if (!Array.isArray(snapshot.positions) ||
+      snapshot.positions.some(row => !row || typeof row !== "object" || Array.isArray(row))) return value;
+  const rows = snapshot.positions as Record<string, unknown>[];
+  const unpriced = rows.filter(row => row.quantity == null || row.price == null);
+  if (!unpriced.length) return value;
+  const rowValue = (row: Record<string, unknown>) => row.value_krw ?? row.val_krw;
+  if (unpriced.some(row => rowValue(row) == null)) {
+    if (snapshot.basis === "weight" || unpriced.some(row => row.weight_pct != null)) {
+      throw new Error(WEIGHT_SNAPSHOT_REJECTION);
+    }
+    throw new Error("종목에 수량·가격도 원화 평가액도 없어 로컬 포트폴리오로 가져올 수 없습니다. " +
+      "수량·가격 또는 원화 평가액이 있는 파일을 선택하거나, 로컬 수기 입력에 직접 입력하세요.");
+  }
+  const warnings = Array.isArray(snapshot.warnings)
+    ? snapshot.warnings.filter(warning => typeof warning === "string") : [];
+  return { ...snapshot,
+    calculated_equity_value_krw: snapshot.calculated_equity_value_krw ??
+      rows.reduce((sum, row) => sum + Number(rowValue(row)), 0),
+    warnings: warnings.includes(VALUE_SNAPSHOT_WARNING) ? warnings : [...warnings, VALUE_SNAPSHOT_WARNING],
+    positions: rows.map(row => row.quantity != null && row.price != null ? row
+      : { ...row, quantity: 1, price: rowValue(row), value_krw: rowValue(row),
+          price_quality: "수량·가격 미확인", price_source: "원화 평가액 변환" }) };
+}
+const rawSnapshotSchema = z.object({
   as_of: timestamp, valuation_at: timestamp.optional(), calculated_equity_value_krw: number,
   positions: z.array(positionSchema).max(100), warnings: z.array(prose).max(200).default([]),
   stream_status: short.optional(), scope: short.optional(), holdings_source: short.optional(), fallback_reason: prose.optional(), account_checked_at: timestamp.nullable().optional(),
@@ -29,6 +69,7 @@ export const snapshotSchema = z.object({
   if(Math.abs(sum-s.calculated_equity_value_krw)>Math.max(1,sum*1e-8)) ctx.addIssue({code:"custom",message:"종목 평가액 합계와 총액이 다릅니다."});
   if(new Set(s.positions.map(p=>p.symbol)).size !== s.positions.length) ctx.addIssue({code:"custom",message:"종목 코드가 중복됩니다."});
 }).transform(s => ({...s, positions:s.positions.map(p=>({...p,weight_pct:s.calculated_equity_value_krw ? p.value_krw/s.calculated_equity_value_krw*100 : 0}))}));
+export const snapshotSchema = z.preprocess(convertHostedSnapshot, rawSnapshotSchema);
 const ids = z.array(short).max(50);
 const findingSchema=z.object({subject:short,claim:prose,kind:z.enum(["fact","inference","scenario"]),evidence_ids:ids,confidence:z.enum(["low","medium","high"]),counterpoint:prose,revisit_when:prose});
 const conflictSchema=z.object({issue:short,portfolio_view:prose,macro_view:prose,assessment:prose,evidence_ids:ids});

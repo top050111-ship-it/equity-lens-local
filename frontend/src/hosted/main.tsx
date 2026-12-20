@@ -1,11 +1,11 @@
-import { StrictMode, useCallback, useEffect, useState } from "react";
+import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Activity, BriefcaseBusiness, ChartNoAxesCombined, FileText, LogOut, Settings, ShieldCheck } from "lucide-react";
-import { Admin } from "./admin";
+import { Admin, type InviteDraft } from "./admin";
 import { api, ApiError, apiUrl, describe } from "./client";
 import { Connections } from "./connections";
 import { PortfolioPanel } from "./portfolio-panel";
-import type { Portfolio, SavedPortfolio } from "./portfolio-input";
+import { emptyPortfolio, samePortfolio, type ParsedPortfolioFile, type Portfolio, type SavedPortfolio } from "./portfolio-input";
 import { activeJob, Reports, type Capability, type Job, type ReportItem, type SavedReport } from "./reports";
 import { DeviceVault, SESSION_CHANGED } from "./vault";
 import "./style.css";
@@ -68,6 +68,20 @@ function Workspace({profile, refreshProfile, onLogout}: {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirm, setConfirm] = useState(false);
+  // Draft state lives here, above the tab panels: switching tabs
+  // unmounts a panel and must not lose unsaved edits, an import
+  // preview, or a freshly issued invite code. `baseline` is the last
+  // saved (or initial empty) portfolio the draft is compared against.
+  const [draft, setDraft] = useState<Portfolio | null>(null);
+  const [baseline, setBaseline] = useState<Portfolio | null>(null);
+  const [preview, setPreview] = useState<ParsedPortfolioFile | null>(null);
+  const [invite, setInvite] = useState<InviteDraft>({email: "", code: ""});
+  const dirty = draft !== null && baseline !== null && !samePortfolio(draft, baseline);
+  const draftVersion = useRef(0);
+  const updateDraft = (next: Portfolio) => {draftVersion.current += 1; setDraft(next);};
+  const leaving = useRef(false);
+  const draftState = useRef({draft, baseline});
+  draftState.current = {draft, baseline};
 
   const fail = useCallback((err: unknown) => {setError(describe(err));
     if (err instanceof ApiError && (err.status === 401 || err.code === "permission_required")) void refreshProfile();
@@ -77,8 +91,38 @@ function Workspace({profile, refreshProfile, onLogout}: {
     const [portfolio, reports, pending] = await Promise.all([
       api<SavedPortfolio | null>("/portfolio"), api<ReportItem[]>("/reports"), api<Job[]>("/jobs"),
     ]);
-    setData(portfolio); setItems(reports); setJobs(pending); setReady(true);
+    setData(portfolio); setItems(reports); setJobs(pending);
+    // Adopt the saved portfolio as the draft only when there are no
+    // unsaved edits to protect; a dirty draft survives reloads too.
+    const current = draftState.current;
+    if (current.draft === null || current.baseline === null ||
+        samePortfolio(current.draft, current.baseline)) {
+      const next = portfolio?.data ?? emptyPortfolio();
+      setDraft(next); setBaseline(next);
+    }
+    setReady(true);
   }, []);
+
+  const unsavedRisks = [
+    dirty ? "저장되지 않은 포트폴리오 변경" : "",
+    invite.code ? "다시 표시할 수 없는 초대 코드" : "",
+  ].filter(Boolean);
+  const hasUnsaved = unsavedRisks.length > 0;
+  useEffect(() => {
+    if (!hasUnsaved) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      if (!leaving.current) event.preventDefault();
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasUnsaved]);
+
+  function requestLogout() {
+    if (hasUnsaved && !window.confirm(
+        `${unsavedRisks.join("과 ")}이(가) 있습니다. 로그아웃하면 사라집니다. 계속할까요?`)) return;
+    leaving.current = true;
+    onLogout();
+  }
 
   useEffect(() => {void reload().catch(fail);}, [reload, fail]);
   const selectedId = selected?.id;
@@ -98,13 +142,25 @@ function Workspace({profile, refreshProfile, onLogout}: {
     try {await action();} catch (err) {fail(err);}
   }
   async function save(value: Portfolio) {
+    const versionAtStart = draftVersion.current;
     const saved = await api<SavedPortfolio>("/portfolio", "PUT", {expected_revision: data?.revision ?? null, data: value});
-    setData(saved); setNotice("포트폴리오를 저장했습니다.");
+    setData(saved); setBaseline(saved.data);
+    // Adopt the stored copy as the draft unless the user kept editing
+    // while the save was in flight; those edits stay dirty, not lost.
+    if (draftVersion.current === versionAtStart) setDraft(saved.data);
+    setNotice("포트폴리오를 저장했습니다.");
+    return saved;
   }
-  async function generate() {
-    if (!data) return;
-    const report = await api<SavedReport>("/reports", "POST", {revision: data.revision});
+  async function generate(revision?: string) {
+    const target = revision ?? data?.revision;
+    if (!target) return;
+    const report = await api<SavedReport>("/reports", "POST", {revision: target});
     await reload(); setSelected(report); setTab("reports");
+  }
+  async function removePortfolio() {
+    if (data) await api(`/portfolio/${data.revision}`, "DELETE");
+    const empty = emptyPortfolio();
+    setData(null); setDraft(empty); setBaseline(empty); setPreview(null);
   }
   function select(id: string) {
     if (!id) {setSelected(null); return;}
@@ -123,9 +179,13 @@ function Workspace({profile, refreshProfile, onLogout}: {
       <Brand/>
       <nav aria-label="주 메뉴">{tabs.filter(item => item.key !== "admin" || profile.role === "admin").map(({key, label, icon: Icon}) =>
         <button key={key} className={key === tab ? "selected" : ""} aria-current={key === tab ? "page" : undefined}
-          onClick={() => {setTab(key); if (key === "reports") setSelected(null); setNotice(""); setError("");}}><Icon size={17}/>{label}</button>)}
+          onClick={() => {setTab(key); if (key === "reports") setSelected(null); setNotice(""); setError("");}}>
+          <Icon size={17}/>{label}
+          {key === "portfolio" && dirty && <span className="dirty-dot" role="img" aria-label="저장되지 않은 변경 있음">●</span>}
+          {key === "admin" && invite.code && <span className="dirty-dot" role="img" aria-label="표시 중인 초대 코드 있음">●</span>}
+        </button>)}
       </nav>
-      <div className="sidebar-footer"><small>{profile.email}</small><button type="button" onClick={onLogout}><LogOut size={17}/>로그아웃</button></div>
+      <div className="sidebar-footer"><small>{profile.email}</small><button type="button" onClick={requestLogout}><LogOut size={17}/>로그아웃</button></div>
     </aside>
     <div className="main-column">
       <header className="bar"><span>Equity Lens <span className="bar-divider">/</span> {tabs.find(item => item.key === tab)?.label}</span>
@@ -133,22 +193,27 @@ function Workspace({profile, refreshProfile, onLogout}: {
       <main className="content">
         {error && <p role="alert" className="alert">{error}</p>}{notice && <p role="status" className="notice">{notice}</p>}
         {!ready && tab === "portfolio" && <p role="status">저장 내역 확인 중</p>}
-        {ready && tab === "portfolio" && <PortfolioPanel key={data?.revision ?? "empty"} saved={data} save={save} generate={generate}
-          remove={async () => {if (data) await api(`/portfolio/${data.revision}`, "DELETE"); setData(null);}}/>}
+        {ready && tab === "portfolio" && draft && <PortfolioPanel saved={data} draft={draft}
+          setDraft={updateDraft} dirty={dirty} preview={preview} setPreview={setPreview}
+          save={save} generate={generate} remove={removePortfolio}/>}
         {tab === "reports" && <Reports key={selected?.id ?? "list"} profile={profile} items={items} selected={selected} jobs={jobs}
           select={select} start={start} cancel={id => void run(async () => {await api(`/jobs/${id}`, "DELETE"); setJobs(await api<Job[]>("/jobs"));})}
           remove={() => void run(async () => {if (selected) await api(`/reports/${selected.id}`, "DELETE"); await reload(); setSelected(null);})} />}
         {tab === "connections" && <Connections key={profile.account_id} account={profile.account_id}/>}
-        {tab === "admin" && profile.role === "admin" && <Admin refreshProfile={refreshProfile}/>}
+        {tab === "admin" && profile.role === "admin" && <Admin refreshProfile={refreshProfile}
+          invite={invite} setInvite={setInvite}/>}
         {tab === "account" && <>
           <div className="heading"><div><h1>계정 설정</h1><p>{profile.email}</p></div></div>
           <section className="card"><h2>내 데이터</h2><p>저장한 포트폴리오, 보고서와 작업 상태를 내보낼 수 있습니다.</p>
+            {dirty && <p role="alert" className="alert">저장되지 않은 포트폴리오 변경은 내보내기 파일에 포함되지 않습니다. 먼저 저장하세요.</p>}
             <div className="actions"><a className="button secondary" href={apiUrl("/account/export")}>계정 데이터 내보내기</a>
               {!confirm && <button className="secondary" onClick={() => setConfirm(true)}>계정 삭제</button>}</div>
             {confirm && <div className="notice"><p>이 계정의 서버 저장물과 현재 기기의 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.</p>
+              {hasUnsaved && <p role="alert" className="alert">{unsavedRisks.join("과 ")}도 함께 사라집니다.</p>}
               <div className="actions"><button className="danger" onClick={() => void run(async () => {
                 await api("/account", "DELETE");
                 new DeviceVault(profile.account_id, localStorage).remove();
+                leaving.current = true;
                 onLogout();
               })}>계정과 저장물 삭제 확인</button><button className="secondary" onClick={() => setConfirm(false)}>취소</button></div>
             </div>}
