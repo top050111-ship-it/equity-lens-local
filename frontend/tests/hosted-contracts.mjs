@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import test from "node:test";
-import { parsePortfolioFile, validatePortfolio } from "../src/hosted/portfolio-input.ts";
+import { ACCOUNT_EXPORT_MAX_BYTES, parsePortfolioFile, parsePortfolioFileDetailed, samePortfolio,
+         seoulDate, validatePortfolio } from "../src/hosted/portfolio-input.ts";
 import { DeviceVault } from "../src/hosted/vault.ts";
+import { emptyManualPosition, manualPortfolioDirty } from "../src/components/manual-portfolio-state.ts";
 
 const csv = "market,symbol,currency,as_of,value_krw,account\r\nNASDAQ,FAMALPHA,USD,2025-02-01,100000,\"private, fixture\"\r\n";
 
@@ -43,4 +46,136 @@ test("vault keeps ciphertext per account and locks after inactivity", async () =
   assert.equal(alice.unlocked, false);
   alice.remove();
   assert.equal(alice.exists, false);
+});
+
+test("account export restores through the same import (round trip)", () => {
+  const data = {basis: "priced", as_of: "2025-02-01", fx: "1400", positions: [
+    {symbol: "FAMALPHA", market: "NASDAQ", currency: "USD", asset_type: "fund", quantity: "2", price: "12.5"},
+    {symbol: "010009", market: "KOSPI", currency: "KRW", asset_type: "auto", quantity: "10", price: "70000"},
+  ]};
+  // Shape of GET /account/export: {portfolio: {revision, data}, reports, jobs}.
+  const exported = JSON.stringify({portfolio: {revision: "11111111-1111-4111-8111-111111111111", data},
+    reports: [{id: "r1"}], jobs: []});
+  const restored = parsePortfolioFileDetailed(exported, "equity-lens-account.json");
+  assert.deepEqual(restored.portfolio, data);
+  assert.ok(restored.warnings.some(warning => warning.includes("보고서와 작업 기록은 복원되지 않습니다")));
+  // An export without a saved portfolio fails loudly, not silently.
+  assert.throws(() => parsePortfolioFile(JSON.stringify({portfolio: null, reports: [], jobs: []}),
+    "equity-lens-account.json"), /저장된 포트폴리오가 없습니다/);
+});
+
+test("account export over 256KB restores; over the finite ceiling is rejected", () => {
+  const data = {basis: "value", as_of: "2025-02-01", positions: [
+    {symbol: "FAMALPHA", market: "NASDAQ", currency: "USD", asset_type: "auto", value_krw: "100000"},
+  ]};
+  // Report bodies push a real export past 256KB after a few reports;
+  // the portfolio inside must still restore, with the existing
+  // warning that reports and jobs are not restored.
+  const body = "합성 보고서 본문 ".repeat(4_000);
+  const exported = JSON.stringify({portfolio: {revision: "r", data},
+    reports: Array.from({length: 5}, (_, i) => ({id: `r${i}`, markdown: body})), jobs: []});
+  assert.ok(new TextEncoder().encode(exported).length > 262_144);
+  const restored = parsePortfolioFileDetailed(exported, "equity-lens-account.json");
+  assert.deepEqual(restored.portfolio, data);
+  assert.ok(restored.warnings.some(warning => warning.includes("보고서와 작업 기록은 복원되지 않습니다")));
+  // The ceiling is finite: an export past 12MB is explicitly refused.
+  const oversized = JSON.stringify({portfolio: {revision: "r", data},
+    reports: [{id: "r1", markdown: "x".repeat(ACCOUNT_EXPORT_MAX_BYTES)}], jobs: []});
+  assert.throws(() => parsePortfolioFile(oversized, "equity-lens-account.json"), /12MB/);
+  // A bare portfolio file keeps the 256KB limit: the larger ceiling
+  // is for the account-export shape only.
+  const padded = JSON.stringify({...data, padding: "x".repeat(300_000)});
+  assert.throws(() => parsePortfolioFile(padded, "portfolio.json"), /256KB/);
+});
+
+test("manual portfolio first visit is not dirty until edited", () => {
+  // Nothing saved: the form opens on one empty row, which is the
+  // baseline rather than an unsaved change.
+  const unsaved = {revision: null, positions: [], usd_krw: null, quote_at: null};
+  const initial = [emptyManualPosition()];
+  assert.equal(manualPortfolioDirty(initial, unsaved, "", "", ""), false);
+  const typed = [{...emptyManualPosition(), symbol: "FAMALPHA", quantity: "2", price: "12"}];
+  assert.equal(manualPortfolioDirty(typed, unsaved, "", "", ""), true);
+  // Clearing back to the initial empty row clears dirty again.
+  assert.equal(manualPortfolioDirty([emptyManualPosition()], unsaved, "", "", ""), false);
+  assert.equal(manualPortfolioDirty(initial, unsaved, "1400", "", ""), true);
+  assert.equal(manualPortfolioDirty([...initial, emptyManualPosition()], unsaved, "", "", ""), true);
+  // A saved portfolio is likewise clean until a field actually changes.
+  const saved = {revision: "r", positions: typed, usd_krw: "1400", quote_at: "2025-02-01T00:00:00+00:00"};
+  assert.equal(manualPortfolioDirty(typed, saved, "1400", "2025-02-01T09:00", "2025-02-01T09:00"), false);
+  assert.equal(manualPortfolioDirty([{...typed[0], quantity: "3"}], saved, "1400",
+    "2025-02-01T09:00", "2025-02-01T09:00"), true);
+});
+
+test("hosted report JSON snapshot restores, including float weights", () => {
+  const report = JSON.stringify({id: "r1", revision: "x", basic: {as_of: "2025-02-01T00:00:00+00:00"},
+    snapshot: {as_of: "2025-02-01T00:00:00+00:00", valuation_at: "2025-02-01T00:00:00+00:00", basis: "weight",
+      positions: [
+        {symbol: "FAMALPHA", market: "NASDAQ", currency: "USD", asset_type: "auto", value_krw: null, weight_pct: 33.3333333333},
+        {symbol: "FAMBETA", market: "NYSE", currency: "USD", asset_type: "auto", value_krw: null, weight_pct: 33.3333333333},
+        {symbol: "010009", market: "KOSPI", currency: "KRW", asset_type: "auto", value_krw: null, weight_pct: 33.3333333333},
+      ]}});
+  const restored = parsePortfolioFileDetailed(report, "equity-lens-report.json");
+  assert.equal(restored.portfolio.basis, "weight");
+  assert.equal(restored.portfolio.as_of, "2025-02-01");
+  const total = restored.portfolio.positions.reduce((sum, row) => sum + Number(row.weight_pct), 0);
+  assert.ok(Math.abs(total - 100) < 1e-9);
+  assert.ok(restored.warnings.some(warning => warning.includes("미세 조정")));
+});
+
+test("silent downgrade becomes a warning; no fallback is an error", () => {
+  // USD quantity/price without a rate, but with KRW values: the import
+  // must say quantity/price are being discarded.
+  const downgraded = parsePortfolioFileDetailed(JSON.stringify({as_of: "2025-02-01", positions: [
+    {symbol: "FAMALPHA", market: "NASDAQ", currency: "USD", quantity: 2, price: 12, value_krw: 33600},
+  ]}), "local.json");
+  assert.equal(downgraded.portfolio.basis, "value");
+  assert.ok(downgraded.warnings.some(warning => warning.includes("수량과 가격은 반영되지 않습니다")));
+  // Without any fallback field it refuses instead of dropping data.
+  assert.throws(() => parsePortfolioFile(JSON.stringify({as_of: "2025-02-01", positions: [
+    {symbol: "FAMALPHA", market: "NASDAQ", currency: "USD", quantity: 2, price: 12},
+  ]}), "local.json"), /환율이 없어/);
+});
+
+test("valuation date is the Korean calendar date, not the UTC slice", () => {
+  // 2025-01-31T16:30Z is 2025-02-01 01:30 in Seoul; slicing the UTC
+  // date would shift the valuation date back a day.
+  const parsed = parsePortfolioFile(JSON.stringify({snapshot: {
+    valuation_at: "2025-01-31T16:30:00Z", fx: {midRate: 1400},
+    positions: [{symbol: "FAMALPHA", market: "NASDAQ", currency: "USD", quantity: 2, price: 12}]}}),
+    "legacy.json");
+  assert.equal(parsed.as_of, "2025-02-01");
+  assert.equal(seoulDate(new Date("2025-01-31T16:30:00Z")), "2025-02-01");
+  assert.equal(seoulDate(new Date("2025-02-01T14:59:00Z")), "2025-02-01");
+});
+
+test("dirty comparison ignores key order and empty optional fields", () => {
+  const saved = {basis: "priced", as_of: "2025-02-01", fx: "1400", positions: [
+    {symbol: "FAMALPHA", market: "NASDAQ", currency: "USD", asset_type: "auto", quantity: "2", price: "12"}]};
+  const retyped = {positions: [{price: "12", quantity: "2", asset_type: "auto", currency: "USD",
+    market: "NASDAQ", symbol: "FAMALPHA", value_krw: ""}], fx: "1400", as_of: "2025-02-01", basis: "priced"};
+  assert.equal(samePortfolio(saved, retyped), true);
+  const edited = {...saved, positions: [{...saved.positions[0], quantity: "3"}]};
+  assert.equal(samePortfolio(saved, edited), false);
+});
+
+// There is no DOM test renderer in this repo, so the tab-roundtrip and
+// warning wiring are pinned structurally: draft/preview/invite state
+// must live in the workspace (above the unmounting tab panels), the
+// panel must show dirty instead of a stale "저장됨", and generating a
+// report while dirty must ask first.
+test("draft state survives tab switches and dirty generation warns", () => {
+  const read = name => fs.readFileSync(new URL(`../src/hosted/${name}`, import.meta.url), "utf8");
+  const main = read("main.tsx"), panel = read("portfolio-panel.tsx"), admin = read("admin.tsx");
+  assert.match(main, /const \[draft, setDraft\]/);
+  assert.match(main, /const \[preview, setPreview\]/);
+  assert.match(main, /const \[invite, setInvite\]/);
+  assert.match(main, /beforeunload/);
+  assert.match(main, /requestLogout/);
+  assert.doesNotMatch(panel, /useState<Portfolio>/);
+  assert.match(panel, /저장되지 않은 변경 있음/);
+  assert.match(panel, /confirmGenerate/);
+  assert.match(panel, /저장하고 생성/);
+  assert.doesNotMatch(admin, /const \[(?:code|email), set(?:Code|Email)\]/);
+  assert.match(admin, /다시 표시할 수 없습니다/);
 });

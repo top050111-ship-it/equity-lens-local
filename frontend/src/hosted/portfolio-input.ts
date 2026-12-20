@@ -14,8 +14,29 @@ export type Portfolio = {basis: Basis; as_of: string; fx?: string; positions: Ro
 export type SavedPortfolio = {revision: string; data: Portfolio};
 export const currency = (market: string) => market === "KOSPI" || market === "KOSDAQ" ? "KRW" : "USD";
 export const emptyRow = (): Row => ({symbol: "", market: "KOSPI", currency: "KRW", asset_type: "auto"});
-const today = () => new Date().toISOString().slice(0, 10);
+// Valuation dates are Korean calendar dates. Deriving "today" or a
+// date-only value from UTC shifts the date for KST mornings and for
+// timestamps near midnight, so both go through Asia/Seoul explicitly.
+export function seoulDate(moment: Date): string {
+  const parts = new Intl.DateTimeFormat("en-US", {timeZone: "Asia/Seoul",
+    year: "numeric", month: "2-digit", day: "2-digit"}).formatToParts(moment);
+  const part = (type: string) => parts.find(item => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+const today = () => seoulDate(new Date());
 export const emptyPortfolio = (): Portfolio => ({basis: "priced", as_of: today(), positions: [emptyRow()]});
+
+// Draft dirtiness: structural equality ignoring key order and empty
+// optional fields, so re-typing the saved value is not a change.
+const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
+  : value && typeof value === "object"
+    ? Object.fromEntries(Object.entries(value as Record<string, unknown>)
+        .filter(([, item]) => item !== undefined && item !== "")
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, item]) => [key, canonical(item)]))
+    : value;
+export const samePortfolio = (a: Portfolio, b: Portfolio) =>
+  JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 const amountKeys: Record<Basis, readonly (keyof Row)[]> = {
   priced: ["quantity", "price"], value: ["value_krw"], weight: ["weight_pct"],
 };
@@ -28,10 +49,25 @@ const object = (value: unknown): Input => {
 const string = (value: unknown) => typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
 
 function dateOnly(value: unknown) {
-  const date = string(value).slice(0, 10);
+  const text = string(value);
+  let date: string;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) {
+    date = text;
+  } else if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(text) && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)) {
+    // A timestamp with an offset names an instant; its Korean calendar
+    // date is the valuation date. Slicing the first ten characters
+    // (the UTC or source-zone date) shifts it by a day near midnight.
+    const parsed = new Date(text);
+    if (!Number.isFinite(parsed.valueOf())) throw new Error("유효한 과거 또는 오늘 기준일을 입력하세요.");
+    date = seoulDate(parsed);
+  } else if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(text)) {
+    date = text.slice(0, 10); // no offset: the written wall-clock date
+  } else {
+    throw new Error("유효한 과거 또는 오늘 기준일을 입력하세요.");
+  }
   const parsed = new Date(date + "T00:00:00Z");
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(parsed.valueOf()) ||
-      parsed.toISOString().slice(0, 10) !== date || date > today() || date < "1900-01-01") {
+  if (!Number.isFinite(parsed.valueOf()) || parsed.toISOString().slice(0, 10) !== date ||
+      date > today() || date < "1900-01-01") {
     throw new Error("유효한 과거 또는 오늘 기준일을 입력하세요.");
   }
   return date;
@@ -118,11 +154,70 @@ function readCsv(text: string) {
   return {positions: rows, as_of: rows[0].as_of, usd_krw: rows[0].usd_krw};
 }
 
-export function parsePortfolioFile(text: string, filename: string): Portfolio {
-  if (new TextEncoder().encode(text).length > 262_144) throw new Error("256KB 이하의 파일을 선택하세요.");
+export type ParsedPortfolioFile = {portfolio: Portfolio; warnings: string[]};
+
+// Unwrap the shapes this product itself produces, so an export can be
+// restored by the matching import: the hosted account export
+// ({portfolio: {revision, data}, reports, jobs}), a hosted report JSON
+// ({snapshot, basic, ...}), a legacy local snapshot, or a bare
+// portfolio. Anything dropped on the way in is named in warnings.
+function unwrap(input: Input): {raw: Input; warnings: string[]} {
+  const warnings: string[] = [];
+  if ("portfolio" in input) {
+    if (!input.portfolio) {
+      throw new Error("내보낸 파일에 저장된 포트폴리오가 없습니다. 보고서만으로는 포트폴리오를 복원할 수 없습니다.");
+    }
+    const saved = object(input.portfolio);
+    if (Array.isArray(input.reports) || Array.isArray(input.jobs)) {
+      warnings.push("계정 내보내기 파일에서 포트폴리오만 가져옵니다. 보고서와 작업 기록은 복원되지 않습니다.");
+    }
+    return {raw: saved.data ? object(saved.data) : saved, warnings};
+  }
+  if (input.snapshot) {
+    if (input.basic || input.id) warnings.push("보고서 파일의 스냅샷에서 포트폴리오를 가져옵니다.");
+    return {raw: object(input.snapshot), warnings};
+  }
+  return {raw: input.data ? object(input.data) : input, warnings};
+}
+
+const basisNoun: Record<Basis, string> = {priced: "수량·가격", value: "원화 평가액", weight: "비중"};
+
+function formatWeightUnits(units: bigint): string {
+  const whole = units / 10_000_000_000n;
+  const fraction = (units % 10_000_000_000n).toString().padStart(10, "0").replace(/0+$/, "");
+  return fraction ? `${whole}.${fraction}` : `${whole}`;
+}
+
+// Import size limits. A bare portfolio file is tiny (at most 30 rows),
+// so it stays capped at 256KB. An account export also carries every
+// report body and job record, so it grows past 256KB after a handful
+// of reports; it gets the same finite 12MB ceiling as the local
+// workspace import (backend/server.py MAX_BYTES, connections.tsx).
+// Only the portfolio inside an export is validated and restored;
+// reports and jobs are dropped with a warning (see unwrap), so the
+// larger ceiling never admits a larger portfolio.
+export const PORTFOLIO_FILE_MAX_BYTES = 262_144;
+export const ACCOUNT_EXPORT_MAX_BYTES = 12_000_000;
+
+// The account-export shape produced by GET /account/export:
+// {portfolio: {revision, data} | null, reports, jobs}. The size
+// ceiling depends on this shape, so it must be judged after parsing,
+// not by a blanket pre-check that rejects large exports unread.
+const isAccountExport = (input: Input) => "portfolio" in input &&
+  (input.portfolio === null || (typeof input.portfolio === "object" && !Array.isArray(input.portfolio))) &&
+  (Array.isArray(input.reports) || Array.isArray(input.jobs));
+
+export function parsePortfolioFileDetailed(text: string, filename: string): ParsedPortfolioFile {
+  const bytes = new TextEncoder().encode(text).length;
+  if (bytes > ACCOUNT_EXPORT_MAX_BYTES) {
+    throw new Error("12MB 이하의 파일을 선택하세요. 계정 내보내기 파일도 12MB를 넘으면 가져올 수 없습니다.");
+  }
   const content = text.replace(/^\uFEFF/, "");
   const input = object(filename.toLowerCase().endsWith(".csv") ? readCsv(content) : JSON.parse(content));
-  const raw = input.snapshot ? object(input.snapshot) : input.data ? object(input.data) : input;
+  if (bytes > PORTFOLIO_FILE_MAX_BYTES && !isAccountExport(input)) {
+    throw new Error("256KB 이하의 파일을 선택하세요. 계정 내보내기 파일만 보고서 포함 12MB까지 허용됩니다.");
+  }
+  const {raw, warnings} = unwrap(input);
   if (!Array.isArray(raw.positions) || raw.positions.length === 0 || raw.positions.length > 30) {
     throw new Error("유효한 종목 1~30개가 있는 파일을 선택하세요.");
   }
@@ -131,19 +226,72 @@ export function parsePortfolioFile(text: string, filename: string): Portfolio {
   const requested = string(raw.basis);
   const all = (...keys: string[]) => entries.every(row => keys.every(key => Boolean(string(row[key]))));
   const normalized = entries.map(row => ({...row, value_krw: row.value_krw ?? row.val_krw}));
-  const basis = requested === "priced" || requested === "value" || requested === "weight" ? requested
-    : all("quantity", "price") && (rate || entries.every(row => currency(string(row.market).toUpperCase()) === "KRW")) ? "priced"
-    : normalized.every(row => Boolean(string(row.value_krw))) ? "value"
-    : all("weight_pct") ? "weight" : "priced";
-  return validatePortfolio({
-    as_of: dateOnly(raw.valuation_at ?? raw.quote_at ?? raw.as_of), basis, fx: rate || undefined,
-    positions: normalized.map((row, index) => {
-      const original = entries[index];
-      const market = string(original.market).toUpperCase();
-      return {symbol: string(original.symbol), market, currency: string(original.currency) || currency(market),
-              asset_type: original.asset_type === "fund" || original.asset_type === "company" ? original.asset_type : "auto",
-              quantity: string(original.quantity), price: string(original.price),
-              value_krw: string(row.value_krw), weight_pct: string(original.weight_pct)};
-    }),
+  const hasQuantityPrice = all("quantity", "price");
+  const hasValue = normalized.every(row => Boolean(string(row.value_krw)));
+  const hasWeight = all("weight_pct");
+  const hasUsd = entries.some(row => currency(string(row.market).toUpperCase()) === "USD");
+  let basis: Basis = requested === "priced" || requested === "value" || requested === "weight" ? requested
+    : hasQuantityPrice && (rate || !hasUsd) ? "priced"
+    : hasValue ? "value"
+    : hasWeight ? "weight" : "priced";
+  if (basis === "priced" && hasUsd && !rate) {
+    // Quantity/price cannot be valued in KRW without a rate. Falling
+    // back to value/weight discards them, so it is never silent: warn
+    // in the preview, or refuse when there is nothing to fall back to.
+    if (hasValue || hasWeight) {
+      basis = hasValue ? "value" : "weight";
+      warnings.push(`USD 종목의 환율이 파일에 없어 수량·가격 대신 ${basisNoun[basis]}으로 가져왔습니다. ` +
+                    "수량과 가격은 반영되지 않습니다.");
+    } else {
+      throw new Error("USD 종목이 있는데 환율이 없어 수량·가격으로 가져올 수 없습니다. " +
+                      "환율을 포함한 파일을 선택하세요.");
+    }
+  } else if (basis !== "priced" && hasQuantityPrice) {
+    warnings.push(hasUsd && !rate
+      ? `USD 종목의 환율이 파일에 없어 수량·가격 대신 ${basisNoun[basis]}으로 가져왔습니다. ` +
+        "수량과 가격은 반영되지 않습니다."
+      : `파일의 수량·가격은 반영되지 않고 ${basisNoun[basis]}으로 가져왔습니다.`);
+  }
+  if (basis === "weight" && hasValue && !hasQuantityPrice) {
+    warnings.push("파일의 원화 평가액은 반영되지 않고 비중만 가져왔습니다.");
+  }
+  const positions: Row[] = normalized.map((row, index) => {
+    const original = entries[index];
+    const market = string(original.market).toUpperCase();
+    return {symbol: string(original.symbol), market, currency: string(original.currency) || currency(market),
+            asset_type: original.asset_type === "fund" || original.asset_type === "company" ? original.asset_type : "auto",
+            quantity: string(original.quantity), price: string(original.price),
+            value_krw: string(row.value_krw), weight_pct: string(original.weight_pct)};
   });
+  if (basis === "weight") {
+    // A report snapshot stores weights as floats, so their decimal sum
+    // can miss 100 by a rounding hair. Adjust the largest row by that
+    // hair (with a warning) instead of rejecting the restore; a real
+    // mismatch still fails validation below.
+    for (const row of positions) {
+      // Float weights can carry more than the ten decimal places the
+      // stored format allows; round them back before validating.
+      const [whole, fraction = ""] = (row.weight_pct ?? "").split(".");
+      if (fraction.length > 10) {
+        let units = BigInt(whole) * 10_000_000_000n + BigInt(fraction.slice(0, 10));
+        if (fraction[10] >= "5") units += 1n;
+        row.weight_pct = formatWeightUnits(units);
+      }
+    }
+    const units = positions.map(row => weightUnits(positive(row.weight_pct)));
+    const diff = 100n * 10_000_000_000n - units.reduce((sum, unit) => sum + unit, 0n);
+    if (diff !== 0n && diff <= 1_000_000n && diff >= -1_000_000n) {
+      const largest = units.indexOf(units.reduce((max, unit) => unit > max ? unit : max, 0n));
+      positions[largest] = {...positions[largest], weight_pct: formatWeightUnits(units[largest] + diff)};
+      warnings.push("비중 합계를 100%로 맞추기 위해 가장 큰 종목의 비중을 미세 조정했습니다.");
+    }
+  }
+  return {warnings, portfolio: validatePortfolio({
+    as_of: dateOnly(raw.valuation_at ?? raw.quote_at ?? raw.as_of), basis, fx: rate || undefined,
+    positions,
+  })};
+}
+
+export function parsePortfolioFile(text: string, filename: string): Portfolio {
+  return parsePortfolioFileDetailed(text, filename).portfolio;
 }

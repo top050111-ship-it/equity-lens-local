@@ -17,7 +17,10 @@ from pathlib import Path
 from urllib.parse import quote
 
 from common import NetworkError
-from price_history_sources import NASDAQ, NAVER_KR, NAVER_US, alternate_sources, fetch_alternate, read_import
+from market_sessions import (NEW_YORK, SEOUL, current_session, last_completed_session,
+                             truncate_incomplete)
+from price_history_sources import (NASDAQ, NAVER_KR, NAVER_US, PROVIDER_TIMEZONES,
+                                   alternate_sources, fetch_alternate, read_import)
 
 # --- Policy constants -----------------------------------------------------
 CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart/"
@@ -28,10 +31,13 @@ TIMEOUT_SECONDS = 15
 MAX_ATTEMPTS = 3
 BACKOFF_BASE_SECONDS = 1.0
 BACKOFF_FACTOR = 2.0
-CACHE_TTL_SECONDS = 86400  # 1 day
+CACHE_TTL_SECONDS = 86400  # 1 day; also invalidated when a new session completes
 FALLBACK_CACHE_DAYS = 7
 CACHE_DIR_NAME = "price_history_cache"
-CACHE_VERSION = 3
+# v4 records carry complete_through: only completed sessions are cached,
+# so a partial intraday bar can never be frozen as a final close.
+# Earlier records may contain exactly that, so they are not read.
+CACHE_VERSION = 4
 YAHOO_SOURCE = "Yahoo Finance chart"
 # A session this far in the future is a clock/data error, not a quote.
 _FUTURE_TOLERANCE_SECONDS = 300
@@ -170,14 +176,32 @@ def _cache_path(cache_dir: Path, yahoo_symbol: str, chart_range: str) -> Path:
     return Path(cache_dir) / (key + ".json")
 
 
+def _inferred_timezone(yahoo_symbol: str, market=None) -> str:
+    """Exchange timezone when the provider did not report one.
+
+    Supported listings are Korean (.KS/.KQ) and US; anything else is
+    judged on the US close, the later of the two, so a bar is adopted
+    late rather than while it may still be partial.
+    """
+    if market in ("KOSPI", "KOSDAQ") or yahoo_symbol.endswith((".KS", ".KQ")):
+        return SEOUL
+    return NEW_YORK
+
+
 def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
-                ttl: int, now_epoch: float):
-    """Read the series and its provenance. Legacy short caches have raw closes only."""
+                ttl: int, now_epoch: float, *, require_current: bool = True):
+    """Read the series and its provenance.
+
+    A record is current only while no session has completed since it
+    was fetched that it does not already contain: after the close, a
+    series fetched intraday (partial bar excluded) must be replaced by
+    the final close, not served from cache until the TTL expires. The
+    stale-fallback read passes ``require_current=False`` because there
+    an older completed-session series is exactly what is wanted.
+    """
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(record, dict) or record.get("version") not in (2, CACHE_VERSION):
-            return None
-        if chart_range == TOTAL_RETURN_CHART_RANGE and record["version"] != CACHE_VERSION:
+        if not isinstance(record, dict) or record.get("version") != CACHE_VERSION:
             return None
         if record.get("yahoo_symbol") != yahoo_symbol or record.get("chart_range") != chart_range:
             return None
@@ -186,6 +210,10 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
             return None
         age = now_epoch - float(fetched_at)
         if not math.isfinite(age) or age < -_FUTURE_TOLERANCE_SECONDS or age >= ttl:
+            return None
+        complete_through = record.get("complete_through")
+        if (not isinstance(complete_through, str)
+                or date.fromisoformat(complete_through).isoformat() != complete_through):
             return None
         dates, closes, volumes = record.get("dates"), record.get("closes"), record.get("volumes")
         if (not isinstance(dates, list) or not isinstance(closes, list)
@@ -199,16 +227,27 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
             return None
         if not all(_positive_number(c) for c in closes):
             return None
+        if dates[-1] > complete_through:
+            return None  # a bar past the completed bound was never a final close
         provider = record.get("provider", YAHOO_SOURCE)
         if provider not in (YAHOO_SOURCE, NAVER_KR, NAVER_US, NASDAQ):
             return None
-        adjusted = record.get("adjusted_closes") if record["version"] == CACHE_VERSION else None
+        if require_current:
+            zone_name = (record.get("exchange_timezone") or PROVIDER_TIMEZONES.get(provider)
+                         or _inferred_timezone(yahoo_symbol))
+            bound = last_completed_session(zone_name, now_epoch).isoformat()
+            if bound > complete_through and dates[-1] < bound:
+                return None  # a session completed since the fetch; refetch its final close
+        adjusted = record.get("adjusted_closes")
         if (not isinstance(adjusted, list) or len(adjusted) != len(closes)
                 or any(c is not None and not _positive_number(c) for c in adjusted)):
             adjusted = None
+        partial = record.get("partial_session_excluded")
         return {"dates": list(dates), "closes": [float(c) for c in closes], "provider": provider,
                 "adjusted_closes": adjusted, "currency": record.get("currency"),
                 "instrument_type": record.get("instrument_type"), "exchange_timezone": record.get("exchange_timezone"),
+                "complete_through": complete_through,
+                "partial_session_excluded": partial if isinstance(partial, str) else None,
                 "volumes": [float(v) for v in volumes] if volumes is not None else None}
     except (OSError, ValueError, TypeError):
         return None  # corrupt/unreadable cache is a miss, never an error
@@ -224,7 +263,9 @@ def _write_cache(path: Path, symbol: str, yahoo_symbol: str, chart_range: str,
                   "closes": parsed["closes"], "volumes": parsed["volumes"],
                   "adjusted_closes": parsed.get("adjusted_closes"),
                   "currency": parsed.get("currency"), "instrument_type": parsed.get("instrument_type"),
-                  "exchange_timezone": parsed.get("exchange_timezone")}
+                  "exchange_timezone": parsed.get("exchange_timezone"),
+                  "complete_through": parsed["complete_through"],
+                  "partial_session_excluded": parsed.get("partial_session_excluded")}
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp",
                                     dir=str(path.parent))
@@ -294,7 +335,14 @@ def _history(symbol, yahoo_symbol, parsed, provider, attempts, chart_range, *, c
     result = {"status": "ok", "symbol": symbol, "yahoo_symbol": yahoo_symbol,
               "dates": parsed["dates"], "closes": parsed["closes"], "volumes": parsed["volumes"],
               "data_points": len(parsed["closes"]), "as_of": parsed["dates"][-1],
-              "cached": cached, "attempts": attempts, "source": provider, "chart_range": chart_range}
+              "cached": cached, "attempts": attempts, "source": provider, "chart_range": chart_range,
+              # Every adopted bar is a completed session; complete_through
+              # is the bound that was applied, in the exchange timezone.
+              "complete_through": parsed.get("complete_through")}
+    if parsed.get("partial_session_excluded"):
+        # Explicit, never silent: today's still-open session was present
+        # in the provider payload and was not adopted as a close.
+        result["partial_session_excluded"] = parsed["partial_session_excluded"]
     if provider == YAHOO_SOURCE:
         result.update(adjusted_closes=parsed.get("adjusted_closes"), currency=parsed.get("currency"),
                       instrument_type=parsed.get("instrument_type"), exchange_timezone=parsed.get("exchange_timezone"))
@@ -316,8 +364,15 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
                       attempts: int = MAX_ATTEMPTS,
                       timeout: int = TIMEOUT_SECONDS,
                       fetch=None, sleep=None, asset_type=None, market=None, import_dir=None,
-                      technical_fallback: bool = False) -> dict:
-    """Use one price series per ticker. Record its source and last session."""
+                      technical_fallback: bool = False, now=None) -> dict:
+    """Use one price series per ticker. Record its source and last session.
+
+    Only completed sessions are adopted as closes, from every provider:
+    a still-open session's partial bar is excluded and named in
+    ``partial_session_excluded``, and the cache is invalidated once a
+    new session completes so the final close replaces it. ``now`` is
+    epoch seconds, injectable for tests like ``fetch``/``sleep``.
+    """
     yahoo_sym = yahoo_symbol or symbol
     attempts_used = 0
     try:
@@ -326,7 +381,7 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             return _missing(symbol, yahoo_sym, "잘못된 심볼", 0)
         directory = Path(cache_dir) if cache_dir is not None else default_cache_dir()
         path = _cache_path(directory, yahoo_sym, chart_range)
-        now_epoch = time.time()
+        now_epoch = time.time() if now is None else float(now)
         today = datetime.fromtimestamp(now_epoch, timezone.utc).date()
         cached = _read_cache(path, yahoo_sym, chart_range, ttl, now_epoch)
         if cached is not None:
@@ -337,19 +392,28 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
         if error is None:
             try:
                 parsed = parse_yahoo_chart(payload)
+                zone_name = parsed.get("exchange_timezone") or _inferred_timezone(yahoo_sym, market)
+                parsed, partial = truncate_incomplete(parsed, zone_name, now_epoch)
+                if not parsed["dates"]:
+                    raise ValueError('완료된 세션의 종가가 없습니다 (미완성 당일 봉만 있음)')
+                parsed["partial_session_excluded"] = partial
+                parsed["complete_through"] = last_completed_session(zone_name, now_epoch).isoformat()
             except ValueError as exc:
                 error = exc
             else:
-                _write_cache(path, symbol, yahoo_sym, chart_range, parsed, time.time(), YAHOO_SOURCE)
+                _write_cache(path, symbol, yahoo_sym, chart_range, parsed, now_epoch, YAHOO_SOURCE)
                 return _history(symbol, yahoo_sym, parsed, YAHOO_SOURCE, attempts_used, chart_range)
 
         detail = str(error)[:200] or type(error).__name__
         providers = alternate_sources(symbol, yahoo_sym) if chart_range == DEFAULT_CHART_RANGE else ()
         for provider in providers:
             try:
-                parsed = fetch_alternate(provider, symbol, yahoo_sym, market, asset_type, timeout)
+                parsed = fetch_alternate(provider, symbol, yahoo_sym, market, asset_type, timeout,
+                                         now=now_epoch)
                 if not _recent(parsed, today):
                     raise ValueError('최근 거래일 자료 없음')
+                parsed["complete_through"] = last_completed_session(
+                    PROVIDER_TIMEZONES[provider], now_epoch).isoformat()
             except NetworkError as exc:
                 detail += f' · {provider}: ' + (f'HTTP {exc.status}' if exc.status else exc.category or '연결 실패')
             except ValueError as exc:
@@ -357,7 +421,7 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             except Exception as exc:
                 detail += f' · {provider}: ' + type(exc).__name__
             else:
-                _write_cache(path, symbol, yahoo_sym, chart_range, parsed, time.time(), provider)
+                _write_cache(path, symbol, yahoo_sym, chart_range, parsed, now_epoch, provider)
                 return _history(symbol, yahoo_sym, parsed, provider, attempts_used, chart_range,
                                 note=f'Yahoo 조회 실패 ({detail}) · 대체 출처에서 수집했습니다.')
 
@@ -366,7 +430,10 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             file = imports / (symbol + '.csv')
             if file.is_file():
                 try:
-                    parsed = read_import(file, today)
+                    zone_name = _inferred_timezone(yahoo_sym, market)
+                    parsed = read_import(file, last_completed_session(zone_name, now_epoch),
+                                         current_session(zone_name, now_epoch))
+                    parsed["complete_through"] = last_completed_session(zone_name, now_epoch).isoformat()
                     if not _recent(parsed, today):
                         raise ValueError('최근 7일 내 거래일 자료가 없습니다.')
                 except (OSError, ValueError) as exc:
@@ -375,7 +442,8 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
                     return _history(symbol, yahoo_sym, parsed, '사용자 CSV', attempts_used, chart_range,
                                     note='공개 조회 실패로 사용자가 저장한 종가를 사용했습니다.')
 
-        cached = _read_cache(path, yahoo_sym, chart_range, FALLBACK_CACHE_DAYS * 86400, now_epoch)
+        cached = _read_cache(path, yahoo_sym, chart_range, FALLBACK_CACHE_DAYS * 86400, now_epoch,
+                             require_current=False)
         if _recent(cached, today):
             return _history(symbol, yahoo_sym, cached, cached['provider'], attempts_used, chart_range, cached=True,
                             note='공개 조회 실패로 최근에 저장한 종가를 사용했습니다.')
@@ -388,7 +456,7 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             fallback = get_price_history(
                 symbol, yahoo_symbol=yahoo_sym, cache_dir=directory, ttl=ttl,
                 attempts=attempts, timeout=timeout, fetch=fetch_short, sleep=sleep,
-                asset_type=asset_type, market=market, import_dir=import_dir)
+                asset_type=asset_type, market=market, import_dir=import_dir, now=now_epoch)
             fallback["attempts"] = attempts_used
             fallback["extended_history_reason"] = detail
             return fallback

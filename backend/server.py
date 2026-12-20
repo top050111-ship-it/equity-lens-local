@@ -92,27 +92,92 @@ def timestamp(v):
     return dt.isoformat()
 
 
+class ImportRejected(ValueError):
+    """A well-formed import the local model cannot represent.
+
+    The message is shown to the user as the 422 reason, unlike the
+    generic format error for malformed files, so it must say what
+    cannot be imported, why, and what to do instead.
+    """
+
+
+# Keep in sync with the same warning in frontend/src/lib/data.ts,
+# which converts value snapshots before they reach this server.
+VALUE_SNAPSHOT_WARNING = (
+    '원화 평가액만 있는 스냅샷을 로컬 형식으로 변환했습니다. 수량 1과 가격은 실제 보유 수량·주당 가격이 '
+    '아니라 종목별 원화 평가액을 보존하기 위한 자리표시자입니다(USD 종목의 가격 자리표시자도 원화 평가액입니다). '
+    '실제 수량·가격이 필요하면 수기 입력으로 다시 입력하세요.')
+WEIGHT_SNAPSHOT_REJECTION = (
+    '비중만 있는 호스팅 스냅샷은 로컬 포트폴리오로 가져올 수 없습니다. 로컬 모델은 종목별 원화 평가액'
+    '(또는 수량·가격과 총액)이 필요해 비중만으로는 평가액을 만들 수 없습니다. 호스팅에서 수량·가격 또는 '
+    '원화 평가액 방식으로 다시 입력해 만든 보고서·내보내기를 가져오거나, 로컬 수기 입력에 직접 입력하세요.')
+
+
 def snapshot(raw):
     if not isinstance(raw, dict):
         raise ValueError('snapshot must be object')
+    raw_positions = raw.get('positions')
+    if not isinstance(raw_positions, list) or any(not isinstance(p, dict) for p in raw_positions):
+        raise ValueError('positions must be a list of objects')
+    if raw.get('as_of') is None:
+        raise ValueError('as_of required')
     result = {k:raw[k] for k in ('scope','stream_status','holdings_source','fallback_reason') if k in raw}
     if raw.get('account_checked_at') is not None:
         result['account_checked_at'] = timestamp(raw['account_checked_at'])
-    result.update(as_of=timestamp(raw['as_of']), valuation_at=timestamp(raw.get('valuation_at', raw['as_of'])),
-                  calculated_equity_value_krw=numeric(raw['calculated_equity_value_krw']), warnings=raw.get('warnings', []))
+    warnings = raw.get('warnings') if isinstance(raw.get('warnings'), list) else []
+    warnings = [warning for warning in warnings if isinstance(warning, str)]
+    result.update(as_of=timestamp(raw['as_of']),
+                  valuation_at=timestamp(raw.get('valuation_at') or raw['as_of']))
     positions = []
-    for p in raw['positions']:
-        if p['currency'] not in ('USD','KRW'):
+    converted_from_value = False
+    for p in raw_positions:
+        if p.get('currency') not in ('USD','KRW'):
             raise ValueError('currency')
         row: dict[str, object] = {k:str(p.get(k,'')) for k in ('symbol','name','market','currency','price_quality','price_source')}
-        row.update(quantity=numeric(p['quantity']), price=numeric(p['price']),
-                   value_krw=numeric(p.get('value_krw',p.get('val_krw'))),
+        if not row['name']:
+            row['name'] = row['symbol']
+        value = p.get('value_krw', p.get('val_krw'))
+        if p.get('quantity') is not None and p.get('price') is not None:
+            quantity, price = numeric(p['quantity']), numeric(p['price'])
+            if value is None:
+                raise ValueError('value_krw required with quantity/price')
+        elif value is not None:
+            # Hosted value-basis snapshot: only the KRW valuation is
+            # known, quantity and per-share price cannot be derived
+            # from it. The local model requires both, so store a
+            # placeholder (quantity 1, price = the KRW value) that
+            # preserves each position's value and weight, and say so
+            # in warnings instead of silently inventing holdings.
+            quantity, price = 1, numeric(value)
+            row['price_quality'] = '수량·가격 미확인'
+            row['price_source'] = '원화 평가액 변환'
+            converted_from_value = True
+        elif raw.get('basis') == 'weight' or p.get('weight_pct') is not None:
+            # Hosted weight-basis snapshot: no KRW amount exists to
+            # convert, and inventing a total would fabricate values.
+            raise ImportRejected(WEIGHT_SNAPSHOT_REJECTION)
+        else:
+            raise ImportRejected(
+                '종목에 수량·가격도 원화 평가액도 없어 로컬 포트폴리오로 가져올 수 없습니다. '
+                '수량·가격 또는 원화 평가액이 있는 파일을 선택하거나, 로컬 수기 입력에 직접 입력하세요.')
+        row.update(quantity=quantity, price=price, value_krw=numeric(value),
                    price_at=timestamp(p['price_at']) if p.get('price_at') else None)
-        row['weight_pct'] = row['value_krw']/result['calculated_equity_value_krw']*100 if result['calculated_equity_value_krw'] else 0
         positions.append(row)
     total = sum(p['value_krw'] for p in positions)
+    declared = raw.get('calculated_equity_value_krw')
+    if declared is None and not positions:
+        raise ValueError('calculated_equity_value_krw required')
+    # A value-basis snapshot declares its total; if it is absent the
+    # position values themselves are the total. A weight-basis
+    # snapshot declares None and is rejected above, never totalled.
+    result['calculated_equity_value_krw'] = numeric(declared) if declared is not None else total
+    for row in positions:
+        row['weight_pct'] = row['value_krw']/result['calculated_equity_value_krw']*100 if result['calculated_equity_value_krw'] else 0
     if len(positions)>100 or len({p['symbol'] for p in positions})!=len(positions) or abs(total-result['calculated_equity_value_krw'])>max(1,total*1e-8):
         raise ValueError('position totals or symbols')
+    if converted_from_value and VALUE_SNAPSHOT_WARNING not in warnings:
+        warnings.append(VALUE_SNAPSHOT_WARNING)
+    result['warnings'] = warnings
     result['positions'] = positions
     return result
 
@@ -260,7 +325,8 @@ def report(raw):
     # for API readers and for a future frontend display.
     if isinstance(raw.get('price_history_status'), dict):
         _ph_fields = ('status', 'symbol', 'yahoo_symbol', 'data_points', 'as_of',
-                      'cached', 'attempts', 'reason', 'source')
+                      'cached', 'attempts', 'reason', 'source',
+                      'partial_session_excluded', 'complete_through')
         result['price_history_status'] = {
             symbol: {k: entry[k] for k in _ph_fields if k in entry}
             for symbol, entry in list(raw['price_history_status'].items())[:100]
@@ -405,6 +471,11 @@ async def import_workspace(request: Request):
         r=report(packet['report']) if packet.get('report') is not None else None
         if s is None and r is None:
             raise ValueError()
+    except ImportRejected as exc:
+        # A representable-format problem (e.g. weight-only snapshot):
+        # the specific reason and alternative reach the user instead
+        # of the generic format error below.
+        fail(str(exc),422)
     except (ValueError,KeyError,TypeError,AttributeError):
         fail('포트폴리오 또는 보고서 형식이 맞지 않습니다. analysis_status.json은 보고서가 아닙니다.',422)
     with job_lock:
@@ -414,7 +485,10 @@ async def import_workspace(request: Request):
             write_private(DATA/'latest_portfolio.json',s)
         if r is not None:
             write_private(DATA/'imported_report.json',r)
-    return {'ok':True}
+    # Conversion warnings (e.g. value snapshot placeholders) are
+    # returned so the import UI can show them at import time; they
+    # are also stored in the snapshot's own warnings.
+    return {'ok':True,'warnings':s['warnings'] if s is not None else []}
 
 
 def run_job(current):

@@ -8,15 +8,20 @@ from datetime import datetime, timedelta
 import math
 import re
 from urllib.parse import quote, urlencode
-from zoneinfo import ZoneInfo
 
 from defusedxml import ElementTree
 
 from common import NetworkError, age_seconds, decimal, request, stamp
+from market_sessions import NEW_YORK, SEOUL, current_session, last_completed_session, local_now
 
 NAVER_KR = '네이버페이 증권'
 NAVER_US = '네이버페이 증권(미국)'
 NASDAQ = 'Nasdaq'
+
+# Exchange timezone each provider's session dates are judged in. The
+# completed-session policy (market_sessions) is identical for all of
+# them: a still-open session's partial bar is never adopted as a close.
+PROVIDER_TIMEZONES = {NAVER_KR: SEOUL, NAVER_US: NEW_YORK, NASDAQ: NEW_YORK}
 
 _BROWSER_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
@@ -33,15 +38,28 @@ def _number(value):
     return result if math.isfinite(result) else None
 
 
-def _series(rows, date_format, through):
+def _series(rows, date_format, through, partial_day=None):
+    """Build a series of completed sessions only.
+
+    ``through`` is the last completed session date; bars after it are
+    dropped. When a dropped bar is the still-open session
+    (``partial_day``), the result names it in
+    ``partial_session_excluded`` so the exclusion is explicit, never
+    silent.
+    """
     sessions = {}
+    partial_excluded = None
     for raw_day, raw_close, raw_volume in rows:
         try:
             day = datetime.strptime(str(raw_day).strip(), date_format).date()
         except ValueError:
             continue
         close = _number(raw_close)
-        if day > through or close is None or close <= 0:
+        if close is None or close <= 0:
+            continue
+        if day > through:
+            if partial_day is not None and day == partial_day:
+                partial_excluded = day.isoformat()
             continue
         volume = _number(raw_volume)
         sessions[day.isoformat()] = close, volume if volume is not None and volume >= 0 else None
@@ -50,11 +68,16 @@ def _series(rows, date_format, through):
         raise ValueError('유효한 일별 종가 없음')
     closes, volumes = zip(*(sessions[day] for day in dates))
     return {'dates': dates, 'closes': list(closes),
-            'volumes': list(volumes) if None not in volumes else None}
+            'volumes': list(volumes) if None not in volumes else None,
+            'partial_session_excluded': partial_excluded}
 
 
-def read_import(path, today):
-    """Read a per-ticker CSV with date and close columns and optional volume."""
+def read_import(path, through, partial_day=None):
+    """Read a per-ticker CSV with date and close columns and optional volume.
+
+    ``through`` is the last completed session date, so a same-day
+    intraday row in the file is not adopted as a close either.
+    """
     with path.open(encoding='utf-8-sig', newline='') as stream:
         reader = csv.reader(stream)
         fields = [value.strip().lower() for value in next(reader, ())]
@@ -62,10 +85,10 @@ def read_import(path, today):
             raise ValueError('CSV에 date 및 close 열이 필요합니다.')
         rows = (dict(zip(fields, row)) for row in reader)
         return _series(((row.get('date'), row.get('close'), row.get('volume'))
-                        for row in rows), '%Y-%m-%d', today)
+                        for row in rows), '%Y-%m-%d', through, partial_day)
 
 
-def fetch_naver(yahoo_symbol, timeout):
+def fetch_naver(yahoo_symbol, timeout, now=None):
     ticker = yahoo_symbol.split('.')[0]
     url = 'https://fchart.stock.naver.com/sise.nhn?' + urlencode(
         dict(symbol=ticker, timeframe='day', count=270, requestType=0))
@@ -79,13 +102,19 @@ def fetch_naver(yahoo_symbol, timeout):
     if chart is None or chart.get('symbol', ticker) != ticker:
         raise ValueError('종목이 일치하는 네이버 가격 이력이 없습니다.')
     rows = (item.get('data', '').split('|') for item in chart.findall('item'))
-    today = datetime.now(ZoneInfo('Asia/Seoul')).date()
+    # KOSPI/KOSDAQ regular close is 15:30 Asia/Seoul; before that the
+    # same-day bar is partial and must not be adopted as a close.
+    through = last_completed_session(SEOUL, now)
     return _series(((row[0], row[4], row[5]) for row in rows if len(row) >= 6),
-                   '%Y%m%d', today)
+                   '%Y%m%d', through, current_session(SEOUL, now))
 
 
-def fetch_nasdaq(ticker, asset_type, timeout):
-    today = datetime.now(ZoneInfo('America/New_York')).date()
+def fetch_nasdaq(ticker, asset_type, timeout, now=None):
+    today = local_now(NEW_YORK, now).date()
+    # US regular close is 16:00 America/New_York; the request window may
+    # include today, but only completed sessions are adopted.
+    through = last_completed_session(NEW_YORK, now)
+    partial_day = current_session(NEW_YORK, now)
     asset_classes = ('etf', 'stocks') if asset_type == 'fund' else ('stocks', 'etf')
     base = 'https://api.nasdaq.com/api/quote/' + quote(ticker, safe='') + '/historical?'
     headers = {**_BROWSER_HEADERS, 'Accept-Language': 'en-US,en;q=0.9',
@@ -107,7 +136,8 @@ def fetch_nasdaq(ticker, asset_type, timeout):
         rows = table.get('rows') if isinstance(table, dict) else None
         if isinstance(rows, list) and rows:
             return _series(((row.get('date'), row.get('close'), row.get('volume'))
-                            for row in rows if isinstance(row, dict)), '%m/%d/%Y', today)
+                            for row in rows if isinstance(row, dict)), '%m/%d/%Y',
+                           through, partial_day)
     raise ValueError('종목이 일치하는 Nasdaq 가격 이력이 없습니다.')
 
 
@@ -123,14 +153,19 @@ def _naver_us_codes(symbol, market):
     return ticker, ticker + '.K', ticker + '.O'
 
 
-def fetch_naver_us(symbol, market, timeout):
+def fetch_naver_us(symbol, market, timeout, now=None):
     """Read the overseas daily chart using Naver's listing-specific code."""
     codes = _naver_us_codes(symbol, 'NASDAQ' if market == 'NASDAQ' else None)
-    now = datetime.now(ZoneInfo('America/New_York'))
-    through = now.date() - timedelta(days=int(now.hour < 16))
+    # Same completed-session policy as every other provider: US regular
+    # close 16:00 America/New_York (this replaces the old hour<16 rule,
+    # which also let a weekend date through as the bound).
+    through = last_completed_session(NEW_YORK, now)
     start = through - timedelta(days=370)
     recent_session = (through - timedelta(days=7)).isoformat()
-    query = urlencode(dict(startDateTime=f'{start:%Y%m%d}0000', endDateTime=f'{through:%Y%m%d}2359'))
+    # Ask through today so a partial bar, when present, is seen and
+    # explicitly excluded instead of silently absent.
+    today = local_now(NEW_YORK, now).date()
+    query = urlencode(dict(startDateTime=f'{start:%Y%m%d}0000', endDateTime=f'{today:%Y%m%d}2359'))
     headers = {**_BROWSER_HEADERS, 'Referer': 'https://m.stock.naver.com/'}
     for code in codes:
         url = 'https://api.stock.naver.com/chart/foreign/item/' + quote(code, safe='') + '/day?' + query
@@ -144,7 +179,8 @@ def fetch_naver_us(symbol, market, timeout):
             continue
         try:
             series = _series(((row.get('localDate'), row.get('closePrice'), row.get('accumulatedTradingVolume'))
-                              for row in rows if isinstance(row, dict)), '%Y%m%d', through)
+                              for row in rows if isinstance(row, dict)), '%Y%m%d',
+                             through, current_session(NEW_YORK, now))
         except ValueError:
             continue
         if series['dates'][-1] >= recent_session:
@@ -162,12 +198,12 @@ def alternate_sources(symbol, yahoo_symbol):
     return ()
 
 
-def fetch_alternate(provider, symbol, yahoo_symbol, market, asset_type, timeout):
+def fetch_alternate(provider, symbol, yahoo_symbol, market, asset_type, timeout, now=None):
     if provider == NAVER_KR:
-        return fetch_naver(yahoo_symbol, timeout)
+        return fetch_naver(yahoo_symbol, timeout, now)
     if provider == NAVER_US:
-        return fetch_naver_us(symbol, market, timeout)
-    return fetch_nasdaq(yahoo_symbol, asset_type, timeout)
+        return fetch_naver_us(symbol, market, timeout, now)
+    return fetch_nasdaq(yahoo_symbol, asset_type, timeout, now)
 
 
 def fetch_naver_quote(yahoo_symbol, timeout=5):

@@ -365,6 +365,10 @@ def _price_history_status_entry(history):
         entry['reason'] = str(history['reason'])
     if history.get('source'):
         entry['source'] = str(history['source'])
+    if history.get('partial_session_excluded'):
+        entry['partial_session_excluded'] = str(history['partial_session_excluded'])
+    if history.get('complete_through'):
+        entry['complete_through'] = str(history['complete_through'])
     return entry
 
 
@@ -448,6 +452,10 @@ def run_technical_agent(snapshot, sources, config=None, price_history_fn=None, *
         except Exception as exc:
             technical[symbol] = {'status': 'missing',
                                  'reason': type(exc).__name__ + ': ' + str(exc)[:120]}
+        excluded = price_history_status[symbol].get('partial_session_excluded')
+        if excluded and isinstance(technical[symbol].get('warnings'), list):
+            technical[symbol]['warnings'].append(
+                f'미완성 당일 세션({excluded})의 부분봉은 종가로 채택하지 않아 지표에서 제외했습니다.')
     return {'technical_analysis': technical, 'price_history_status': price_history_status}
 
 

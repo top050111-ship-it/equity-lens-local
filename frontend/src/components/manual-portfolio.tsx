@@ -3,13 +3,14 @@ import {Plus, Trash2} from "lucide-react";
 import {AppShell} from "./app-shell";
 import {Button} from "./ui/button";
 import {Input} from "./ui/input";
+import {emptyManualPosition, manualPortfolioDirty,
+        type ManualPosition as Position, type ManualSavedPortfolio as Portfolio}
+  from "./manual-portfolio-state";
 
-type Position = {symbol:string; name:string; market:string; asset_type:string; quantity:string; price:string};
 type Row = Position & {id:number};
-type Portfolio = {revision:string|null; positions:Position[]; usd_krw:string|null; quote_at:string|null};
 const markets = ["KOSPI", "KOSDAQ", "NASDAQ", "NYSE", "AMEX"];
 const domestic = (market:string) => market === "KOSPI" || market === "KOSDAQ";
-const emptyRow = (id:number):Row => ({id,symbol:"",name:"",market:"NASDAQ",asset_type:"auto",quantity:"",price:""});
+const emptyRow = (id:number):Row => ({id,...emptyManualPosition()});
 
 function localDateTime(value:string|null) {
   if (!value) return "";
@@ -25,7 +26,19 @@ export function ManualPortfolio() {
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState("");
   const nextId = useRef(1);
+  const leaving = useRef(false);
   const hasUSD = rows.some(row=>!domestic(row.market));
+  // Same unsaved-edit pattern as the hosted panel: edits are compared
+  // against the loaded portfolio, shown as dirty, and guarded on page
+  // leave (the sidebar links are full page loads).
+  const dirty = saved !== null && manualPortfolioDirty(
+    rows.map(({id:_,...row})=>row), saved, fx, time, localDateTime(saved.quote_at));
+  useEffect(()=>{
+    if (!dirty) return;
+    const warn = (event:BeforeUnloadEvent)=>{ if (!leaving.current) event.preventDefault(); };
+    window.addEventListener("beforeunload",warn);
+    return ()=>window.removeEventListener("beforeunload",warn);
+  },[dirty]);
 
   useEffect(()=>{
     const controller = new AbortController();
@@ -60,6 +73,7 @@ export function ManualPortfolio() {
       });
       const result = await response.json();
       if (!response.ok) throw Error(result.error || "입력값을 확인하세요.");
+      leaving.current = true;
       window.location.assign("/dashboard?source=manual");
     } catch (e) {
       setError(e instanceof Error ? e.message : "저장에 실패했습니다."); setBusy(false);
@@ -74,6 +88,8 @@ export function ManualPortfolio() {
     <form onSubmit={save} className="manual-form"><fieldset disabled={busy}>
       <section className="panel settings-panel">
         <h2>보유 종목</h2>
+        <p role="status">{dirty ? "저장되지 않은 변경이 있습니다. 저장하기 전에 페이지를 떠나면 사라집니다."
+          : saved.revision ? "저장된 내역과 같습니다." : "아직 저장 전입니다."}</p>
         {rows.map((row,index)=><fieldset key={row.id} className="holding-row">
           <legend>종목 {index+1}</legend>
           <div className="holding-fields">

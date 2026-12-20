@@ -174,13 +174,20 @@ def _empty_indicators():
 
 
 def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | None = None,
-                      dates: list[str] | None = None) -> dict:
+                      dates: list[str] | None = None, *, last_bar_partial: bool = False) -> dict:
     """Compute technical indicators from price history.
 
     Returns {"symbol", "indicators", "signals", "as_of", "data_points",
     "warnings", "disclaimer"} plus "status" ("ok" or "insufficient_data")
     and, only for insufficient data, "reason". Indicators that cannot be
     computed from the supplied history are None, never invented.
+
+    Collection normally excludes the still-open session's partial bar
+    (see market_sessions). ``last_bar_partial`` is the defense for a
+    caller that nevertheless supplies one: the volume ratio compares a
+    partial day's volume with full-day averages and is structurally
+    distorted, so volume indicators and signals are suppressed and a
+    warning is attached instead of presenting them as observations.
     """
     reason = _validate(closes, volumes, dates)
     base = {
@@ -202,12 +209,16 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
     upper, middle, lower, bandwidth, pct_b, prev_bandwidth = _bollinger(closes)
     support, resistance = _support_resistance(closes)
 
-    if volumes is not None and len(volumes) >= VOLUME_PERIOD:
+    if last_bar_partial:
+        warnings.append("마지막 봉이 장중 미완성 부분봉이라 종가가 아니며, "
+                        "거래량 비율 등 거래량 지표와 신호는 왜곡을 막기 위해 계산하지 않았습니다.")
+        avg_volume, volume_ratio = None, None
+    elif volumes is not None and len(volumes) >= VOLUME_PERIOD:
         avg_volume = sum(volumes[-VOLUME_PERIOD:]) / VOLUME_PERIOD
         volume_ratio = volumes[-1] / avg_volume if avg_volume else None
     else:
         avg_volume, volume_ratio = None, None
-    if volumes is None:
+    if volumes is None and not last_bar_partial:
         warnings.append("거래량 자료가 없어 거래량 지표를 계산할 수 없습니다.")
 
     if ma20 is not None and ma50 is not None and ma200 is not None:

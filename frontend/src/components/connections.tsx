@@ -25,7 +25,11 @@ export function Connections({user}:{user:string}){
    const clean=packetSchema.parse(packet);
    const r=await fetch("/api/workspace",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(clean)});
    const d=await r.json();if(!r.ok)throw Error(d.error);
-   toast.success("저장했습니다. 내 포트폴리오에서 확인하세요.");setFiles([]);await refresh();
+   // Conversion warnings (e.g. a value snapshot's quantity/price
+   // placeholders) must be visible at import time, not only stored.
+   if(Array.isArray(d.warnings)&&d.warnings.length)toast.warning(d.warnings.join(" "));
+   else toast.success("저장했습니다. 내 포트폴리오에서 확인하세요.");
+   setFiles([]);await refresh();
   }catch(e){toast.error(e instanceof Error?e.message:"가져오기 실패");}finally{setBusy(false);}
  }
  return <AppShell active="connect" user={user}><Toaster richColors/>

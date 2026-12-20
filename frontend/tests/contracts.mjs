@@ -71,5 +71,19 @@ try {
  const invalidOptional = reportSchema.parse({...legacy,portfolio_scenarios:{...scenario,coverage_pct:200}});
  assert.equal(invalidOptional.portfolio_scenarios, undefined);
  assert.equal(mainReportComplete(invalidOptional), true);
- console.log('Frontend contracts passed (18 assertions)');
+ // Hosted value/weight snapshots through the local import schema:
+ // value converts with labelled placeholders and a warning, weight
+ // is rejected with the reason and the alternative.
+ const hostedRow = {symbol:'FAMALPHA',name:'FAMALPHA',market:'NASDAQ',currency:'USD',
+   asset_type:'auto',price_source:'사용자 입력',price_at:at,price_quality:'입력 기준일'};
+ const valueSnapshot = snapshotSchema.parse({as_of:at,valuation_at:at,basis:'value',
+   calculated_equity_value_krw:'300000',positions:[{...hostedRow,value_krw:'300000',weight_pct:100}]});
+ assert.deepEqual(valueSnapshot.positions.map(p=>[p.quantity,p.price,p.value_krw,p.weight_pct]),
+   [[1,300000,300000,100]]);
+ assert.equal(valueSnapshot.positions[0].price_quality,'수량·가격 미확인');
+ assert.ok(valueSnapshot.warnings.some(warning=>warning.includes('자리표시자')));
+ assert.throws(()=>snapshotSchema.parse({as_of:at,valuation_at:at,basis:'weight',
+   calculated_equity_value_krw:null,positions:[{...hostedRow,value_krw:null,weight_pct:100}]}),
+   /비중만 있는 호스팅 스냅샷은 로컬 포트폴리오로 가져올 수 없습니다/);
+ console.log('Frontend contracts passed (22 assertions)');
 } finally {fs.rmSync(temp,{force:true});}

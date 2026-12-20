@@ -356,3 +356,21 @@ class HostedTests(unittest.TestCase):
             row = db.execute(select(JOBS).where(JOBS.c.id == job["id"])).mappings().one()
             self.assertEqual((row["owner_id"], row["report_id"], row["status"]), (None, None, "cancelled"))
             self.assertEqual(db.scalar(select(func.count()).select_from(PORTFOLIOS)), 1)
+
+
+class PortfolioDateTests(unittest.TestCase):
+    def test_kst_today_is_not_a_future_valuation_date(self):
+        # Judging "future" in UTC rejected a KST-today portfolio every
+        # Korean morning (00:00-09:00 KST is still yesterday in UTC).
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+
+        from pydantic import ValidationError
+
+        from hosted.portfolio import Portfolio
+
+        kst_today = datetime.now(ZoneInfo("Asia/Seoul")).date()
+        portfolio = Portfolio.model_validate({**SYNTH, "as_of": kst_today.isoformat()})
+        self.assertEqual(portfolio.as_of, kst_today)
+        with self.assertRaises(ValidationError):
+            Portfolio.model_validate({**SYNTH, "as_of": (kst_today + timedelta(days=1)).isoformat()})
