@@ -600,14 +600,21 @@ def _listing_cut_warning(symbol, label, cut):
 
 
 class DART:
-    def __init__(self, cache, api_key=None):
-        # Hosted mode injects the operator key from platform
-        # settings; a personal local key must never arm hosted
-        # collection, so hosted callers always pass it explicitly.
+    def __init__(self, cache, api_key=None, *, cache_only=False):
+        # Hosted mode injects the effective key explicitly (the
+        # account's own data-BYOK key first, else the operator
+        # key from platform settings); a personal local key must
+        # never arm hosted collection by ambient environment.
+        # cache_only is the hosted no-key path: the adapter
+        # serves only an already cached public original and
+        # refuses live requests, so an empty key is explicit
+        # and never falls back to the environment.
         self.key = (api_key if api_key is not None
                     else os.getenv("DART_API_KEY", "")).strip()
         self.cache = cache
-        if not self.key:
+        if cache_only:
+            self.key = ""
+        elif not self.key:
             raise OfficialError("DART", "DART_API_KEY_REQUIRED")
 
     def get(self, path, params=None, raw=False, ttl=3600):

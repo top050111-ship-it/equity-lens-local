@@ -12,7 +12,6 @@ the busy timeout.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from contextlib import contextmanager
 import secrets
 import threading
@@ -160,6 +159,21 @@ BYOK_KEYS = Table("byok_keys", metadata,
     Column("fingerprint", String(16), nullable=False),
     Column("created_at", BigInteger, nullable=False),
     Column("updated_at", BigInteger, nullable=False))
+# Data BYOK keys (FRED/OpenDART): same ciphertext-only contract as
+# BYOK_KEYS, one row per (owner, provider). The AAD field binds the
+# provider ("data_key:fred"), so a ciphertext copied into the other
+# provider's row -- or another account's -- will not decrypt. The
+# plaintext exists only in worker memory during that owner's deep
+# collection; no API ever returns it.
+DATA_PROVIDERS = ("fred", "dart")
+DATA_KEYS = Table("data_keys", metadata,
+    Column("owner_id", ForeignKey("accounts.id", ondelete="CASCADE"),
+           primary_key=True),
+    Column("provider", String(16), primary_key=True),
+    Column("ciphertext", String(1024), nullable=False),
+    Column("fingerprint", String(16), nullable=False),
+    Column("created_at", BigInteger, nullable=False),
+    Column("updated_at", BigInteger, nullable=False))
 # Audit rows carry ids and an event name only: never portfolio, symbol,
 # email or token material. No FK, so an account_deleted row survives the
 # account it describes (as a bare id).
@@ -185,6 +199,7 @@ AUDIT_EVENTS = frozenset({
     "session_revoked", "sessions_revoked_others",
     "admin_role_synced",
     "byok_key_set", "byok_key_deleted",
+    "data_key_set", "data_key_deleted",
     "alerts_dispatched",
 })
 # Admin action reasons are allowlisted codes, never free text, so a
@@ -232,6 +247,11 @@ _AUDIT_DETAILS = {
     "sessions_revoked_others": frozenset({"others"}),
     "byok_key_set": frozenset({"set", "replaced"}),
     "byok_key_deleted": frozenset({"deleted"}),
+    # Provider + action only; never the key or its fingerprint.
+    "data_key_set": frozenset(
+        f"{provider}:{action}" for provider in DATA_PROVIDERS
+        for action in ("set", "replaced")),
+    "data_key_deleted": frozenset(DATA_PROVIDERS),
     "alerts_dispatched": frozenset({"manual"}),
 }
 # actor/target are internal row ids only (accounts, invites, reports):
@@ -534,7 +554,7 @@ class Store:
     # Sequential schema migrations. Each step is idempotent DDL so a
     # pre-migration deployment (tables exist, no version rows) upgrades
     # in place; applied versions are recorded in schema_migrations.
-    MIGRATIONS = (1, 2, 3, 4, 5)
+    MIGRATIONS = (1, 2, 3, 4, 5, 6)
     BASELINE_TABLES = (CONTROL, PUBLIC_RATE, ACCOUNTS, INVITES, SESSIONS,
                        PORTFOLIOS, REPORTS, JOBS, USAGE)
 
@@ -653,6 +673,13 @@ class Store:
                 SESSIONS.c.digest == session_digest)
                 .values(public_id=new_id()))
 
+    def _migrate_6(self, connection):
+        # Data BYOK: per-user FRED/OpenDART keys, ciphertext only.
+        # Additive table; rolling back is a code rollback plus the
+        # documented decrypt-all step, which deletes these rows
+        # rather than ever writing a user key in plaintext.
+        DATA_KEYS.create(connection, checkfirst=True)
+
     def initialize(self):
         """Initialize/migrate the schema as a deployment step, outside API requests."""
         with self.engine.begin() as connection:
@@ -746,6 +773,9 @@ class Store:
         for row in connection.execute(select(BYOK_KEYS)).mappings():
             if self.keyring.classify(row["ciphertext"])[0] != "encrypted":
                 return "transition"
+        for row in connection.execute(select(DATA_KEYS)).mappings():
+            if self.keyring.classify(row["ciphertext"])[0] != "encrypted":
+                return "transition"
         return "on"
 
     def consented(self, connection, account_id, state=None):
@@ -799,8 +829,9 @@ class Store:
         # tolerates a blocked/inactive account, but only the routes
         # that pass it ever answer. That scope is exactly: profile
         # state (GET /session), logout (DELETE /session), session
-        # self-service (list/revoke/revoke-others), BYOK key
-        # deletion (DELETE /byok), account export (full and
+        # self-service (list/revoke/revoke-others), BYOK and data
+        # key deletion (DELETE /byok, DELETE /data-keys/<provider>),
+        # account export (full and
         # portfolio-restore) and account deletion. It is documented
         # for operators in SECURITY.md / the runbook; adding a route
         # here widens what a blocked or unconsented session can do
@@ -1243,7 +1274,7 @@ class Store:
     def set_byok_key(self, connection, owner_id, provider, api_key):
         if not self.keyring.enabled:
             raise Rejected(503, "data_unavailable")
-        from hashlib import sha256 as _sha256
+        from hashlib import pbkdf2_hmac as _pbkdf2
         existing = self.byok_status(connection, owner_id)
         values = {
             "provider": provider,
@@ -1255,9 +1286,11 @@ class Store:
             # leaked row could be rainbow-checked against alone.
             # (Rows written before this keep their old fingerprint
             # until the key is re-registered.)
-            "fingerprint": hashlib.pbkdf2_hmac(
-                "sha256", api_key.encode(), owner_id.encode(),
-                100_000).hex()[:8],
+            # PBKDF2, not a bare fast hash: a leaked fingerprint
+            # row must not be cheap to dictionary-check.
+            "fingerprint": _pbkdf2(
+                "sha256", api_key.encode(),
+                f"byok:{owner_id}".encode(), 100_000).hex()[:8],
             "updated_at": epoch(),
         }
         if existing is None:
@@ -1299,6 +1332,83 @@ class Store:
         except DecryptionError:
             raise Rejected(503, "data_unavailable") from None
 
+    # --- Data BYOK keys (FRED/OpenDART) ----------------------------
+    def data_key_statuses(self, connection, owner_id):
+        """{provider: status|None}; status never carries the key."""
+        rows = {row["provider"]: row for row in connection.execute(
+            select(DATA_KEYS).where(
+                DATA_KEYS.c.owner_id == owner_id)).mappings()}
+        return {provider: (
+            {"provider": provider,
+             "fingerprint": rows[provider]["fingerprint"],
+             "created_at": rows[provider]["created_at"],
+             "updated_at": rows[provider]["updated_at"]}
+            if provider in rows else None)
+            for provider in DATA_PROVIDERS}
+
+    def set_data_key(self, connection, owner_id, provider, api_key):
+        if provider not in DATA_PROVIDERS:
+            raise Rejected(422, "invalid_input")
+        if not self.keyring.enabled:
+            # Same policy as model BYOK: no encryption, no storage.
+            raise Rejected(503, "data_unavailable")
+        from hashlib import pbkdf2_hmac as _pbkdf2
+        existing = self.data_key_statuses(
+            connection, owner_id)[provider]
+        values = {
+            "ciphertext": self.keyring.encrypt_text(
+                owner_id, "data_key:" + provider, api_key),
+            # Owner+provider-salted fingerprint, as for BYOK: the
+            # same key registered by two accounts (or for both
+            # providers) shows different fingerprints, and the
+            # stored value is not a bare hash of the key.
+            "fingerprint": _pbkdf2(
+                "sha256", api_key.encode(),
+                f"data_key:{owner_id}:{provider}".encode(),
+                100_000).hex()[:8],
+            "updated_at": epoch(),
+        }
+        if existing is None:
+            connection.execute(insert(DATA_KEYS).values(
+                owner_id=owner_id, provider=provider,
+                created_at=epoch(), **values))
+        else:
+            connection.execute(update(DATA_KEYS).where(
+                DATA_KEYS.c.owner_id == owner_id,
+                DATA_KEYS.c.provider == provider).values(**values))
+        self.audit(connection, owner_id, owner_id, "data_key_set",
+                   provider + (":replaced" if existing else ":set"))
+        return self.data_key_statuses(connection, owner_id)[provider]
+
+    def delete_data_key(self, connection, owner_id, provider):
+        if provider not in DATA_PROVIDERS:
+            raise Rejected(422, "invalid_input")
+        removed = connection.execute(delete(DATA_KEYS).where(
+            DATA_KEYS.c.owner_id == owner_id,
+            DATA_KEYS.c.provider == provider)).rowcount
+        # No job cancellation: data keys are read at collection
+        # time, so a queued deep job simply collects without the
+        # deleted key (operator path or an honest partial). There
+        # is no billing lane to stop, unlike model BYOK.
+        if removed:
+            self.audit(connection, owner_id, owner_id,
+                       "data_key_deleted", provider)
+        return bool(removed)
+
+    def data_key(self, connection, owner_id, provider):
+        """Plaintext key for one collection, or None. Memory only."""
+        from .crypto import DecryptionError
+        row = connection.execute(select(DATA_KEYS.c.ciphertext).where(
+            DATA_KEYS.c.owner_id == owner_id,
+            DATA_KEYS.c.provider == provider)).scalar_one_or_none()
+        if row is None:
+            return None
+        try:
+            return self.keyring.decrypt_text(
+                owner_id, "data_key:" + provider, row)
+        except DecryptionError:
+            raise Rejected(503, "data_unavailable") from None
+
     # --- Stage 4 encryption migration / rollback -------------------
     _ENCRYPTED_FIELDS = (("portfolios", "data", "portfolio"),
                          ("reports", "snapshot", "snapshot"),
@@ -1320,8 +1430,8 @@ class Store:
     def encryption_inventory(self, connection):
         """Counts only: plaintext vs per-key encrypted fields.
 
-        BYOK key rows are included (top-level totals and a
-        byok_keys breakdown): a plaintext BYOK row -- which the
+        BYOK and data key rows are included (top-level totals and
+        byok_keys/data_keys breakdowns): a plaintext key row -- which the
         write path never produces -- would count as plaintext
         here instead of hiding outside the inventory. Shape is
         validated (crypto.Keyring.classify), not just sniffed:
@@ -1334,6 +1444,9 @@ class Store:
         counts = {"plaintext": 0, "encrypted": {}, "null": 0,
                   "unknown_key": 0, "invalid": 0,
                   "byok_keys": {"total": 0, "plaintext": 0,
+                                "encrypted": {}, "unknown_key": 0,
+                                "invalid": 0},
+                  "data_keys": {"total": 0, "plaintext": 0,
                                 "encrypted": {}, "unknown_key": 0,
                                 "invalid": 0}}
 
@@ -1358,6 +1471,9 @@ class Store:
         for row in connection.execute(select(BYOK_KEYS)).mappings():
             counts["byok_keys"]["total"] += 1
             tally(row["ciphertext"], counts["byok_keys"])
+        for row in connection.execute(select(DATA_KEYS)).mappings():
+            counts["data_keys"]["total"] += 1
+            tally(row["ciphertext"], counts["data_keys"])
         return counts
 
     def reencrypt_all(self, connection):
@@ -1394,6 +1510,21 @@ class Store:
                 {column: self.encode_field(row["owner_id"], field,
                                            plain, row_id=row_id)}))
             converted += 1
+        # Data key ciphertexts rotate with the same keyring.
+        for row in connection.execute(select(DATA_KEYS)).mappings().all():
+            if self.keyring.key_id_of(row["ciphertext"]) == \
+                    self.keyring.active_id:
+                continue
+            plain = self.data_key(
+                connection, row["owner_id"], row["provider"])
+            connection.execute(update(DATA_KEYS).where(
+                DATA_KEYS.c.owner_id == row["owner_id"],
+                DATA_KEYS.c.provider == row["provider"]).values(
+                ciphertext=self.keyring.encrypt_text(
+                    row["owner_id"],
+                    "data_key:" + row["provider"], plain),
+                updated_at=epoch()))
+            converted += 1
         # BYOK ciphertexts rotate with the same keyring.
         for row in connection.execute(select(BYOK_KEYS)).mappings().all():
             if self.keyring.key_id_of(row["ciphertext"]) == \
@@ -1411,8 +1542,9 @@ class Store:
     def decrypt_all(self, connection):
         """Rollback: return content fields to plaintext.
 
-        BYOK keys are deleted, never decrypted to plaintext rows:
-        rolling back encryption must not leave user keys in clear.
+        BYOK and data keys are deleted, never decrypted to
+        plaintext rows: rolling back encryption must not leave
+        user keys in clear.
         The operator command requires an explicit confirmation
         flag; see the runbook before using this.
         """
@@ -1428,7 +1560,9 @@ class Store:
                 key == row["row_key"]).values({column: plain}))
             converted += 1
         removed = connection.execute(delete(BYOK_KEYS)).rowcount
-        return {"decrypted": converted, "byok_keys_deleted": removed}
+        data_removed = connection.execute(delete(DATA_KEYS)).rowcount
+        return {"decrypted": converted, "byok_keys_deleted": removed,
+                "data_keys_deleted": data_removed}
 
     def worker_heartbeat(self, connection):
         connection.execute(update(CONTROL).where(CONTROL.c.id == 1)

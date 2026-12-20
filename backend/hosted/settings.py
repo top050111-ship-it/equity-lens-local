@@ -116,6 +116,11 @@ class Settings:
     dart_enabled: bool = False
     dart_api_key: str = field(default="", repr=False)
     dart_daily_limit: int = DART_DAILY_LIMIT_DEFAULT
+    # FRED macro collection (operator key). Same default-closed
+    # gate shape as DART; a user's own FRED key (data BYOK below)
+    # takes priority over this operator key at collection time.
+    fred_enabled: bool = False
+    fred_api_key: str = field(default="", repr=False)
     price_enabled: bool = False
     price_providers: frozenset[str] = frozenset()
     # Stage 4 gates, every one default-closed or safe-by-default.
@@ -130,6 +135,14 @@ class Settings:
     # Off by default; requires encryption (keys are never stored
     # in plaintext) and never mixes with the operator ledger.
     byok_enabled: bool = False
+    # Data BYOK: users may register their own FRED/OpenDART keys
+    # for report collection (separate from model BYOK above, so
+    # the operator-funded model lane can stay the only AI path
+    # while data keys are user-supplied). Off by default;
+    # requires encryption exactly like model BYOK. Turning it on
+    # is an owner decision documented in the runbook: encryption
+    # keys + EQUITY_HOSTED_DATA_BYOK_ENABLED=1.
+    data_byok_enabled: bool = False
     # OIDC alternative to Sites header trust. Off by default; when
     # on, RS256 ID tokens from exactly this issuer/audience are
     # accepted alongside (not instead of) gateway assertions.
@@ -166,6 +179,14 @@ class Settings:
     @property
     def dart_configured(self) -> bool:
         return self.dart_enabled and bool(self.dart_api_key)
+
+    @property
+    def fred_configured(self) -> bool:
+        return self.fred_enabled and bool(self.fred_api_key)
+
+    @property
+    def data_byok_configured(self) -> bool:
+        return self.data_byok_enabled and self.encryption_configured
 
     @property
     def price_configured(self) -> bool:
@@ -222,6 +243,9 @@ class Settings:
         if self.dart_enabled and (not self.dart_api_key or any(
                 char.isspace() for char in self.dart_api_key)):
             raise ValueError("DART operator key is not configured")
+        if self.fred_enabled and (not self.fred_api_key or any(
+                char.isspace() for char in self.fred_api_key)):
+            raise ValueError("FRED operator key is not configured")
         if self.price_enabled and (
                 not self.price_providers
                 or not self.price_providers <= PRICE_PROVIDERS):
@@ -242,6 +266,8 @@ class Settings:
                     self.provider_model not in PROVIDER_MODELS["openai"]
                     or self.provider_base_url not in PROVIDER_BASE_URLS):
                 raise ValueError("BYOK provider is not fully configured")
+        if self.data_byok_enabled and not self.encryption_keys:
+            raise ValueError("data BYOK requires encryption keys")
         if self.oidc_enabled:
             for value in (self.oidc_issuer, self.oidc_jwks_url):
                 url = urlsplit(value)
@@ -350,8 +376,10 @@ class Settings:
         deep_provider_enabled = flag("DEEP_PROVIDER_ENABLED")
         sec_enabled = flag("SEC_ENABLED")
         dart_enabled = flag("DART_ENABLED")
+        fred_enabled = flag("FRED_ENABLED")
         price_enabled = flag("PRICE_ENABLED")
         if environment == "local" and (sec_enabled or dart_enabled
+                                       or fred_enabled
                                        or price_enabled):
             raise ValueError(
                 "local synthetic mode cannot use real data sources")
@@ -375,6 +403,12 @@ class Settings:
                 raise ValueError("DART operator key is not configured")
         else:
             dart_key = ""
+        fred_key = os.getenv("EQUITY_HOSTED_FRED_API_KEY", "").strip()
+        if fred_enabled:
+            if not fred_key or any(char.isspace() for char in fred_key):
+                raise ValueError("FRED operator key is not configured")
+        else:
+            fred_key = ""
         price_providers = frozenset(
             value.strip().lower() for value in os.getenv(
                 "EQUITY_HOSTED_PRICE_PROVIDERS", "").split(",")
@@ -405,6 +439,20 @@ class Settings:
             raise ValueError("BYOK requires encryption keys")
         if byok_enabled and provider == "disabled":
             raise ValueError("BYOK requires a configured provider kind")
+        data_byok_enabled = flag("DATA_BYOK_ENABLED")
+        if environment == "local" and data_byok_enabled:
+            # Local is synthetic-only: registering/decrypting a
+            # real FRED/OpenDART key there could never be used
+            # (SyntheticMarket never touches it), so refuse the
+            # configuration instead of storing a live credential
+            # for nothing. Same rule as the real-source gates
+            # above; staging/production are unaffected.
+            raise ValueError(
+                "local synthetic mode cannot use data BYOK")
+        if data_byok_enabled and not encryption_keys:
+            # User data keys at rest without encryption is not an
+            # option, exactly like model BYOK.
+            raise ValueError("data BYOK requires encryption keys")
         oidc_enabled = flag("OIDC_ENABLED")
         oidc_issuer = os.getenv("EQUITY_HOSTED_OIDC_ISSUER", "").strip()
         oidc_audience = os.getenv("EQUITY_HOSTED_OIDC_AUDIENCE", "").strip()
@@ -457,12 +505,14 @@ class Settings:
                    dart_enabled=dart_enabled, dart_api_key=dart_key,
                    dart_daily_limit=limit(
                        "DART_DAILY_LIMIT", DART_DAILY_LIMIT_DEFAULT, 20_000),
+                   fred_enabled=fred_enabled, fred_api_key=fred_key,
                    price_enabled=price_enabled,
                    price_providers=price_providers,
                    encryption_keys=encryption_keys,
                    encryption_active_key=encryption_active,
                    require_encryption=require_encryption,
                    byok_enabled=byok_enabled,
+                   data_byok_enabled=data_byok_enabled,
                    oidc_enabled=oidc_enabled, oidc_issuer=oidc_issuer,
                    oidc_audience=oidc_audience, oidc_jwks_url=oidc_jwks,
                    oidc_origin=oidc_origin,

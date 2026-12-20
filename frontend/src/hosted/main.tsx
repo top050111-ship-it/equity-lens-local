@@ -85,7 +85,7 @@ function DataRights({accountId, backupRetentionDays, onLogout, blocked = false}:
         <LogOut size={17}/>로그아웃</button>
     </div>
     {confirm === "delete" && <div className="notice">
-      <p>이 계정의 서버 저장물과 현재 기기의 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.
+      <p>이 계정의 서버 저장물(등록한 개인 키 포함)과 현재 기기의 옛 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.
         라이브 데이터는 즉시 삭제되지만, 삭제 이전 백업에는 최대 {backupRetentionDays}일 동안 사본이 남을 수 있습니다.</p>
       <div className="actions">
         <button type="button" className="danger" disabled={busy} onClick={() => void run(async () => {
@@ -403,7 +403,7 @@ function Workspace({profile, refreshProfile, onLogout}: {
           select={select} start={start} cancel={id => void run(async () => {await api(`/jobs/${id}`, "DELETE"); setJobs(await api<Job[]>("/jobs", "GET", undefined, validJobList));})}
           remove={() => void run(async () => {if (selected) await api(`/reports/${selected.id}`, "DELETE"); await reload(); setSelected(null);})} /></ErrorBoundary>}
         {tab === "connections" && <ErrorBoundary compact label="connections">
-          <Connections key={profile.account_id} account={profile.account_id}/></ErrorBoundary>}
+          <Connections key={profile.account_id}/></ErrorBoundary>}
         {tab === "admin" && profile.role === "admin" && <ErrorBoundary compact label="admin">
           <Admin refreshProfile={refreshProfile}
           invite={invite} setInvite={setInvite} inviteGuard={inviteGuard}/></ErrorBoundary>}
@@ -427,7 +427,7 @@ function Workspace({profile, refreshProfile, onLogout}: {
                 setNotice("포트폴리오 복원 파일을 내려받았습니다. 보고서 본문은 포함되지 않으며, 이 파일은 언제든 다시 가져올 수 있습니다.");
               })}>포트폴리오 복원 파일</button>
               {!confirm && <button className="secondary" onClick={() => setConfirm(true)}>계정 삭제</button>}</div>
-            {confirm && <div className="notice"><p>이 계정의 서버 저장물과 현재 기기의 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.
+            {confirm && <div className="notice"><p>이 계정의 서버 저장물(등록한 개인 키 포함)과 현재 기기의 옛 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.
               라이브 데이터는 즉시 삭제되지만, 삭제 이전 백업에는 최대 {profile.backup_retention_days}일 동안 사본이 남을 수 있습니다.</p>
               {hasUnsaved && <p role="alert" className="alert">{unsavedRisks.join("과 ")}도 함께 사라집니다.</p>}
               <div className="actions"><button className="danger" disabled={busy} onClick={() => void run(async () => {

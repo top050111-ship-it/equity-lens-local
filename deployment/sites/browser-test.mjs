@@ -172,31 +172,23 @@ try {
   await bob.getByRole("heading", {name: "보고서 보관함"}).waitFor();
   assert.deepEqual(await (await bob.request.get(origin + "/api/hosted/reports")).json(), []);
 
-  const fakeKey = "mock-fred-browserFixture";
-  const phrase = "browser synthetic passphrase";
+  // Data BYOK is off in the synthetic fixture (no encryption
+  // keys): the connections tab shows both provider cards with
+  // registration disabled and no key input to type into.
   await alice.getByRole("button", {name: "데이터 연결"}).click();
-  await alice.getByRole("button", {name: "모의 키 등록"}).click();
-  await alice.getByLabel("FRED 모의 키").fill(fakeKey);
-  await alice.getByLabel("암호 문구").fill(phrase);
-  await alice.getByRole("button", {name: "암호화해 저장"}).click();
-  await alice.getByText("해제됨", {exact: true}).waitFor();
-  const vault = await alice.evaluate(() => Object.entries(localStorage).find(([key]) => key.startsWith("equity-lens:data-vault:")));
-  assert.ok(vault);
-  assert.doesNotMatch(vault[1], /browserFixture|passphrase/);
-  const ciphertext = JSON.parse(vault[1]).ciphertext;
-  await alice.getByRole("button", {name: "잠그기", exact: true}).click();
-  await alice.getByRole("button", {name: "보관함 해제"}).click();
-  await alice.getByLabel("암호 문구").fill(phrase);
-  await alice.getByRole("button", {name: "해제 확인"}).click();
-  await alice.getByRole("button", {name: "모의 연결 확인"}).click();
-  await alice.getByText("모의 키 형식 확인 완료").waitFor();
-  if (output) await alice.screenshot({path: resolve(output, "equity-lens-device-vault.png"), fullPage: true});
+  await alice.getByRole("heading", {name: "FRED 거시 지표"}).waitFor();
+  await alice.getByRole("heading", {name: "OpenDART 공시"}).waitFor();
+  await alice.getByText("현재 운영자가 개인 데이터 키 등록을 켜지 않았습니다.",
+                        {exact: false}).waitFor();
+  assert.equal(await alice.getByLabel("FRED API 키").count(), 0);
+  assert.equal(await alice.getByLabel("OpenDART API 키").count(), 0);
+  if (output) await alice.screenshot({path: resolve(output, "equity-lens-data-keys.png"), fullPage: true});
   await alice.getByRole("button", {name: "로그아웃"}).click();
   await alice.getByRole("link", {name: "bob", exact: true}).waitFor();
   await alice.getByRole("link", {name: "bob", exact: true}).click();
   await alice.getByRole("button", {name: "내 공간 열기"}).click();
   await alice.getByRole("button", {name: "데이터 연결"}).click();
-  await alice.getByText("설정 전", {exact: true}).waitFor();
+  await alice.getByText("미설정", {exact: true}).first().waitFor();
   await bob.getByRole("button", {name: "계정 설정"}).click();
   await bob.getByRole("button", {name: "계정 삭제", exact: true}).click();
   await bob.getByRole("button", {name: "계정과 저장물 삭제 확인"}).click();
@@ -205,9 +197,9 @@ try {
 
   assert.equal(allTraffic.every(item => item.url.startsWith(origin)), true);
   const transmissions = allTraffic.map(item => item.data).join("\n");
-  for (const value of [fakeKey, phrase, ciphertext, sensitiveColumn]) assert.equal(transmissions.includes(value), false);
+  for (const value of [sensitiveColumn]) assert.equal(transmissions.includes(value), false);
   assert.deepEqual(errors, []);
-  console.log("Chromium verified login through a Host-rewriting proxy, 2 invited accounts, isolation, manual/CSV reports, mocked AI, deletion and vault behavior.");
+  console.log("Chromium verified login through a Host-rewriting proxy, 2 invited accounts, isolation, manual/CSV reports, mocked AI, deletion and data-key gate behavior.");
 } finally {
   await browser?.close();
   await new Promise(done => proxy.close(done));

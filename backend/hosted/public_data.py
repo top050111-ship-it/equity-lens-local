@@ -12,6 +12,30 @@ goes partial with the reason named.
 Live behaviour is unverified: development used synthetic
 transports only, and every source stays disabled until the
 operator enables it in settings.
+
+Data BYOK attribution: a payload fetched with one account's own
+FRED/OpenDART key enters this same shared cache, keyed by the
+credential-free source identity (``_sanitized`` strips
+``api_key``/``crtfc_key``) with no owner, account or key
+attribution stored. That is deliberate and safe only because the
+cached payload is the public original -- byte-identical whoever's
+key fetched it, containing nothing about the fetching account.
+What must never cross accounts (portfolio, analysis, the key
+itself) is never written here. The global spacing and the DART
+daily counter likewise stay global whichever key paid for the
+request, so one account's key cannot be used to burst past the
+deployment-wide fair-access budget or exhaust it unnoticed.
+
+Cache-hit honesty (F1): the shared public-original cache is
+served regardless of key validity -- a warm entry is a hit even
+for an account with no key at all (cache-only, never a live
+request) and even when the account's own registered key would
+be rejected live. That must not silently imply the key works:
+the adapter records cache hits vs live successes per provider
+so collection can warn that a registered key went unverified
+when everything came from cache, and the terms (section 9)
+disclose the cache exception, including cache-only reuse
+without any key.
 """
 from __future__ import annotations
 
@@ -37,8 +61,8 @@ from .store import PUBLIC_CACHE, PUBLIC_RATE, PUBLIC_USAGE, Store, epoch
 # total with a declared User-Agent; 250ms keeps this service at a
 # quarter of that. DART and the price endpoints mirror the local
 # process gate intervals (common._PROVIDER_INTERVALS).
-GAP_MS = {"SEC": 250, "DART": 600, "yahoo": 350, "naver": 350,
-          "nasdaq": 500}
+GAP_MS = {"SEC": 250, "DART": 600, "FRED": 350, "yahoo": 350,
+          "naver": 350, "nasdaq": 500}
 # Longest a caller waits for its reserved slot. Beyond this the
 # provider queue is saturated and the collection goes partial
 # instead of holding a job lease hostage.
@@ -256,11 +280,36 @@ class SharedPublicCache:
             return None, False
         return value, True
 
+    def peek(self, provider, url, *, params=None, raw=False,
+             validate=None):
+        """(value, True) on a warm cache hit, else (None, False).
+
+        Cache-only: never a live request, never spacing/budget.
+        This is the no-key path -- an account without any FRED/
+        DART key (its own or the operator's) may still reuse a
+        public original another collection already cached, as
+        disclosed in terms section 9. A miss is the caller's
+        named ``*_disabled`` partial, not a fetch.
+        """
+        source = _sanitized(url, params)
+        key = _cache_key(provider, source, raw)
+        return self._cached_value(key, raw, validate)
+
     def get(self, provider, url, *, params=None, headers=None,
             raw=False, ttl=3600, daily_limit=None,
             max_bytes=16_000_000, timeout=20, validate=None,
             deadline=None):
-        """Cached-or-live public payload; failures raise FeedUnavailable.
+        value, _hit = self.get_with_status(
+            provider, url, params=params, headers=headers, raw=raw,
+            ttl=ttl, daily_limit=daily_limit, max_bytes=max_bytes,
+            timeout=timeout, validate=validate, deadline=deadline)
+        return value
+
+    def get_with_status(self, provider, url, *, params=None,
+                        headers=None, raw=False, ttl=3600,
+                        daily_limit=None, max_bytes=16_000_000,
+                        timeout=20, validate=None, deadline=None):
+        """(payload, was_cache_hit); failures raise FeedUnavailable.
 
         ``validate(value)`` runs on cached and live values alike and
         may raise FeedUnavailable (for example a DART error status,
@@ -269,13 +318,15 @@ class SharedPublicCache:
         a daily-limit status reported by the provider itself maps
         to the same partial reason as the local counter. A cache
         hit is free even past ``deadline``; a live fetch must be
-        able to finish by it.
+        able to finish by it. The hit flag lets callers stay
+        honest that a registered key was never exercised when
+        everything was served from cache (see module docstring).
         """
         source = _sanitized(url, params)
         key = _cache_key(provider, source, raw)
         value, hit = self._cached_value(key, raw, validate)
         if hit:
-            return value
+            return value, True
         lock = _KeyLock(key)
         wait = None if deadline is None else deadline - self.now_fn()
         if not lock.acquire(wait):
@@ -283,7 +334,7 @@ class SharedPublicCache:
         try:
             value, hit = self._cached_value(key, raw, validate)
             if hit:
-                return value
+                return value, True
             value = self.fetch_live(
                 provider, url, params=params, headers=headers, raw=raw,
                 daily_limit=daily_limit, max_bytes=max_bytes,
@@ -308,7 +359,7 @@ class SharedPublicCache:
             # Expired rows reach here only after a successful live
             # fetch; the stale payload was never returned above.
             self.write(key, provider, source, payload, ttl)
-            return value
+            return value, False
         finally:
             lock.release()
 
@@ -518,6 +569,46 @@ def _dart_status(value, raw):
     return "invalid"
 
 
+# FRED routes/series the hosted macro collector may request. The
+# series list mirrors the local config.example fred_series; a
+# caller cannot widen it (or point the key at another FRED
+# endpoint) through parameters.
+FRED_SERIES = ("DGS2", "DGS10", "FEDFUNDS", "CPIAUCSL", "PCEPILFE",
+               "UNRATE", "GDPC1", "T10YIE", "BAMLH0A0HYM2")
+_FRED_PARAMS = {
+    "/fred/series": {},
+    "/fred/series/observations": {"sort_order": r"desc",
+                                  "limit": r"40"},
+}
+
+
+def _fred_route_allowed(url, params, api_key):
+    target = _clean_target(url)
+    if (target is None or target.netloc != "api.stlouisfed.org"
+            or target.path not in _FRED_PARAMS):
+        return False
+    if not isinstance(params, dict):
+        return False
+    # The effective key (the account's own, else the operator's),
+    # and only that key.
+    if params.get("api_key") != api_key:
+        return False
+    if params.get("series_id") not in FRED_SERIES:
+        return False
+    if params.get("file_type") != "json":
+        return False
+    allowed = _FRED_PARAMS[target.path]
+    for key, value in params.items():
+        if key in ("api_key", "series_id", "file_type"):
+            continue
+        pattern = allowed.get(key)
+        if pattern is None or isinstance(value, bool) \
+                or not isinstance(value, (str, int)) \
+                or not re.fullmatch(pattern, str(value)):
+            return False
+    return True
+
+
 class OfficialCacheAdapter:
     """``official_sources`` cache interface over the shared cache.
 
@@ -532,13 +623,60 @@ class OfficialCacheAdapter:
     """
 
     def __init__(self, cache: SharedPublicCache, settings,
-                 deadline=None):
+                 deadline=None, data_keys=None):
         self.cache = cache
         self.settings = settings
         self.deadline = deadline
+        # The job owner's own FRED/OpenDART keys (data BYOK),
+        # decrypted in worker memory for this collection only.
+        # Ignored unless the owner enabled data BYOK, so switching
+        # the feature off stops use even if a caller passes keys.
+        self.data_keys = (dict(data_keys or {})
+                          if settings.data_byok_enabled else {})
+        # Per-provider outcome counts for this collection, so a
+        # registered key that only ever saw cache hits can be
+        # named unverified instead of silently looking healthy.
+        self.cache_hits = {}
+        self.live_successes = {}
+
+    def effective_key(self, provider):
+        """(key, is_user_key) for "fred"/"dart": user key first.
+
+        The account's registered key takes priority; without one
+        the operator gate/key applies exactly as before. A present
+        but rejected user key never falls back to the operator
+        key -- that would mask the bad key and spend the operator
+        budget the user meant to spare; collection goes partial
+        with the rejection named instead.
+        """
+        user_key = self.data_keys.get(provider)
+        if user_key:
+            return user_key, True
+        if provider == "dart" and self.settings.dart_configured:
+            return self.settings.dart_api_key, False
+        if provider == "fred" and self.settings.fred_configured:
+            return self.settings.fred_api_key, False
+        return None, False
+
+    def unverified_user_keys(self):
+        """Registered-key providers served only from cache so far.
+
+        A warm shared cache answers without exercising the key,
+        so a dead key would otherwise look healthy. Providers
+        with at least one live success are verified; providers
+        never attempted are not listed (nothing was collected
+        for them, so nothing implies the key works).
+        """
+        return tuple(
+            provider for provider in ("fred", "dart")
+            if self.data_keys.get(provider)
+            and self.cache_hits.get(provider.upper(), 0)
+            and not self.live_successes.get(provider.upper(), 0))
 
     def get(self, url, *, provider, headers=None, params=None,
             raw=False, ttl=3600):
+        cache_only = False
+        user_key = False
         if provider == "SEC":
             if not self.settings.sec_configured:
                 raise OfficialError("SEC", "sec_disabled")
@@ -552,12 +690,25 @@ class OfficialCacheAdapter:
                 + self.settings.sec_contact,
                 "Accept-Encoding": "identity"}
         elif provider == "DART":
-            if not self.settings.dart_configured:
-                raise OfficialError("DART", "dart_disabled")
-            if not _dart_route_allowed(
-                    url, params, self.settings.dart_api_key):
+            key, user_key = self.effective_key("dart")
+            # No key at all: cache-only reuse of an already
+            # cached public original (terms section 9), never a
+            # live request. The route check pins the empty key
+            # parameter, so no credential can ride this path.
+            cache_only = not key
+            if not _dart_route_allowed(url, params, key or ""):
                 raise OfficialError("DART", "dart_unapproved_route")
+            # Global daily budget whichever key pays (see module
+            # docstring): a user key neither bypasses nor is
+            # separately metered by the deployment counter.
             daily_limit = self.settings.dart_daily_limit
+            headers = {"Accept-Encoding": "identity"}
+        elif provider == "FRED":
+            key, user_key = self.effective_key("fred")
+            cache_only = not key  # see DART branch above
+            if not _fred_route_allowed(url, params, key or ""):
+                raise OfficialError("FRED", "fred_unapproved_route")
+            daily_limit = None
             headers = {"Accept-Encoding": "identity"}
         else:
             # Fund product pages / user documents (provider "IR")
@@ -566,6 +717,25 @@ class OfficialCacheAdapter:
             raise OfficialError(provider, "source_not_connected")
 
         def validate(value):
+            if provider == "FRED":
+                # An error body (error_code) is never cached as
+                # data. Only its presence is read -- the provider
+                # message is never propagated, so nothing in it
+                # (key echo included) can reach a report or log.
+                if not isinstance(value, dict) \
+                        or "error_code" in value:
+                    raise FeedUnavailable(
+                        "fred_user_key_invalid" if user_key
+                        else "fred_invalid_response")
+                if url.endswith("/fred/series"):
+                    ok = isinstance(value.get("seriess"), list) \
+                        and bool(value["seriess"])
+                else:
+                    ok = isinstance(
+                        value.get("observations"), list)
+                if not ok:
+                    raise FeedUnavailable("fred_invalid_response")
+                return
             if provider != "DART":
                 return
             status = _dart_status(value, raw)
@@ -577,16 +747,43 @@ class OfficialCacheAdapter:
                 # Provider-side daily limit: same partial reason as
                 # the local counter, and the error is not cached.
                 raise FeedUnavailable("dart_daily_limit")
+            if status in ("010", "011") and user_key:
+                # Unregistered/disabled credential: name it as the
+                # account's own key being rejected so the owner
+                # can fix it; the key itself never appears.
+                raise FeedUnavailable("dart_user_key_invalid")
             if status == "invalid":
                 raise FeedUnavailable("dart_invalid_response")
             raise FeedUnavailable("dart_status_" + status)
 
+        if cache_only:
+            value, hit = self.cache.peek(
+                provider, url, params=params, raw=raw,
+                validate=validate)
+            if not hit:
+                raise OfficialError(
+                    provider, provider.lower() + "_disabled")
+            self.cache_hits[provider] = \
+                self.cache_hits.get(provider, 0) + 1
+            return value
         try:
-            return self.cache.get(
+            value, hit = self.cache.get_with_status(
                 provider, url, params=params, headers=headers,
                 raw=raw, ttl=ttl, daily_limit=daily_limit,
                 validate=validate, deadline=self.deadline)
+            counts = self.cache_hits if hit else self.live_successes
+            counts[provider] = counts.get(provider, 0) + 1
+            return value
         except FeedUnavailable as exc:
+            if provider == "FRED" and user_key \
+                    and exc.code == "fred_http_400":
+                # FRED answers a bad api_key with HTTP 400; our
+                # parameters are allowlisted, so a 400 on a user
+                # key is the key being rejected. Label it as such
+                # (cautiously worded in the report) instead of a
+                # bare HTTP error the owner cannot act on.
+                raise OfficialError(
+                    provider, "fred_user_key_invalid") from None
             raise OfficialError(provider, exc.code) from None
 
 class SecPublicTransport:

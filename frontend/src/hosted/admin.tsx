@@ -18,6 +18,7 @@ type Member = {id: string; email: string; role: string; active: boolean;
     accepted_at: number | null; revoked: boolean} | null;
   usage: {today: UsageBucket; month: UsageBucket; total: UsageBucket};
   byok_present?: boolean;
+  data_keys_present?: {fred: boolean; dart: boolean};
   byok_usage?: {jobs: number; tokens: number; spent_micro_usd: number;
     held_micro_usd: number};
   quota: Quota};
@@ -40,6 +41,7 @@ type AdminState = {
   provider_model: string | null; ai_enabled: boolean;
   deep_provider_enabled?: boolean;
   data_sources?: {sec: boolean; dart: boolean; dart_daily_limit: number;
+    fred?: boolean; data_byok?: boolean;
     price: boolean; price_providers: string[]};
   usage: {kind: string; funding?: string; jobs: number;
     spent_micro_usd: number; held_micro_usd: number}[];
@@ -74,6 +76,7 @@ const auditLabel: Record<string, string> = {
   member_deep_changed: "심층 권한 변경", bulk_action: "일괄 조치",
   session_revoked: "세션 종료(본인)", sessions_revoked_others: "다른 세션 로그아웃",
   byok_key_set: "개인 API 키 등록", byok_key_deleted: "개인 API 키 삭제",
+  data_key_set: "데이터 키 등록", data_key_deleted: "데이터 키 삭제",
   alerts_dispatched: "알림 수동 전송",
 };
 const reasonOptions: [string, string][] = [
@@ -317,6 +320,8 @@ export function Admin({refreshProfile, invite, setInvite, inviteGuard}: {
       {state.data_sources && <p>실데이터 출처 SEC {state.data_sources.sec ? "켜짐" : "꺼짐"}
         {" · "}DART {state.data_sources.dart
           ? `켜짐(일일 상한 ${state.data_sources.dart_daily_limit}건)` : "꺼짐"}
+        {" · "}FRED {state.data_sources.fred ? "켜짐" : "꺼짐"}
+        {" · "}개인 데이터 키 {state.data_sources.data_byok ? "켜짐" : "꺼짐"}
         {" · "}시세 {state.data_sources.price
           ? `켜짐(${state.data_sources.price_providers.join(", ")})` : "꺼짐"}</p>}
       <ul className="sources">{state.usage.map(row => <li key={row.kind + (row.funding ?? "")}>{row.kind === "summary" ? "요약" : "심층"}{row.funding === "byok" ? " · BYOK(본인 부담)" : ""} {row.jobs}건
@@ -415,6 +420,10 @@ function MemberRow({member, period, busy, isOwner, onAction, run, reason}: {
     <strong>{member.email}</strong>
     {member.trusted && <span className="tag">지인</span>}
     {member.byok_present && <span className="tag">BYOK</span>}
+    {member.data_keys_present?.fred &&
+      <span className="tag">FRED 키</span>}
+    {member.data_keys_present?.dart &&
+      <span className="tag">DART 키</span>}
     <small>{status}{member.deep_allowed ? " · 심층 분석 허용" : ""}
       {" · 가입 "}{when(member.created_at)}
       {" · 마지막 로그인 "}{when(member.last_login_at)}</small>

@@ -656,7 +656,7 @@ class SettingsGateTests(unittest.TestCase):
         self.assertNotIn(spec.split(":", 1)[1], repr(settings))
 
     def test_terms_version_and_encryption_wording(self):
-        self.assertEqual(TERMS_VERSION, "2026-12-20-draft-7")
+        self.assertEqual(TERMS_VERSION, "2026-12-20-draft-9")
         off = json.dumps(terms_payload(False), ensure_ascii=False)
         on = json.dumps(terms_payload(True), ensure_ascii=False)
         self.assertIn("평문으로 저장", off)

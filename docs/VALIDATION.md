@@ -3,17 +3,17 @@
 ## 현재 기준선 · 2026년 12월 20일 KST 실측
 
 아래 수치는 2026-12-20 심층 분석 후속 수정(PR 1~5 묶음)과 초대 단계 1·1.5·2·3·4
-(단계 2 실모델 요약, 단계 3 심층 역할·SEC·DART·시세 수집, 단계 4 암호화·관측·세션·BYOK·OIDC 경로는 합성 전송·가짜 IdP/웹훅으로만 검증)를 적용한
+(단계 2 실모델 요약, 단계 3 심층 역할·SEC·DART·시세 수집, 단계 4 암호화·관측·세션·BYOK·OIDC 경로와 개인 데이터 키(FRED·OpenDART) 수집은 합성 전송·가짜 IdP/웹훅으로만 검증)를 적용한
 작업 트리에서 합성 데이터만으로 실측한 현재 기준선입니다. 이 문서의
 그 아래 기록(v2.0 이하)은 당시 수치의 역사 기록이며 현재 개수가
 아닙니다.
 
 | 검증 | 결과 |
 |---|---|
-| 백엔드 회귀 검사 | 507개 통과 (`cd backend && python -m unittest discover -s tests`) |
-| 호스팅 백엔드 검사 | 131개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
+| 백엔드 회귀 검사 | 519개 통과 (`cd backend && python -m unittest discover -s tests`) |
+| 호스팅 백엔드 검사 | 147개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
 | 프런트엔드 계약 검사 | 28개 단언 통과 (`node frontend/tests/contracts.mjs`) |
-| 호스팅·Sites 계약 검사 | 21개 통과 (`node --experimental-transform-types --test frontend/tests/hosted-contracts.mjs deployment/sites/tests.mjs`) |
+| 호스팅·Sites 계약 검사 | 22개 통과 (`node --experimental-transform-types --test frontend/tests/hosted-contracts.mjs deployment/sites/tests.mjs`) |
 | 타입 검사 | 로컬·호스팅 모두 통과 (`tsc --noEmit`, `tsc --noEmit -p tsconfig.hosted.json`) |
 | 빌드 | 로컬·공개·호스팅 빌드 통과 (`vite build`, `vite build --mode public --outDir dist-public`, `vite build --config vite.hosted.config.ts`). CI가 커밋된 `dist`/`dist-public` 신선도를 강제합니다. `dist-hosted`는 gitignore 대상이고 패키징 때 `deployment/sites/build.mjs`가 다시 빌드하므로 커밋본 신선도가 아니라 CI 호스팅 빌드 성공(`hosted.html` 생성 포함)을 게이트로 둡니다 |
 | doctor | 파일 31개·의존성 7개 점검 통과 (`python backend/doctor.py`). httpx는 테스트 전용, yfinance는 미사용이라 요구하지 않습니다 |
@@ -32,13 +32,13 @@ lagging 시리즈를 완전하다고 기록하지 않고 15분 단기 캐시 후
 
 자동 테스트는 실제 모델 호출, 실제 계좌, 외부 제공자의 실시간 응답을
 포함하지 않습니다. 단계 2 실모델 요약과 단계 3 심층 역할(OpenAI),
-SEC·DART·Yahoo·네이버·Nasdaq 수집 경로는 구현됐지만 합성 전송으로만
+SEC·DART·FRED·Yahoo·네이버·Nasdaq 수집 경로는 구현됐지만 합성 전송으로만
 검증됐고 실호출·실데이터 응답·클라우드 차단 여부·실배포는 미검증입니다.
-모든 실데이터·심층 게이트는 기본 꺼짐이며, 거시(FRED·뉴스)와 ETF 공식
-상품문서는 연결하지 않아 실데이터 심층 보고서는 partial로 남습니다.
+모든 실데이터·심층 게이트는 기본 꺼짐이며, 뉴스와 ETF 공식
+상품문서는 연결하지 않아 실데이터 심층 보고서는 partial로 남고, FRED 거시는 운영자 키 또는 개인 데이터 키로 라이브 수집하고, 키가 없으면 공유 캐시의 공개 원본만 재사용합니다(캐시 미스는 partial). 캐시만으로 수집된 개인 키는 미검증으로 표시합니다.
 심층 상한은 실측 자료가 없어 기존값(180초 임대 포함)을 유지했고, 수집·모델·마무리
 예약과 partial 저장 유예로 느린 수집도 partial 사유와 함께 저장되게 했습니다.
-약관은 요약 비중 % 전송·심층 비중 미전송, 심층 파생 관찰·논점·경고 전송, 저장 암호화(설정 시, 평문 행 잔존 시 전환 중 고지)·키 분실 시 복구 불능, BYOK(단독 운용·키 삭제 시 작업 취소 포함)와 세션 기기 정보·메타데이터 평문 고지를 담은 draft-7입니다. 단계 4 게이트(암호화 키, BYOK, OIDC, 알림 웹훅)는 전부 기본 꺼짐이며 실키·실 IdP·실 웹훅·PostgreSQL 실환경 마이그레이션은 미검증입니다.
+약관은 요약 비중 % 전송·심층 비중 미전송, 심층 파생 관찰·논점·경고 전송, 저장 암호화(설정 시, 평문 행 잔존 시 전환 중 고지)·키 분실 시 복구 불능, BYOK(단독 운용·키 삭제 시 작업 취소 포함), 개인 데이터 키(FRED·OpenDART 우선 사용·거부 시 partial·캐시 예외와 미검증 표시·복호화 불가 시 운영자 경로 폴백·내보내기 지문 제외)와 세션 기기 정보·메타데이터 평문 고지를 담은 draft-9입니다. 단계 4 게이트(암호화 키, BYOK, 데이터 BYOK, OIDC, 알림 웹훅)는 전부 기본 꺼짐이며 실키·실 IdP·실 웹훅·PostgreSQL 실환경 마이그레이션은 미검증입니다.
 
 ## v2.0 (역사 기록)
 

@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 from uuid import uuid4
 import unittest
 from zipfile import ZipFile
@@ -446,9 +446,11 @@ class PriceTests(Stage3Case):
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
             calls.append(url)
-            if (urlparse(url).hostname or "") in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            if urlsplit(url).hostname == "query1.finance.yahoo.com":
                 raise NetworkError(403)
-            if (urlparse(url).hostname or "") in ("m.stock.naver.com", "api.stock.naver.com"):
+            if urlsplit(url).hostname in (
+                    "fchart.stock.naver.com",
+                    "api.stock.naver.com"):
                 rows = []
                 day = last_completed_session("America/New_York")
                 while len(rows) < 80:
@@ -498,7 +500,7 @@ class PriceTests(Stage3Case):
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
             calls.append(url)
-            if (urlparse(url).hostname or "") in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            if urlsplit(url).hostname == "query1.finance.yahoo.com":
                 raise NetworkError(403)
             rows = []
             day = last_completed_session("America/New_York")
@@ -692,9 +694,12 @@ class OfficialBundleTests(Stage3Case):
         self.assertTrue(any(
             source["kind"] == "filing_excerpt"
             for source in portfolio["sources"]))
-        # Macro is explicitly not connected: partial, never faked.
+        # No FRED key (operator or user) and no news connection:
+        # macro stays an explicit partial gap, never faked.
         self.assertEqual(macro["sources"], [])
-        self.assertIn("연결되지 않아", macro["warnings"][0])
+        self.assertIn("fred_disabled", macro["warnings"][0])
+        self.assertIn("뉴스 출처가 호스팅에 연결되지 않아",
+                      " ".join(macro["warnings"]))
 
     def test_dart_bundle_and_daily_limit_partial(self):
         calls = []
@@ -838,7 +843,7 @@ class DeepIntegrationTests(Stage3Case):
 
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
-            if (urlparse(url).hostname or "") in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            if urlsplit(url).hostname == "query1.finance.yahoo.com":
                 calls.append(url)
                 return yahoo_payload()
             return sec(url, headers=headers, attempts=attempts,
@@ -882,7 +887,8 @@ class DeepIntegrationTests(Stage3Case):
         self.assertFalse(report["synthetic"])
         self.assertTrue(any(source["provider"] == "SEC"
                             for source in report["sources"]))
-        self.assertTrue(any("거시 출처" in reason
+        self.assertTrue(any("fred_disabled" in reason
+                            or "뉴스 출처" in reason
                             for reason in report["partial_reasons"]))
         self.assertEqual(
             report["section_status"]["technical_analysis"]["status"],
@@ -1150,7 +1156,10 @@ class Stage3FixTests(Stage3Case):
                     "CORPCODE.xml",
                     "<result><list><corp_code>00000001</corp_code>"
                     "<stock_code>005930</stock_code></list></result>")
-            if (urlparse(url).hostname or "") in ("query1.finance.yahoo.com", "query2.finance.yahoo.com", "m.stock.naver.com", "api.stock.naver.com"):
+            if urlsplit(url).hostname in (
+                    "query1.finance.yahoo.com",
+                    "fchart.stock.naver.com",
+                    "api.stock.naver.com"):
                 raise NetworkError(403)
             raise NetworkError(0, category="timeout")
 
@@ -1315,7 +1324,7 @@ class TermsTests(unittest.TestCase):
         self.assertIn("심층", joined)
         self.assertNotIn("심층 분석은 현재 실모델로 전송되지", joined)
         self.assertIn("공유 캐시", joined)
-        self.assertEqual(TERMS_VERSION, "2026-12-20-draft-7")
+        self.assertEqual(TERMS_VERSION, "2026-12-20-draft-9")
         self.assertIn("파생된 관찰·논점·경고 문구", joined)
         self.assertIn("요약은 위 비중 %만 전송하고, 심층은 비중도 "
                       "전송하지 않습니다", joined)

@@ -666,7 +666,7 @@ class Stage1Tests(unittest.TestCase):
         with self.store.transaction(read_only=True) as db:
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
-        self.assertEqual(versions, [1, 2, 3, 4, 5])
+        self.assertEqual(versions, [1, 2, 3, 4, 5, 6])
         self.store.initialize()  # second run: no-op, still ready
         # Simulate a pre-stage-1 deployment: drop stage-1 tables and
         # their version row, then migrate again in place.
@@ -680,7 +680,7 @@ class Stage1Tests(unittest.TestCase):
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
             self.assertEqual(db.scalar(select(func.count()).select_from(AUDIT_LOG)), 0)
-        self.assertEqual(versions, [1, 2, 3, 4, 5])
+        self.assertEqual(versions, [1, 2, 3, 4, 5, 6])
 
     def test_data_rights_entry_after_session_expiry_without_consent(self):
         alice = self.member("alice")
@@ -1127,7 +1127,7 @@ class Stage15Tests(unittest.TestCase):
         with self.store.transaction(read_only=True) as db:
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
-        self.assertEqual(versions, [1, 2, 3, 4, 5])
+        self.assertEqual(versions, [1, 2, 3, 4, 5, 6])
 
 
     def test_admin_lineage_survives_over_200_invites(self):
