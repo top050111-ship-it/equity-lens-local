@@ -47,7 +47,8 @@ class CiWorkflowTests(TestCase):
                        "pnpm run typecheck", "tsconfig.hosted.json",
                        "test:contracts", "hosted-contracts.mjs",
                        "deployment/sites/tests.mjs",
-                       "pnpm run build", "build:public",
+                       "pnpm run build", "build:public", "build:hosted",
+                       "dist-hosted/hosted.html",
                        "contents: read"):
             self.assertIn(needle, workflow)
         triage = (REPO / "docs/dependabot-triage.md").read_text()

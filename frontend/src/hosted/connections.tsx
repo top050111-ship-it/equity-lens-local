@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { LockKeyhole, ShieldCheck } from "lucide-react";
 import { describe } from "./client";
 import { DeviceVault, SESSION_CHANGED } from "./vault";
@@ -12,6 +12,9 @@ export function Connections({account}: {account: string}) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  // Ref guard: state alone lets a same-tick double submit through
+  // before the re-render disables the button.
+  const busyRef = useRef(false);
   const [dartChecked, setDartChecked] = useState(false);
 
   useEffect(() => {
@@ -24,13 +27,15 @@ export function Connections({account}: {account: string}) {
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true); setError(""); setMessage("");
     try {
       if (mode === "setup") await vault.save(fakeKey, phrase);
       else await vault.unlock(phrase);
       setMode("closed"); setMessage("이 기기의 보관함을 해제했습니다.");
     } catch (err) { setError(describe(err)); }
-    finally { setFakeKey(""); setPhrase(""); setBusy(false); }
+    finally { setFakeKey(""); setPhrase(""); busyRef.current = false; setBusy(false); }
   }
 
   return <>

@@ -14,10 +14,15 @@ Defaults (each overridable by environment, ``0`` disables that cap):
 
 - reports: newest 50 pairs, at most 180 days old
   (``EQUITY_RETENTION_REPORTS``, ``EQUITY_RETENTION_REPORT_DAYS``)
-- diagnostics ``*.jsonl`` (including nested subdirectories): newest
-  30 files, at most 90 days old, each file at most 10 MiB — a single
-  append-only log (the worker's) is trimmed to its newest lines
-  instead of growing without bound
+- diagnostics ``*.jsonl`` (including nested subdirectories at any
+  depth): newest 30 files, at most 90 days old, each file at most
+  10 MiB — a single append-only log (the worker's) is trimmed to its
+  newest lines instead of growing without bound. A single record
+  larger than the cap cannot be kept whole without breaking the cap,
+  so trimming drops it and leaves one ``retention_truncated`` marker
+  line instead of a partial, unparseable record — unless the cap is
+  smaller than the marker itself, in which case the file is emptied
+  rather than exceeding the cap
   (``EQUITY_RETENTION_DIAGNOSTICS``, ``EQUITY_RETENTION_DIAGNOSTIC_DAYS``,
   ``EQUITY_RETENTION_DIAGNOSTIC_MAX_BYTES``; ``0`` disables the size cap)
 - price-history / public caches ``*.json``: at most 30 days old and
@@ -88,21 +93,33 @@ def _managed_files(directory, suffixes):
     return sorted(found, reverse=True)  # newest first
 
 
-def _managed_files_recursive(directory, suffixes, *, max_depth=8):
+def _managed_files_recursive(directory, suffixes):
     """Like ``_managed_files`` but descending into subdirectories.
 
     Diagnostic logs can land in nested directories (per-run or
-    per-worker folders); a top-level-only scan left those unbounded.
-    Symlinked directories are never followed and symlinked files are
-    skipped, as at the top level.
+    per-worker folders); a top-level-only scan left those unbounded,
+    and a fixed depth cap left anything deeper unbounded too. There
+    is no depth limit: symlinked directories are never followed and
+    symlinked files are skipped, as at the top level, and each real
+    directory (device + inode) is visited once, so bind mounts or
+    hard-linked trees cannot loop the scan.
     """
     directory = Path(directory)
     if not directory.is_dir() or directory.is_symlink():
         return []
     found = []
-    stack = [(directory, 0)]
+    seen = set()
+    stack = [directory]
     while stack:
-        current, depth = stack.pop()
+        current = stack.pop()
+        try:
+            stat = current.stat()
+        except OSError:
+            continue
+        identity = (stat.st_dev, stat.st_ino)
+        if identity in seen:
+            continue
+        seen.add(identity)
         try:
             entries = list(current.iterdir())
         except OSError:
@@ -111,8 +128,7 @@ def _managed_files_recursive(directory, suffixes, *, max_depth=8):
             if path.is_symlink():
                 continue
             if path.is_dir():
-                if depth < max_depth:
-                    stack.append((path, depth + 1))
+                stack.append(path)
             elif path.suffix in suffixes and path.is_file():
                 try:
                     found.append((path.stat().st_mtime, path))
@@ -130,7 +146,7 @@ def trim_jsonl(path, max_bytes, *, keep_bytes=None):
     below ``max_bytes`` amortizes repeated trims at append time.
     """
     path = Path(path)
-    if not max_bytes or path.is_symlink():
+    if not max_bytes or max_bytes <= 0 or path.is_symlink():
         return False
     try:
         size = path.stat().st_size
@@ -138,7 +154,7 @@ def trim_jsonl(path, max_bytes, *, keep_bytes=None):
         return False
     if size <= max_bytes:
         return False
-    keep = max_bytes if keep_bytes is None else min(keep_bytes, max_bytes)
+    keep = max_bytes if keep_bytes is None else max(0, min(keep_bytes, max_bytes))
     try:
         with path.open('rb') as stream:
             stream.seek(size - keep)
@@ -146,8 +162,21 @@ def trim_jsonl(path, max_bytes, *, keep_bytes=None):
     except OSError:
         return False
     # Drop the first (partial) line; what remains is whole records.
+    # When no complete record fits in the kept tail — one record
+    # larger than the cap — keeping it whole would break the cap and
+    # keeping its tail would leave an unparseable partial record, so
+    # the oversized record is dropped and a marker line records why
+    # the log restarts here.
     newline = tail.find(b'\n')
     tail = tail[newline + 1:] if newline >= 0 else b''
+    if not tail.strip():
+        marker = (json.dumps({'retention_truncated': True,
+                               'reason': 'single record exceeded '
+                                         'diagnostic size cap'})
+                  .encode() + b'\n')
+        # A cap smaller than the marker must still be honoured: an
+        # empty (parseable) log beats a marker that breaks the cap.
+        tail = marker if len(marker) <= max_bytes else b''
     fd, name = tempfile.mkstemp(prefix='.' + path.name + '.', suffix='.tmp',
                                  dir=path.parent)
     temp = Path(name)

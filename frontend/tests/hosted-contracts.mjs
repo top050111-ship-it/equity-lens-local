@@ -241,3 +241,28 @@ test("error boundary, retry and duplicate-submit guards are wired", () => {
   assert.match(admin, /validAdminState/);
   assert.match(admin, /validInvite/);
 });
+
+test("PR5 deep display, snapshot quality and remaining busy guards", () => {
+  const reports = fs.readFileSync(new URL("../src/hosted/reports.tsx", import.meta.url), "utf8");
+  // Summary, limitations, technical reason and partial reasons are
+  // rendered, not just present in the payload type.
+  for (const marker of ["report.summary", "report.limitations", "partial_reasons",
+                        "row.reason", "price_basis", "price_quality",
+                        "snapshot.warnings", "조건부 영향"]) {
+    if (marker !== "조건부 영향") assert.match(reports, new RegExp(marker.replace(".", "\\.")), marker);
+  }
+  const evidence = fs.readFileSync(
+    new URL("../src/components/report-evidence.tsx", import.meta.url), "utf8");
+  // FindingText keeps the conditional-impact section instead of
+  // truncating the claim at it.
+  assert.match(evidence, /조건부 영향/);
+  assert.doesNotMatch(evidence, /split\("\\n조건부 영향: "\)\[0\]/);
+  // The three screens that still relied on busy state alone now use
+  // ref guards like the rest.
+  for (const path of ["../src/hosted/connections.tsx",
+                      "../src/components/manual-portfolio.tsx",
+                      "../src/components/research-console.tsx"]) {
+    const source = fs.readFileSync(new URL(path, import.meta.url), "utf8");
+    assert.match(source, /busyRef\.current/, path);
+  }
+});

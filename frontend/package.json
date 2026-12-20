@@ -9,6 +9,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "build:public": "vite build --mode public --outDir dist-public",
+    "build:hosted": "vite build --config vite.hosted.config.ts",
     "preview": "vite preview --host 127.0.0.1",
     "typecheck": "tsc --noEmit",
     "test:contracts": "node tests/contracts.mjs"

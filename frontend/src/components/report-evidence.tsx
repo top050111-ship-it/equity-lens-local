@@ -41,8 +41,15 @@ export function FindingText({claim}:{claim:string}){
   if (!marker) return <p className="whitespace-pre-line">{claim}</p>;
   const index=claim.indexOf(marker);
   const observation=claim.slice(0,index);
-  const narrative=claim.slice(index+marker.length).split("\n조건부 영향: ")[0];
+  const rest=claim.slice(index+marker.length);
+  // The conditional-impact section is part of the finding, not a
+  // suffix to discard: splitting it off used to truncate the claim
+  // exactly where the condition and its effect were stated.
+  const impactAt=rest.indexOf("\n조건부 영향: ");
+  const narrative=impactAt>=0 ? rest.slice(0,impactAt) : rest;
+  const impact=impactAt>=0 ? rest.slice(impactAt+"\n조건부 영향: ".length) : "";
   return <><p className="whitespace-pre-line">{narrative}</p>
+    {impact && <p className="whitespace-pre-line"><strong>조건부 영향</strong>{"\n"}{impact}</p>}
     <details className="finding-observation"><summary>근거가 된 관측 보기</summary>
       <p className="whitespace-pre-line">{observation}</p>
     </details></>;

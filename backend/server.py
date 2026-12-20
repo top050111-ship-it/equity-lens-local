@@ -545,7 +545,9 @@ def analyze(source: Literal['default','manual']='default', revision: str | None=
             fail('먼저 보유 종목을 입력하고 저장하세요.', 409)
         if envelope and revision is not None and revision != envelope['checksum']:
             fail('포트폴리오가 변경됐습니다. 새로고침 후 분석하세요.', 409)
-        mode = 'cached' if envelope else os.getenv('EQUITY_HOLDINGS_MODE', 'live')
+        # Live (real-account) holdings only when explicitly configured;
+        # an unset/empty EQUITY_HOLDINGS_MODE defaults to cached.
+        mode = 'cached' if envelope else (os.getenv('EQUITY_HOLDINGS_MODE') or 'cached')
         if mode not in ('live', 'cached'):
             fail('EQUITY_HOLDINGS_MODE는 live 또는 cached여야 합니다.', 409)
         required = ['LLM_MODEL'] + (['TOSS_CLIENT_ID', 'TOSS_CLIENT_SECRET'] if mode == 'live' else [])
