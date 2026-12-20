@@ -216,6 +216,45 @@ def compare(bundle, symbols, output, providers, api_model):
     return report
 
 
+def effective_paid_call_cap(paid_call_cap, environ=None):
+    """The smaller of --paid-call-cap and the env budget cap wins.
+
+    An operator-set EQUITY_BUDGET_MAX_CALLS used to override the CLI
+    cap outright (setdefault), so a large env value silently raised
+    the bound the operator had just typed. Neither source may raise
+    the other: the effective cap is the minimum of those present.
+    """
+    environ = os.environ if environ is None else environ
+    raw = environ.get('EQUITY_BUDGET_MAX_CALLS')
+    if raw is None or raw == '':
+        return paid_call_cap
+    try:
+        env_cap = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            'EQUITY_BUDGET_MAX_CALLS는 양의 정수여야 합니다.') from None
+    if env_cap <= 0:
+        raise ValueError('EQUITY_BUDGET_MAX_CALLS는 양의 정수여야 합니다.')
+    return min(paid_call_cap, env_cap)
+
+
+def resolve_providers(only=None, include_openai=False, confirm_paid=False):
+    """Which providers a run may execute.
+
+    The paid backend is never in the default set: a bare ``run``
+    executes only the local model. Including OpenAI (``--only openai``
+    or ``--include-openai``) additionally requires the explicit
+    ``--confirm-paid`` acknowledgement, so an accidental invocation
+    cannot spend money.
+    """
+    providers = [only] if only else ['ollama'] + (['openai'] if include_openai else [])
+    if 'openai' in providers and not confirm_paid:
+        raise ValueError(
+            '유료 백엔드(openai)는 기본 실행에서 제외됩니다. 실행하려면 '
+            '--include-openai(또는 --only openai)와 --confirm-paid를 함께 지정하세요.')
+    return providers
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     sub=parser.add_subparsers(dest='command',required=True)
@@ -228,6 +267,12 @@ def main():
     run.add_argument('--symbol',help='첫 비교 종목. 기본값은 번들의 첫 종목')
     run.add_argument('--six',action='store_true')
     run.add_argument('--only',choices=('ollama','openai'))
+    run.add_argument('--include-openai',action='store_true',
+                     help='유료 백엔드 포함 (기본 실행은 로컬 ollama만)')
+    run.add_argument('--confirm-paid',action='store_true',
+                     help='유료 호출 발생을 명시적으로 확인')
+    run.add_argument('--paid-call-cap',type=int,default=60,
+                     help='유료 실행의 총 모델 호출 상한 (기본 60, 예산 가드 연동)')
     run.add_argument('--api-model')
     run.add_argument('--output',type=Path,default=ROOT/'data'/'comparison')
     args=parser.parse_args()
@@ -255,8 +300,26 @@ def main():
             if not checked['approved_for_six']:
                 parser.error('1종목 비교에서 개선과 사용량을 먼저 확인하세요.')
         dest = args.output/('six' if args.six else 'pilot')
+        try:
+            providers = resolve_providers(args.only, args.include_openai,
+                                          args.confirm_paid)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if 'openai' in providers:
+            if args.paid_call_cap <= 0:
+                parser.error('--paid-call-cap은 양수여야 합니다.')
+            # Bound the paid trial through the per-run budget guard:
+            # the smaller of --paid-call-cap and an operator-set
+            # environment cap applies, so neither raises the other.
+            try:
+                cap = effective_paid_call_cap(args.paid_call_cap)
+            except ValueError as exc:
+                parser.error(str(exc))
+            os.environ['EQUITY_BUDGET_MAX_CALLS'] = str(cap)
+            print(f'유료 백엔드 실행 확인됨: {api_model}, 호출 상한 '
+                  f"{os.environ['EQUITY_BUDGET_MAX_CALLS']}회", flush=True)
         report=compare(bundle,all_symbols if args.six else [symbol],dest,
-                       [args.only] if args.only else ['ollama','openai'],api_model)
+                       providers,api_model)
     print(json.dumps(report['status'],ensure_ascii=False),dest/'comparison.md')
     return 0 if all(s=='complete' for s in report['status'].values()) else 2
 

@@ -179,3 +179,65 @@ test("draft state survives tab switches and dirty generation warns", () => {
   assert.doesNotMatch(admin, /const \[(?:code|email), set(?:Code|Email)\]/);
   assert.match(admin, /다시 표시할 수 없습니다/);
 });
+
+// PR 4: hosted API responses are minimally validated before the UI
+// trusts them, both apps render inside an error boundary, initial
+// load failures offer a retry, and duplicate submits are guarded.
+import { validAdminState, validInvite, validJobList, validReportList,
+         validSavedPortfolio, validSavedReport, validSession } from "../src/hosted/client.ts";
+
+test("hosted API validators accept real shapes and reject drift", () => {
+  assert.equal(validSession({state: "login"}), true);
+  assert.equal(validSession({state: "invitation"}), true);
+  assert.equal(validSession({state: "authenticated", account_id: "a",
+    email: "a@example.test", role: "member",
+    quota: {day_jobs: 1, month_jobs: 2}, analysis_limits: {}}), true);
+  assert.equal(validSession({state: "authenticated"}), false);
+  assert.equal(validSession("<html>gateway error</html>"), false);
+  assert.equal(validSession(null), false);
+  assert.equal(validSavedPortfolio(null), true);
+  assert.equal(validSavedPortfolio({revision: "r", data: {as_of: "2025-02-01", positions: []}}), true);
+  assert.equal(validSavedPortfolio({revision: "r", data: {positions: "nope"}}), false);
+  assert.equal(validReportList([{id: "r", created_at: 1, as_of: "2025-02-01", position_count: 2}]), true);
+  assert.equal(validReportList([{id: "r"}]), false);
+  assert.equal(validJobList([{id: "j", status: "queued", kind: "deep"}]), true);
+  assert.equal(validJobList([{id: "j", status: "queued", kind: "paid"}]), false);
+  assert.equal(validSavedReport({id: "r", basic: {as_of: "2025-02-01", scenario: {}},
+    snapshot: {positions: []}}), true);
+  assert.equal(validSavedReport({id: "r", basic: {}}), false);
+  assert.equal(validInvite({code: "x".repeat(43)}), true);
+  assert.equal(validInvite({}), false);
+  assert.equal(validAdminState({members: [], invites: [], usage: [], queue: {}}), true);
+  assert.equal(validAdminState({members: []}), false);
+});
+
+test("error boundary, retry and duplicate-submit guards are wired", () => {
+  const hosted = fs.readFileSync(new URL("../src/hosted/main.tsx", import.meta.url), "utf8");
+  const local = fs.readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  const admin = fs.readFileSync(new URL("../src/hosted/admin.tsx", import.meta.url), "utf8");
+  const reports = fs.readFileSync(new URL("../src/hosted/reports.tsx", import.meta.url), "utf8");
+  const panel = fs.readFileSync(new URL("../src/hosted/portfolio-panel.tsx", import.meta.url), "utf8");
+  assert.match(hosted, /<ErrorBoundary label="hosted">/);
+  assert.match(local, /<ErrorBoundary label="local">/);
+  assert.match(hosted, /다시 불러오기/);
+  assert.match(hosted, /세션 다시 확인/);
+  assert.match(local, /연결 다시 시도/);
+  assert.match(hosted, /busyRef\.current/);
+  assert.match(admin, /busyRef\.current/);
+  assert.match(reports, /duplicate-submit guard/);
+  assert.match(panel, /duplicate-submit guard/);
+  // Every busy guard is ref-based (state alone lets a same-tick
+  // double submit through): Gate + Workspace in main, plus reports
+  // and the portfolio panel.
+  assert.ok((hosted.match(/busyRef\.current/g) ?? []).length >= 4,
+            "Gate and Workspace busyRef guards");
+  assert.match(reports, /busyRef\.current/);
+  assert.match(panel, /busyRef\.current/);
+  // Validators are actually passed at the call sites, not just defined.
+  for (const name of ["validSession", "validSavedPortfolio", "validReportList",
+                      "validJobList", "validSavedReport"]) {
+    assert.match(hosted, new RegExp(name), name);
+  }
+  assert.match(admin, /validAdminState/);
+  assert.match(admin, /validInvite/);
+});

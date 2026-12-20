@@ -1,5 +1,5 @@
 import { Download, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { type PortfolioScenarios } from "@/lib/data";
 import { apiUrl, reasonLabel, timestamp, won } from "./client";
 
@@ -99,6 +99,16 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
   select(id: string): void; start(kind: "summary" | "deep"): void; cancel(id: string): void; remove(): void;
 }) {
   const [deleting, setDeleting] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  // Local duplicate-submit guard for start/cancel/delete clicks;
+  // the workspace run() guard is the second line of defence. The ref
+  // is the guard itself (state alone lets a same-tick double click
+  // through before the re-render disables the button); state only
+  // drives the disabled styling.
+  const guard = (action: () => void) => { if (busyRef.current) return;
+    busyRef.current = true; setBusy(true);
+    action(); window.setTimeout(() => {busyRef.current = false; setBusy(false);}, 1500); };
   const selectedJobs = jobs.filter(job => job.report_id === selected?.id);
   const canStart = profile.ai_enabled && profile.quota.day_jobs > 0 && profile.quota.month_jobs > 0;
   if (!selected) return <>
@@ -107,7 +117,7 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
       {items.length === 0 ? <p>포트폴리오를 저장한 뒤 기본 보고서를 생성하세요.</p> : <ul className="report-list">
         {items.map(item => <li key={item.id}><div><strong>기본 보고서 · {item.as_of.slice(0, 10)}</strong>
           <small>{item.position_count}종목 · {timestamp(item.created_at)} 저장</small></div>
-          <button className="secondary" onClick={() => select(item.id)}>열기</button></li>)}
+          <button className="secondary" disabled={busy} onClick={() => guard(() => select(item.id))}>열기</button></li>)}
       </ul>}
     </section>
   </>;
@@ -135,18 +145,18 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
     <section className="card"><h2>AI 분석 옵션</h2>
       <p>{profile.ai_enabled ? `남은 요청 오늘 ${profile.quota.day_jobs}회 · 이달 ${profile.quota.month_jobs}회` : "현재 AI 분석이 꺼져 있습니다."}</p>
       <div className="actions">
-        <button className="secondary" disabled={!canStart || Boolean(selected.summary) || selectedJobs.some(job => job.kind === "summary" && activeJob(job))}
-          onClick={() => start("summary")}>소형 모델 요약</button>
-        <button disabled={!canStart || !profile.deep_allowed || selected.deep?.status === "completed" || base.position_count > profile.analysis_limits.deep_symbols
+        <button className="secondary" disabled={busy || !canStart || Boolean(selected.summary) || selectedJobs.some(job => job.kind === "summary" && activeJob(job))}
+          onClick={() => guard(() => start("summary"))}>소형 모델 요약</button>
+        <button disabled={busy || !canStart || !profile.deep_allowed || selected.deep?.status === "completed" || base.position_count > profile.analysis_limits.deep_symbols
                 || selectedJobs.some(job => job.kind === "deep" && activeJob(job))}
-          onClick={() => start("deep")}>심층 분석 실행</button>
+          onClick={() => guard(() => start("deep"))}>심층 분석 실행</button>
       </div>
       <p className="muted">요약 호출 {profile.analysis_limits.summary_calls}회 · 심층 종목 최대 {profile.analysis_limits.deep_symbols}개, 모델 호출 최대 {profile.analysis_limits.deep_calls}회
         {profile.deep_allowed ? "" : " · 심층 접근 권한 없음"}</p>
       {selectedJobs.length > 0 && <ul className="report-list">{selectedJobs.map(job => <li key={job.id}>
         <div><strong>{job.kind === "summary" ? "소형 모델 요약" : "심층 분석"} · {job.cancel_requested && activeJob(job) ? "취소 요청됨" : statusLabel[job.status]}</strong>
           {job.reason && <small>{reasonLabel(job.reason)}</small>}</div>
-        {activeJob(job) && <button className="secondary" onClick={() => cancel(job.id)}>작업 취소</button>}
+        {activeJob(job) && <button className="secondary" disabled={busy} onClick={() => guard(() => cancel(job.id))}>작업 취소</button>}
       </li>)}</ul>}
       {selected.summary && <div className="summary">
         <h3>검증된 요약</h3>
@@ -157,7 +167,7 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
     <div className="actions footer-actions">
       <button className="secondary" onClick={() => select("")}>보고서 목록</button>
       {!deleting ? <button className="secondary" onClick={() => setDeleting(true)}><Trash2 size={16}/>보고서 삭제</button>
-        : <><button className="danger" onClick={() => {setDeleting(false); remove();}}>삭제 확인</button>
+        : <><button className="danger" disabled={busy} onClick={() => guard(() => {setDeleting(false); remove();})}>삭제 확인</button>
           <button className="secondary" onClick={() => setDeleting(false)}>취소</button></>}
     </div>
   </>;

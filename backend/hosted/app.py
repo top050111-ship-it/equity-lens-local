@@ -7,6 +7,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 import jwt
@@ -19,7 +20,8 @@ from .jobs import Queue, show_job
 from .market import MarketData, SyntheticMarket
 from .portfolio import Portfolio, StrictModel, basic_report, render_report
 from .settings import DEEP_SYMBOLS, POLICIES, SESSION_TTL, Settings, email_address
-from .store import ACCOUNTS, CONTROL, INVITES, JOBS, PORTFOLIOS, REPORTS, USAGE, Rejected, Store, epoch, new_id
+from .store import (ACCOUNTS, CONTROL, INVITES, JOBS, PORTFOLIOS, REPORTS, USAGE,
+                    AttemptLimiter, Rejected, Store, epoch, new_id)
 
 PREFIX = "/api/hosted"
 MAX_BODY = 65_536
@@ -94,14 +96,17 @@ def attachment(filename, value, media_type="application/json"):
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
-def create_app(settings: Settings | None = None, store: Store | None = None):
+def create_app(settings: Settings | None = None, store: Store | None = None,
+               attempt_limiter: AttemptLimiter | None = None):
     config = settings or Settings.from_env()
     storage = store or Store(config)
+    limiter = attempt_limiter or AttemptLimiter(config.attempt_delay_cap_seconds)
     queue = Queue(storage)
     market = SyntheticMarket() if config.environment in {"local", "staging"} else MarketData()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LimitedBody)
     app.state.storage = storage
+    app.state.attempt_limiter = limiter
 
     @app.middleware("http")
     async def boundary(request, call_next):
@@ -148,7 +153,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.get(PREFIX + "/session")
     def profile(request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = storage.account(db, principal)
             if member is not None and not member["active"]:
                 raise Rejected(403, "permission_required")
@@ -164,9 +169,26 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
                                         "deep_calls": POLICIES["deep"].calls}}
 
     @app.post(PREFIX + "/session", status_code=204)
-    def sign_in(body: SessionInput, response: Response, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
-            sid = storage.start_session(db, principal, body.code)
+    async def sign_in(body: SessionInput, response: Response, principal: Identity = Depends(identity)):
+        # Progressive delay on failed invite/session attempts: the
+        # wait is slept through (never a lockout), success resets it.
+        # The delay is awaited on the event loop after atomically
+        # reserving a serialized slot, so a flood of delayed attempts
+        # cannot exhaust the thread pool that serves every other
+        # route; only the short database work runs in the pool.
+        key = ("session", principal.email)
+        await limiter.await_turn(key)
+
+        def attempt():
+            with storage.transaction() as db:
+                return storage.start_session(db, principal, body.code)
+
+        try:
+            sid = await run_in_threadpool(attempt)
+        except Rejected:
+            limiter.record_failure(key)
+            raise
+        limiter.record_success(key)
         response.set_cookie(config.cookie_name, sid, max_age=SESSION_TTL, httponly=True,
                             secure=config.environment != "local", samesite="lax", path="/")
 
@@ -183,7 +205,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.get(PREFIX + "/portfolio")
     def read_portfolio(request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             row = db.execute(select(PORTFOLIOS.c.revision, PORTFOLIOS.c.data).where(
                 PORTFOLIOS.c.owner_id == member["id"])).mappings().one_or_none()
@@ -207,7 +229,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
     @app.post(PREFIX + "/reports", status_code=201)
     def create_report(body: CreateReport, request: Request, principal: Identity = Depends(identity)):
         revision = str(body.revision)
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             existing = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"],
                                   REPORTS.c.revision == revision)).mappings().one_or_none()
@@ -235,7 +257,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.get(PREFIX + "/reports")
     def list_reports(request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             rows = db.execute(select(REPORTS.c.id, REPORTS.c.created_at, REPORTS.c.basic).where(
                 REPORTS.c.owner_id == member["id"]).order_by(REPORTS.c.created_at.desc(), REPORTS.c.id)).mappings()
@@ -244,13 +266,13 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.get(PREFIX + "/reports/{report_id}")
     def read_report(report_id: UUID, request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             return public_report(storage.owned(db, REPORTS, member["id"], str(report_id)))
 
     @app.get(PREFIX + "/reports/{report_id}/export/{fmt}")
     def download_report(report_id: UUID, fmt: Literal["md", "json"], request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             report = public_report(storage.owned(db, REPORTS, member["id"], str(report_id)))
         filename = f"equity-lens-{report_id}.{fmt}"
@@ -273,7 +295,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.get(PREFIX + "/jobs")
     def list_jobs(request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             rows = db.execute(select(JOBS).where(JOBS.c.owner_id == member["id"], JOBS.c.report_id.is_not(None))
                               .order_by(JOBS.c.created_at.desc(), JOBS.c.id.desc()).limit(100)).mappings()
@@ -281,7 +303,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.get(PREFIX + "/jobs/{job_id}")
     def job_status(job_id: UUID, request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             return show_job(storage.owned(db, JOBS, member["id"], str(job_id)))
 
@@ -294,7 +316,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.get(PREFIX + "/account/export")
     def export_account(request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             owned_reports = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"])).mappings()
             reports = [public_report(row) for row in owned_reports]
@@ -313,7 +335,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.get(PREFIX + "/admin")
     def admin_status(request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
+        with storage.transaction(read_only=True) as db:
             owner(db, request, principal, admin=True)
             members = db.execute(select(ACCOUNTS.c.id, ACCOUNTS.c.email, ACCOUNTS.c.active, ACCOUNTS.c.deep_allowed)
                                  .where(ACCOUNTS.c.role == "member").order_by(ACCOUNTS.c.email)).mappings()
@@ -330,17 +352,25 @@ def create_app(settings: Settings | None = None, store: Store | None = None):
 
     @app.post(PREFIX + "/admin/invites", status_code=201)
     def invite_member(body: InviteInput, request: Request, principal: Identity = Depends(identity)):
-        with storage.transaction() as db:
-            owner(db, request, principal, admin=True)
-            try:
-                address = email_address(body.email)
-            except ValueError:
-                raise Rejected(422, "invalid_input") from None
-            if (config.environment == "local" and not address.endswith("@example.test")
-                    or address in config.admin_emails
-                    or db.scalar(select(ACCOUNTS.c.id).where(ACCOUNTS.c.email == address))):
-                raise Rejected(422, "invitation_invalid")
-            return storage.create_invite(db, address)
+        key = ("invite", principal.email)
+        limiter.wait(key)
+        try:
+            with storage.transaction() as db:
+                owner(db, request, principal, admin=True)
+                try:
+                    address = email_address(body.email)
+                except ValueError:
+                    raise Rejected(422, "invalid_input") from None
+                if (config.environment == "local" and not address.endswith("@example.test")
+                        or address in config.admin_emails
+                        or db.scalar(select(ACCOUNTS.c.id).where(ACCOUNTS.c.email == address))):
+                    raise Rejected(422, "invitation_invalid")
+                issued = storage.create_invite(db, address)
+        except Rejected:
+            limiter.record_failure(key)
+            raise
+        limiter.record_success(key)
+        return issued
 
     @app.delete(PREFIX + "/admin/invites/{invite_id}", status_code=204)
     def revoke_invite(invite_id: UUID, request: Request, principal: Identity = Depends(identity)):

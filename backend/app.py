@@ -138,6 +138,14 @@ def save_report(result, snapshot, output, demo=False, *, existing_path=None):
     write_private(output / 'analysis_status.json',
                   {'status': 'preliminary' if preliminary else 'ok' if result['complete'] else 'partial',
                    'at': result['created_at'], 'report': filename + '.md'})
+    if not preliminary:
+        # Disk retention (reports/diagnostics/caches) runs after a
+        # final save; a pruning failure must never fail the save.
+        try:
+            from retention import prune_data_dir
+            prune_data_dir(output)
+        except Exception as exc:
+            print('보존 정책 적용 실패:', type(exc).__name__, flush=True)
     return output / 'reports' / (filename + '.md')
 
 

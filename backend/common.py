@@ -392,15 +392,22 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
             retry_after = _retry_after_seconds(exc.headers)
             if exc.code == 429:
                 provider_gate.note_rate_limited(provider, retry_after)
+            elif exc.code in (500, 502, 503, 504) and retry_after is not None:
+                # A 5xx carrying any Retry-After — long or short —
+                # rests the provider for the full wait even when this
+                # call has no retry left (attempts=1): the circuit
+                # must not depend on whether a retry was possible, or
+                # the next caller re-hits the provider inside the
+                # window it asked for. Never retry before the
+                # provider-specified time either — truncating the
+                # wait to max_retry_delay would re-hit a rate-limited
+                # provider early (and can extend a SEC/DART block).
+                # This call's own retry still proceeds after sleeping
+                # the full Retry-After (is_retry bypasses its circuit).
+                provider_gate.note_rate_limited(provider, retry_after)
             if exc.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
                 if retry_after is not None and retry_after > max_retry_delay:
-                    # Never retry before the provider-specified time:
-                    # truncating the wait to max_retry_delay would
-                    # re-hit a rate-limited provider early (and can
-                    # extend a SEC/DART block). Give up this call,
-                    # rest the provider for the full Retry-After, and
-                    # let the caller use a fallback source / partial.
-                    provider_gate.note_rate_limited(provider, retry_after)
+                    pass  # give up this call; fallback / partial instead
                 else:
                     delay = (max(1.0, retry_after)
                              if retry_after is not None else float(2 ** attempt))
