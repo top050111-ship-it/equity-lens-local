@@ -26,6 +26,7 @@ from sqlalchemy import (
 
 from .identity import Identity, digest
 from .settings import INVITE_TTL, SESSION_TTL, Settings
+from .terms import TERMS_VERSION
 
 metadata = MetaData()
 CONTROL = Table("service_control", metadata,
@@ -77,12 +78,51 @@ USAGE = Table("usage", metadata,
     Column("month", String(7), nullable=False, index=True), Column("held", BigInteger, nullable=False),
     Column("spent", BigInteger, nullable=False), Column("uncertain", Boolean, nullable=False))
 Index("ix_reports_owner_created", REPORTS.c.owner_id, REPORTS.c.created_at)
+CONSENTS = Table("consents", metadata,
+    Column("account_id", ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
+    Column("terms_version", String(40), primary_key=True),
+    Column("accepted_at", BigInteger, nullable=False))
+# Audit rows carry ids and an event name only: never portfolio, symbol,
+# email or token material. No FK, so an account_deleted row survives the
+# account it describes (as a bare id).
+AUDIT_LOG = Table("audit_log", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("created_at", BigInteger, nullable=False, index=True),
+    Column("actor_id", String(36), index=True),
+    Column("target_id", String(36), index=True),
+    Column("event", String(40), nullable=False, index=True),
+    Column("detail", String(40)))
+SCHEMA_MIGRATIONS = Table("schema_migrations", metadata,
+    Column("version", Integer, primary_key=True),
+    Column("applied_at", BigInteger, nullable=False))
+AUDIT_EVENTS = frozenset({
+    "invite_issued", "invite_revoked", "member_revoked", "ai_switch",
+    "account_deleted", "account_export", "report_export", "consent_recorded",
+})
+# detail is allowlisted per event, never free text: a symbol-shaped
+# token ("FAMALPHA", "005930") or any other caller-supplied string is
+# rejected at the store layer, so nothing private can ride along even
+# if a future call site passes user input by mistake. Events not
+# listed here must carry no detail at all.
+_AUDIT_DETAILS = {
+    "report_export": frozenset({"md", "json"}),
+    "ai_switch": frozenset({"enabled", "disabled"}),
+    "consent_recorded": frozenset({TERMS_VERSION}),
+}
+# actor/target are internal row ids only (accounts, invites, reports):
+# canonical UUID shape or None, never an email, symbol or free text.
+_AUDIT_ID = __import__("re").compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 
 class Rejected(Exception):
-    def __init__(self, status: int, code: str):
+    def __init__(self, status: int, code: str, retry_after: float | None = None):
         super().__init__(code)
         self.status, self.code = status, code
+        # Seconds until the caller may retry, when actually known
+        # (rate limiter); surfaced as the Retry-After header.
+        self.retry_after = retry_after
 
 
 def new_id() -> str:
@@ -199,6 +239,32 @@ class AttemptLimiter:
         finally:
             self._release(key)
 
+    def wait_many(self, keys):
+        """Reserve slots for several keys; sleep only the longest wait."""
+        delays = [self.reserve(key) for key in keys]
+        delay = max(delays, default=0.0)
+        try:
+            if delay > 0:
+                self._sleep(delay)
+            return delay
+        finally:
+            for key in keys:
+                self._release(key)
+
+    async def await_many(self, keys):
+        delays = [self.reserve(key) for key in keys]
+        delay = max(delays, default=0.0)
+        try:
+            if delay > 0:
+                if self._custom_sleep:
+                    self._sleep(delay)
+                else:
+                    await asyncio.sleep(delay)
+            return delay
+        finally:
+            for key in keys:
+                self._release(key)
+
     def record_failure(self, key):
         with self._lock:
             entry = self._entry(key)
@@ -212,6 +278,49 @@ class AttemptLimiter:
             # still release the total count when they wake); only the
             # failure progression and queue reset.
             self._state.pop(key, None)
+
+class SlidingWindowLimiter:
+    """Per-key request caps for export / basic-report creation.
+
+    In-memory and per-process (single API instance assumption; see the
+    runbook). A rejected request is not recorded, so hitting the cap
+    does not extend the wait. Keys are (kind, account-or-ip-hash); raw
+    IPs are never stored.
+    """
+
+    MAX_KEYS = 8192
+
+    def __init__(self, *, clock=time.monotonic):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._hits = {}
+
+    def check(self, limits):
+        """limits: [(key, max_hits, window_seconds)] checked atomically.
+
+        Returns 0 when allowed (and records the hit under every key),
+        else the seconds until the oldest blocking hit expires.
+        """
+        now = self._clock()
+        with self._lock:
+            retry = 0.0
+            pruned = {}
+            for key, maximum, window in limits:
+                hits = [at for at in self._hits.get(key, []) if now - at < window]
+                pruned[key] = hits
+                if len(hits) >= maximum:
+                    retry = max(retry, window - (now - hits[0]))
+            if retry > 0:
+                self._hits.update(pruned)
+                return retry
+            if len(self._hits) >= self.MAX_KEYS:
+                oldest = min(self._hits, key=lambda k: self._hits[k][-1] if self._hits[k] else 0)
+                del self._hits[oldest]
+            for key, _, _ in limits:
+                pruned[key].append(now)
+            self._hits.update(pruned)
+            return 0.0
+
 
 class Store:
     def __init__(self, settings: Settings):
@@ -242,38 +351,72 @@ class Store:
                 connection.execute("PRAGMA foreign_keys=ON")
                 connection.execute("PRAGMA busy_timeout=20000")
 
+    # Sequential schema migrations. Each step is idempotent DDL so a
+    # pre-migration deployment (tables exist, no version rows) upgrades
+    # in place; applied versions are recorded in schema_migrations.
+    MIGRATIONS = (1, 2)
+    BASELINE_TABLES = (CONTROL, PUBLIC_RATE, ACCOUNTS, INVITES, SESSIONS,
+                       PORTFOLIOS, REPORTS, JOBS, USAGE)
+
+    def _migrate_1(self, connection):
+        for table in self.BASELINE_TABLES:
+            table.create(connection, checkfirst=True)
+        existing = {column["name"] for column in
+                    inspect(connection).get_columns("sessions")}
+        if "created_seq" not in existing:
+            # Pre-existing deployment: add the creation-order field
+            # and backfill in expiry order (the best order the old
+            # rows carry; same-second ties were already arbitrary).
+            connection.execute(text(
+                "ALTER TABLE sessions ADD COLUMN created_seq "
+                "BIGINT NOT NULL DEFAULT 0"))
+            rows = connection.execute(select(SESSIONS.c.digest).order_by(
+                SESSIONS.c.expires_at, SESSIONS.c.digest)).scalars().all()
+            for sequence, session_digest in enumerate(rows, 1):
+                connection.execute(update(SESSIONS).where(
+                    SESSIONS.c.digest == session_digest)
+                    .values(created_seq=sequence))
+        connection.execute(text(
+            "INSERT INTO service_control (id, revision, ai_enabled) VALUES (1, 1, false) "
+            "ON CONFLICT (id) DO NOTHING"
+        ))
+
+    def _migrate_2(self, connection):
+        # Stage 1: consent records and the audit log.
+        CONSENTS.create(connection, checkfirst=True)
+        AUDIT_LOG.create(connection, checkfirst=True)
+
     def initialize(self):
-        """Initialize an empty schema as a deployment step, outside API requests."""
+        """Initialize/migrate the schema as a deployment step, outside API requests."""
         with self.engine.begin() as connection:
             if connection.dialect.name == "postgresql":
                 connection.execute(text("SELECT pg_advisory_xact_lock(570811604)"))
-            existing = {column["name"] for column in
-                        inspect(connection).get_columns("sessions")} \
-                if inspect(connection).has_table("sessions") else set()
-            metadata.create_all(connection)
-            if existing and "created_seq" not in existing:
-                # Pre-existing deployment: add the creation-order field
-                # and backfill in expiry order (the best order the old
-                # rows carry; same-second ties were already arbitrary).
-                connection.execute(text(
-                    "ALTER TABLE sessions ADD COLUMN created_seq "
-                    "BIGINT NOT NULL DEFAULT 0"))
-                rows = connection.execute(select(SESSIONS.c.digest).order_by(
-                    SESSIONS.c.expires_at, SESSIONS.c.digest)).scalars().all()
-                for sequence, session_digest in enumerate(rows, 1):
-                    connection.execute(update(SESSIONS).where(
-                        SESSIONS.c.digest == session_digest)
-                        .values(created_seq=sequence))
-            connection.execute(text(
-                "INSERT INTO service_control (id, revision, ai_enabled) VALUES (1, 1, false) "
-                "ON CONFLICT (id) DO NOTHING"
-            ))
+            SCHEMA_MIGRATIONS.create(connection, checkfirst=True)
+            applied = set(connection.execute(
+                select(SCHEMA_MIGRATIONS.c.version)).scalars())
+            if applied - set(self.MIGRATIONS):
+                # A database migrated by newer code: refuse before
+                # writing anything, instead of running old code
+                # against a schema it does not understand.
+                raise RuntimeError("hosted schema is newer than this code")
+            for version in self.MIGRATIONS:
+                if version in applied:
+                    continue
+                getattr(self, f"_migrate_{version}")(connection)
+                connection.execute(insert(SCHEMA_MIGRATIONS).values(
+                    version=version, applied_at=epoch()))
         self.ready()
 
     def ready(self):
         with self.engine.connect() as connection:
             if connection.scalar(select(CONTROL.c.revision).where(CONTROL.c.id == 1)) != 1:
                 raise RuntimeError("unsupported hosted schema version")
+            applied = set(connection.execute(
+                select(SCHEMA_MIGRATIONS.c.version)).scalars())
+            if applied - set(self.MIGRATIONS):
+                raise RuntimeError("hosted schema is newer than this code")
+            if not set(self.MIGRATIONS) <= applied:
+                raise RuntimeError("hosted schema migrations are not applied")
 
     @contextmanager
     def transaction(self, *, read_only=False):
@@ -303,12 +446,41 @@ class Store:
                 raise RuntimeError("hosted schema is not ready")
             yield connection
 
+    @staticmethod
+    def audit(connection, actor_id, target_id, event, detail=None):
+        if (event not in AUDIT_EVENTS
+                or detail not in _AUDIT_DETAILS.get(event, {None})
+                or any(value is not None and not (isinstance(value, str)
+                                                  and _AUDIT_ID.fullmatch(value))
+                       for value in (actor_id, target_id))):
+            raise ValueError("invalid audit entry")
+        connection.execute(insert(AUDIT_LOG).values(
+            id=new_id(), created_at=epoch(), actor_id=actor_id,
+            target_id=target_id, event=event, detail=detail))
+
+    @staticmethod
+    def consented(connection, account_id):
+        return connection.scalar(select(CONSENTS.c.accepted_at).where(
+            CONSENTS.c.account_id == account_id,
+            CONSENTS.c.terms_version == TERMS_VERSION)) is not None
+
+    def record_consent(self, connection, account_id):
+        if self.consented(connection, account_id):
+            return False
+        connection.execute(insert(CONSENTS).values(
+            account_id=account_id, terms_version=TERMS_VERSION,
+            accepted_at=epoch()))
+        self.audit(connection, account_id, account_id,
+                   "consent_recorded", TERMS_VERSION)
+        return True
+
     def account(self, connection, identity: Identity):
         return connection.execute(select(ACCOUNTS).where(
             ACCOUNTS.c.subject == identity.subject, ACCOUNTS.c.email == identity.email,
         )).mappings().one_or_none()
 
-    def require(self, connection, identity: Identity, sid: str | None, *, admin: bool = False):
+    def require(self, connection, identity: Identity, sid: str | None, *, admin: bool = False,
+                consent_exempt: bool = False):
         if not sid or len(sid) != 43:
             raise Rejected(401, "session_required")
         owner = connection.execute(
@@ -321,10 +493,20 @@ class Store:
             raise Rejected(401, "session_required")
         if admin and owner["role"] != "admin":
             raise Rejected(403, "permission_required")
+        if not consent_exempt and not self.consented(connection, owner["id"]):
+            raise Rejected(403, "consent_required")
         return owner
 
-    def start_session(self, connection, identity: Identity, code: str | None) -> str:
+    def start_session(self, connection, identity: Identity, code: str | None,
+                      consent_version: str | None = None,
+                      data_rights: bool = False) -> str:
         account = self.account(connection, identity)
+        if data_rights and (code is not None or account is None):
+            # Data-rights entry (export/delete without re-consenting)
+            # is only for an existing account whose session expired.
+            # It never creates an account and never consumes an
+            # invite: joining still requires consent.
+            raise Rejected(403, "consent_required")
         if code is not None or account is None and identity.email not in self.settings.admin_emails:
             invite = connection.execute(select(INVITES).where(
                 INVITES.c.token_digest == digest(code or ""), INVITES.c.email == identity.email,
@@ -346,6 +528,16 @@ class Store:
             connection.execute(insert(ACCOUNTS).values(**account))
         if not account["active"]:
             raise Rejected(403, "permission_required")
+        # Consent gates account creation / invite acceptance / a terms
+        # version bump. Rejecting here leaves the invite unconsumed.
+        # A data-rights session skips recording consent and stays
+        # limited by require(): without consent only the exempt
+        # routes (profile, consent, logout, account export/delete)
+        # answer; every general route still returns consent_required.
+        if not data_rights and not self.consented(connection, account["id"]):
+            if consent_version != TERMS_VERSION:
+                raise Rejected(403, "consent_required")
+            self.record_consent(connection, account["id"])
         if invite:
             connection.execute(update(INVITES).where(INVITES.c.id == invite["id"]).values(accepted_by=account["id"]))
         # Session cap + hygiene: expired/revoked rows are pruned, and
@@ -397,23 +589,26 @@ class Store:
         connection.execute(update(SESSIONS).where(SESSIONS.c.digest == session).values(revoked=True))
         self.cancel_jobs(connection, JOBS.c.session_digest == session, "session_revoked")
 
-    def revoke_member(self, connection, owner_id: str):
+    def revoke_member(self, connection, owner_id: str, actor_id: str | None = None):
         if not connection.execute(update(ACCOUNTS).where(
             ACCOUNTS.c.id == owner_id, ACCOUNTS.c.role == "member"
         ).values(active=False, deep_allowed=False)).rowcount:
             raise Rejected(404, "not_found")
         connection.execute(update(SESSIONS).where(SESSIONS.c.owner_id == owner_id).values(revoked=True))
         self.cancel_jobs(connection, JOBS.c.owner_id == owner_id, "membership_revoked")
+        self.audit(connection, actor_id, owner_id, "member_revoked")
 
-    def revoke_invite(self, connection, invite_id: str):
+    def revoke_invite(self, connection, invite_id: str, actor_id: str | None = None):
         invitation = connection.execute(select(INVITES).where(INVITES.c.id == invite_id)).mappings().one_or_none()
         if invitation is None:
             raise Rejected(404, "not_found")
         connection.execute(update(INVITES).where(INVITES.c.id == invite_id).values(revoked=True))
+        self.audit(connection, actor_id, invite_id, "invite_revoked")
         if invitation["accepted_by"]:
-            self.revoke_member(connection, invitation["accepted_by"])
+            self.revoke_member(connection, invitation["accepted_by"], actor_id)
 
     def delete_account(self, connection, owner):
+        self.audit(connection, owner["id"], owner["id"], "account_deleted")
         self.cancel_jobs(connection, JOBS.c.owner_id == owner["id"], "account_deleted")
         # Remove membership and private rows through FKs. Keep de-identified billing
         # totals and any active worker lease until its call is accounted for.

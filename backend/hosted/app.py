@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 from typing import Literal
 from uuid import UUID
 
@@ -20,8 +21,10 @@ from .jobs import Queue, show_job
 from .market import MarketData, SyntheticMarket
 from .portfolio import Portfolio, StrictModel, basic_report, render_report
 from .settings import DEEP_SYMBOLS, POLICIES, SESSION_TTL, Settings, email_address
-from .store import (ACCOUNTS, CONTROL, INVITES, JOBS, PORTFOLIOS, REPORTS, USAGE,
-                    AttemptLimiter, Rejected, Store, epoch, new_id)
+from .store import (ACCOUNTS, AUDIT_LOG, CONTROL, INVITES, JOBS, PORTFOLIOS, REPORTS,
+                    USAGE, AttemptLimiter, Rejected, SlidingWindowLimiter, Store,
+                    epoch, new_id)
+from .terms import BACKUP_RETENTION_DAYS, TERMS_VERSION, terms_payload
 
 PREFIX = "/api/hosted"
 MAX_BODY = 65_536
@@ -61,6 +64,20 @@ class LimitedBody:
 
 class SessionInput(StrictModel):
     code: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
+    consent_version: str | None = Field(default=None, max_length=40)
+    # Existing account, expired session, declined re-consent: open a
+    # session that can only exercise data rights (export/delete)
+    # until consent is recorded. Never joins or consumes an invite.
+    data_rights: bool = Field(default=False, strict=True)
+
+
+class ConsentInput(StrictModel):
+    version: str = Field(max_length=40)
+
+
+class ExportConfirm(StrictModel):
+    # Explicit confirmation step before any export leaves the server.
+    confirm: Literal[True]
 
 
 class InviteInput(StrictModel):
@@ -96,11 +113,20 @@ def attachment(filename, value, media_type="application/json"):
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+# Export / basic-report caps (per hour): account key first, IP-hash key
+# second. Generous for a person, tight enough to stop bulk scraping.
+EXPORT_LIMITS = (10, 30)
+REPORT_LIMITS = (30, 60)
+RATE_WINDOW = 3600
+
+
 def create_app(settings: Settings | None = None, store: Store | None = None,
-               attempt_limiter: AttemptLimiter | None = None):
+               attempt_limiter: AttemptLimiter | None = None,
+               rate_limiter: SlidingWindowLimiter | None = None):
     config = settings or Settings.from_env()
     storage = store or Store(config)
     limiter = attempt_limiter or AttemptLimiter(config.attempt_delay_cap_seconds)
+    rate = rate_limiter or SlidingWindowLimiter()
     queue = Queue(storage)
     market = SyntheticMarket() if config.environment in {"local", "staging"} else MarketData()
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -124,7 +150,13 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
 
     @app.exception_handler(Rejected)
     async def rejected(_, exc):
-        return JSONResponse({"error": exc.code}, exc.status)
+        # Retry-After carries the limiter's actual wait (rounded up
+        # to whole seconds), not a fixed guess. A 429 without a
+        # known wait (queue full) omits the header instead of
+        # inventing one.
+        headers = ({"Retry-After": str(max(1, math.ceil(exc.retry_after)))}
+                   if exc.status == 429 and exc.retry_after else None)
+        return JSONResponse({"error": exc.code}, exc.status, headers=headers)
 
     @app.exception_handler(RequestValidationError)
     async def invalid(_, exc):
@@ -143,13 +175,40 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def cookie(request: Request):
         return request.cookies.get(config.cookie_name)
 
-    def owner(connection, request, principal, *, admin=False):
-        return storage.require(connection, principal, cookie(request), admin=admin)
+    def owner(connection, request, principal, *, admin=False, consent_exempt=False):
+        return storage.require(connection, principal, cookie(request), admin=admin,
+                               consent_exempt=consent_exempt)
+
+    def attempt_keys(kind, principal):
+        keys = [(kind, principal.email)]
+        if principal.ip_hash:
+            keys.append((kind + "-ip", principal.ip_hash))
+        return keys
+
+    def rate_check(kind, principal, account_id, limits):
+        keys = [((kind, account_id), limits[0], RATE_WINDOW)]
+        if principal.ip_hash:
+            keys.append(((kind + "-ip", principal.ip_hash), limits[1], RATE_WINDOW))
+        retry = rate.check(keys)
+        if retry > 0:
+            raise Rejected(429, "rate_limited", retry_after=retry)
 
     @app.get("/health")
     def health():
         storage.ready()
         return {"ok": True}
+
+    @app.get(PREFIX + "/terms")
+    def terms(principal: Identity = Depends(identity)):
+        return terms_payload()
+
+    @app.post(PREFIX + "/consent", status_code=204)
+    def consent(body: ConsentInput, request: Request, principal: Identity = Depends(identity)):
+        if body.version != TERMS_VERSION:
+            raise Rejected(403, "consent_required")
+        with storage.transaction() as db:
+            member = owner(db, request, principal, consent_exempt=True)
+            storage.record_consent(db, member["id"])
 
     @app.get(PREFIX + "/session")
     def profile(request: Request, principal: Identity = Depends(identity)):
@@ -158,12 +217,26 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             if member is not None and not member["active"]:
                 raise Rejected(403, "permission_required")
             try:
-                member = owner(db, request, principal)
+                member = owner(db, request, principal, consent_exempt=True)
             except Rejected:
-                return {"state": "login" if member or principal.email in config.admin_emails else "invitation"}
+                state = "login" if member or principal.email in config.admin_emails else "invitation"
+                return {"state": state, "terms_version": TERMS_VERSION,
+                        # Lets the gate offer the data-rights entry
+                        # only when an account (and its data) exists.
+                        "account_exists": member is not None,
+                        "consent_required": member is None
+                        or not storage.consented(db, member["id"])}
+            if not storage.consented(db, member["id"]):
+                # The consent screen also carries export/delete/
+                # logout, so it needs the same identifiers the
+                # account tab uses (own account id, backup notice).
+                return {"state": "consent", "terms_version": TERMS_VERSION,
+                        "email": member["email"], "account_id": member["id"],
+                        "backup_retention_days": BACKUP_RETENTION_DAYS}
             allowance = queue.allowance(db, member["id"])
             return {"state": "authenticated", "account_id": member["id"], "role": member["role"],
                     "email": member["email"], "synthetic": market.synthetic, "deep_allowed": member["deep_allowed"],
+                    "terms_version": TERMS_VERSION, "backup_retention_days": BACKUP_RETENTION_DAYS,
                     "ai_enabled": allowance["enabled"], "quota": {key: allowance[key] for key in ("day_jobs", "month_jobs")},
                     "analysis_limits": {"deep_symbols": DEEP_SYMBOLS, "summary_calls": POLICIES["summary"].calls,
                                         "deep_calls": POLICIES["deep"].calls}}
@@ -176,19 +249,23 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         # reserving a serialized slot, so a flood of delayed attempts
         # cannot exhaust the thread pool that serves every other
         # route; only the short database work runs in the pool.
-        key = ("session", principal.email)
-        await limiter.await_turn(key)
+        keys = attempt_keys("session", principal)
+        await limiter.await_many(keys)
 
         def attempt():
             with storage.transaction() as db:
-                return storage.start_session(db, principal, body.code)
+                return storage.start_session(db, principal, body.code,
+                                             body.consent_version,
+                                             data_rights=body.data_rights)
 
         try:
             sid = await run_in_threadpool(attempt)
         except Rejected:
-            limiter.record_failure(key)
+            for key in keys:
+                limiter.record_failure(key)
             raise
-        limiter.record_success(key)
+        for key in keys:
+            limiter.record_success(key)
         response.set_cookie(config.cookie_name, sid, max_age=SESSION_TTL, httponly=True,
                             secure=config.environment != "local", samesite="lax", path="/")
 
@@ -196,7 +273,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def sign_out(request: Request, response: Response, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
             try:
-                owner(db, request, principal)
+                owner(db, request, principal, consent_exempt=True)
             except Rejected:
                 pass
             else:
@@ -250,6 +327,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 return public_report(existing)
             if db.scalar(select(func.count()).select_from(REPORTS).where(REPORTS.c.owner_id == member["id"])) >= MAX_REPORTS:
                 raise Rejected(409, "report_limit")
+            rate_check("report", principal, member["id"], REPORT_LIMITS)
             packet = dict(id=new_id(), owner_id=member["id"], created_at=epoch(), revision=revision, snapshot=snapshot,
                           basic=basic, summary=None, deep=None)
             db.execute(insert(REPORTS).values(**packet))
@@ -270,13 +348,25 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             member = owner(db, request, principal)
             return public_report(storage.owned(db, REPORTS, member["id"], str(report_id)))
 
-    @app.get(PREFIX + "/reports/{report_id}/export/{fmt}")
-    def download_report(report_id: UUID, fmt: Literal["md", "json"], request: Request, principal: Identity = Depends(identity)):
+    @app.post(PREFIX + "/reports/{report_id}/export/{fmt}")
+    def download_report(report_id: UUID, fmt: Literal["md", "json"], body: ExportConfirm,
+                        request: Request, principal: Identity = Depends(identity)):
+        # Assemble (and serialize) before spending the rate limit or
+        # writing the audit row: a 404 or a rendering failure must
+        # consume neither. Limit + audit land only once the export
+        # is known to succeed, re-checked under the write gate.
         with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             report = public_report(storage.owned(db, REPORTS, member["id"], str(report_id)))
         filename = f"equity-lens-{report_id}.{fmt}"
-        return attachment(filename, render_report(report), "text/markdown") if fmt == "md" else attachment(filename, report)
+        response = (attachment(filename, render_report(report), "text/markdown")
+                    if fmt == "md" else attachment(filename, report))
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            storage.owned(db, REPORTS, member["id"], str(report_id))
+            rate_check("export", principal, member["id"], EXPORT_LIMITS)
+            storage.audit(db, member["id"], str(report_id), "report_export", fmt)
+        return response
 
     @app.delete(PREFIX + "/reports/{report_id}", status_code=204)
     def delete_report(report_id: UUID, request: Request, principal: Identity = Depends(identity)):
@@ -314,23 +404,32 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             job = storage.owned(db, JOBS, member["id"], str(job_id))
             storage.cancel_jobs(db, JOBS.c.id == job["id"], "user_cancelled")
 
-    @app.get(PREFIX + "/account/export")
-    def export_account(request: Request, principal: Identity = Depends(identity)):
+    @app.post(PREFIX + "/account/export")
+    def export_account(body: ExportConfirm, request: Request, principal: Identity = Depends(identity)):
+        # Same ordering as report export: assemble and serialize the
+        # whole payload first (repeatable-read snapshot), then spend
+        # the rate limit and write the audit row only on success.
         with storage.transaction(read_only=True) as db:
-            member = owner(db, request, principal)
+            member = owner(db, request, principal, consent_exempt=True)
             owned_reports = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"])).mappings()
             reports = [public_report(row) for row in owned_reports]
             owned_jobs = db.execute(select(JOBS).where(JOBS.c.owner_id == member["id"])).mappings()
             jobs = [show_job(row) for row in owned_jobs]
             portfolio = db.execute(select(PORTFOLIOS.c.revision, PORTFOLIOS.c.data).where(
                 PORTFOLIOS.c.owner_id == member["id"])).mappings().one_or_none()
-            return attachment("equity-lens-account.json", {"portfolio": dict(portfolio) if portfolio else None,
-                                                          "reports": reports, "jobs": jobs})
+            payload = {"portfolio": dict(portfolio) if portfolio else None,
+                       "reports": reports, "jobs": jobs}
+        response = attachment("equity-lens-account.json", payload)
+        with storage.transaction() as db:
+            member = owner(db, request, principal, consent_exempt=True)
+            rate_check("export", principal, member["id"], EXPORT_LIMITS)
+            storage.audit(db, member["id"], member["id"], "account_export")
+        return response
 
     @app.delete(PREFIX + "/account", status_code=204)
     def remove_account(request: Request, response: Response, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
-            storage.delete_account(db, owner(db, request, principal))
+            storage.delete_account(db, owner(db, request, principal, consent_exempt=True))
         response.delete_cookie(config.cookie_name, path="/", secure=config.environment != "local", httponly=True)
 
     @app.get(PREFIX + "/admin")
@@ -345,18 +444,21 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 func.sum(USAGE.c.spent).label("spent_micro_usd"), func.sum(USAGE.c.held).label("held_micro_usd"))
                 .where(USAGE.c.month == datetime.now(timezone.utc).date().isoformat()[:7]).group_by(USAGE.c.kind)).mappings()
             statuses = db.execute(select(JOBS.c.status, func.count()).group_by(JOBS.c.status))
+            audit = db.execute(select(AUDIT_LOG.c.created_at, AUDIT_LOG.c.actor_id,
+                AUDIT_LOG.c.target_id, AUDIT_LOG.c.event, AUDIT_LOG.c.detail)
+                .order_by(AUDIT_LOG.c.created_at.desc(), AUDIT_LOG.c.id.desc()).limit(100)).mappings()
             return {"members": [dict(row) for row in members], "invites": [dict(row) for row in invites],
                     "usage": [dict(row) for row in usage], "ai_enabled": queue.allowance(db, None)["enabled"],
-                    "provider": config.provider,
+                    "provider": config.provider, "audit": [dict(row) for row in audit],
                     "queue": {status: count for status, count in statuses}}
 
     @app.post(PREFIX + "/admin/invites", status_code=201)
     def invite_member(body: InviteInput, request: Request, principal: Identity = Depends(identity)):
-        key = ("invite", principal.email)
-        limiter.wait(key)
+        keys = attempt_keys("invite", principal)
+        limiter.wait_many(keys)
         try:
             with storage.transaction() as db:
-                owner(db, request, principal, admin=True)
+                admin = owner(db, request, principal, admin=True)
                 try:
                     address = email_address(body.email)
                 except ValueError:
@@ -366,17 +468,20 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                         or db.scalar(select(ACCOUNTS.c.id).where(ACCOUNTS.c.email == address))):
                     raise Rejected(422, "invitation_invalid")
                 issued = storage.create_invite(db, address)
+                storage.audit(db, admin["id"], issued["id"], "invite_issued")
         except Rejected:
-            limiter.record_failure(key)
+            for key in keys:
+                limiter.record_failure(key)
             raise
-        limiter.record_success(key)
+        for key in keys:
+            limiter.record_success(key)
         return issued
 
     @app.delete(PREFIX + "/admin/invites/{invite_id}", status_code=204)
     def revoke_invite(invite_id: UUID, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
-            owner(db, request, principal, admin=True)
-            storage.revoke_invite(db, str(invite_id))
+            admin = owner(db, request, principal, admin=True)
+            storage.revoke_invite(db, str(invite_id), admin["id"])
 
     @app.put(PREFIX + "/admin/members/{account_id}/deep", status_code=204)
     def deep_access(account_id: UUID, body: Toggle, request: Request, principal: Identity = Depends(identity)):
@@ -391,16 +496,18 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     @app.delete(PREFIX + "/admin/members/{account_id}", status_code=204)
     def revoke_member(account_id: UUID, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
-            owner(db, request, principal, admin=True)
-            storage.revoke_member(db, str(account_id))
+            admin = owner(db, request, principal, admin=True)
+            storage.revoke_member(db, str(account_id), admin["id"])
 
     @app.put(PREFIX + "/admin/ai", status_code=204)
     def switch_ai(body: Toggle, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
-            owner(db, request, principal, admin=True)
+            admin = owner(db, request, principal, admin=True)
             if body.enabled and config.provider == "disabled":
                 raise Rejected(403, "analysis_unavailable")
             db.execute(update(CONTROL).values(ai_enabled=body.enabled))
+            storage.audit(db, admin["id"], None, "ai_switch",
+                          "enabled" if body.enabled else "disabled")
             if not body.enabled:
                 storage.cancel_jobs(db, JOBS.c.id.is_not(None), "ai_stopped")
 

@@ -1,7 +1,7 @@
 import { Download, Trash2 } from "lucide-react";
 import { useRef, useState } from "react";
 import { type PortfolioScenarios } from "@/lib/data";
-import { apiUrl, reasonLabel, timestamp, won } from "./client";
+import { describe, downloadExport, reasonLabel, timestamp, won } from "./client";
 
 export type Job = {id: string; report_id: string; kind: "summary" | "deep"; status: string; reason: string | null; cancel_requested: boolean};
 export type ReportItem = {id: string; created_at: number; as_of: string; position_count: number};
@@ -30,8 +30,10 @@ export type SavedReport = {
   summary: {takeaways: {metric: string; text: string; as_of: string; source_id: string}[]} | null;
   deep: {status: string; report: DeepData} | null;
 };
+export const DISCLAIMER = "이 보고서와 분석은 정보 제공과 개인 리서치 기록을 위한 것이며, 투자 자문이나 특정 종목의 매수·매도 추천이 아닙니다. 자료가 부족한 부분은 partial(부분 완료)로 표시됩니다.";
 export type Capability = {
   account_id: string; role: "admin" | "member"; email: string; synthetic: boolean; deep_allowed: boolean;
+  terms_version: string; backup_retention_days: number;
   ai_enabled: boolean; quota: {day_jobs: number; month_jobs: number};
   analysis_limits: {deep_symbols: number; summary_calls: number; deep_calls: number};
 };
@@ -135,6 +137,8 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
   select(id: string): void; start(kind: "summary" | "deep"): void; cancel(id: string): void; remove(): void;
 }) {
   const [deleting, setDeleting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   // Local duplicate-submit guard for start/cancel/delete clicks;
@@ -149,6 +153,7 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
   const canStart = profile.ai_enabled && profile.quota.day_jobs > 0 && profile.quota.month_jobs > 0;
   if (!selected) return <>
     <div className="heading"><div><h1>저장한 보고서</h1><p>기준일이 고정된 내 리서치 기록입니다.</p></div></div>
+    <p className="disclaimer">{DISCLAIMER}</p>
     <section className="card"><h2>보고서 보관함</h2>
       {items.length === 0 ? <p>포트폴리오를 저장한 뒤 기본 보고서를 생성하세요.</p> : <ul className="report-list">
         {items.map(item => <li key={item.id}><div><strong>기본 보고서 · {item.as_of.slice(0, 10)}</strong>
@@ -161,10 +166,17 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
   return <>
     <div className="heading"><div><h1>기본 보고서</h1><p>평가 기준 {base.as_of.slice(0, 10)} · {base.valuation_source}{base.synthetic ? " · 합성 연구 자료" : ""}</p></div>
       <div className="actions">
-        <a className="button secondary" href={apiUrl(`/reports/${selected.id}/export/md`)}><Download size={16}/> Markdown</a>
-        <a className="button secondary" href={apiUrl(`/reports/${selected.id}/export/json`)}><Download size={16}/> JSON</a>
+        {!exporting ? <button className="secondary" onClick={() => setExporting(true)}><Download size={16}/> 보고서 내보내기</button>
+        : <><span role="alert">보고서 전체가 파일로 내려받아집니다.</span>
+          {(["md", "json"] as const).map(fmt => <button key={fmt} className="secondary" disabled={busy}
+            onClick={() => guard(() => {void downloadExport(`/reports/${selected.id}/export/${fmt}`,
+              `equity-lens-${selected.id}.${fmt}`).then(() => setExporting(false))
+              .catch(err => setExportError(describe(err)));})}>{fmt === "md" ? "Markdown" : "JSON"} 확인</button>)}
+          <button className="secondary" onClick={() => setExporting(false)}>취소</button></>}
       </div>
     </div>
+    <p className="disclaimer">{DISCLAIMER}</p>
+    {exportError && <p role="alert" className="alert">{exportError}</p>}
     <section className="metrics" aria-label="평가 요약">
       <div><span>주식 평가액</span><strong>{won(base.total_krw)}</strong><small>{base.total_krw === null ? "비중 입력" : "원화 기준"}</small></div>
       <div><span>보유 종목</span><strong>{base.position_count}</strong><small>입력된 주식·ETF</small></div>

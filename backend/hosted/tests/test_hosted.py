@@ -12,7 +12,7 @@ import unittest
 
 from fastapi.testclient import TestClient
 import jwt
-from sqlalchemy import create_engine, func, select, update
+from sqlalchemy import create_engine, delete, func, insert, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -23,8 +23,10 @@ from hosted.jobs import JOBS, USAGE, Queue
 from hosted.settings import Settings
 from hosted.public_data import FeedUnavailable, SecPublicTransport
 from hosted.market import SyntheticMarket
-from hosted.store import (INVITES, PORTFOLIOS, REPORTS, SESSIONS,
-                          AttemptLimiter, Store, epoch)
+from hosted.store import (AUDIT_LOG, CONSENTS, INVITES, PORTFOLIOS, REPORTS,
+                          SCHEMA_MIGRATIONS, SESSIONS, AttemptLimiter,
+                          SlidingWindowLimiter, Store, epoch)
+from hosted.terms import TERMS_VERSION
 
 KEY = "synthetic-local-testing-bridge-key-" + "x" * 24
 ISSUER = "urn:equity-lens:synthetic"
@@ -89,7 +91,7 @@ class HostedTests(unittest.TestCase):
         self.queue = Queue(self.store)
         self.app = create_app(self.settings, self.store)
         self.admin = Visitor(self.app, "owner")
-        self.assertEqual(self.admin.post("/session", {}).status_code, 204)
+        self.assertEqual(self.admin.post("/session", {"consent_version": TERMS_VERSION}).status_code, 204)
 
     def invite(self, name):
         issued = self.admin.post("/admin/invites", {"email": name + "@example.test"})
@@ -99,8 +101,11 @@ class HostedTests(unittest.TestCase):
     def member(self, name):
         invite = self.invite(name)
         member = Visitor(self.app, name)
-        self.assertEqual(member.get("/session").json()["state"], "invitation")
-        self.assertEqual(member.post("/session", {"code": invite["code"]}).status_code, 204)
+        profile = member.get("/session").json()
+        self.assertEqual(profile["state"], "invitation")
+        self.assertTrue(profile["consent_required"])
+        self.assertEqual(member.post("/session", {"code": invite["code"],
+                                                  "consent_version": TERMS_VERSION}).status_code, 204)
         return member
 
     def report(self, member, *, data=SYNTH):
@@ -123,7 +128,7 @@ class HostedTests(unittest.TestCase):
         alice, bob = Visitor(self.app, "alice"), Visitor(self.app, "bob")
         invitation = self.invite("alice")
         self.assertEqual(bob.post("/session", {"code": invitation["code"]}).status_code, 403)
-        self.assertEqual(alice.post("/session", {"code": invitation["code"]}).status_code, 204)
+        self.assertEqual(alice.post("/session", {"code": invitation["code"], "consent_version": TERMS_VERSION}).status_code, 204)
         self.assertEqual(alice.post("/session", {"code": invitation["code"]}).status_code, 403)
         self.assertEqual(bob.get("/reports").status_code, 401)
         expired = self.invite("bob")
@@ -152,8 +157,10 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(bob.request("PUT", "/portfolio", {"expected_revision": report["revision"], "data": SYNTH}).status_code, 409)
         self.assertEqual(bob.request("DELETE", f"/portfolio/{report['revision']}").status_code, 404)
         paths = [f"/reports/{report['id']}", f"/reports/{report['id']}/export/json", f"/reports/{report['id']}/export/md"]
-        for path in paths:
-            self.assertEqual(bob.get(path).status_code, 404)
+        self.assertEqual(bob.get(paths[0]).status_code, 404)
+        for path in paths[1:]:
+            self.assertEqual(bob.post(path, {"confirm": True}).status_code, 404)
+            self.assertEqual(bob.get(path).status_code, 405)
         self.assertEqual(bob.request("DELETE", paths[0]).status_code, 404)
         self.assertEqual(self.enqueue(bob, report).status_code, 404)
         self.assertEqual(self.admin.get(paths[0]).status_code, 404)
@@ -171,8 +178,12 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(direct.status_code, 401)
         self.assertEqual(alice.request("POST", "/reports", {"revision": report["revision"]},
                                        headers={"Origin": "https://unrelated.example"}).status_code, 403)
-        self.assertIn("attachment", alice.get(paths[1]).headers["content-disposition"])
-        self.assertIn("과거 롤링", alice.get(paths[2]).text)
+        self.assertEqual(alice.post(paths[1], {}).status_code, 422)
+        exported = alice.post(paths[1], {"confirm": True})
+        self.assertIn("attachment", exported.headers["content-disposition"])
+        markdown = alice.post(paths[2], {"confirm": True}).text
+        self.assertIn("과거 롤링", markdown)
+        self.assertIn("투자 자문", markdown)
         self.assertEqual(alice.request("DELETE", paths[0]).status_code, 204)
         self.assertEqual(alice.get(paths[0]).status_code, 404)
 
@@ -345,13 +356,14 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertNotIn("mock-private", response.text)
         self.assertEqual(alice.get("/portfolio").json(), saved)
-        export = alice.get("/account/export")
+        self.assertEqual(alice.get("/account/export").status_code, 405)
+        export = alice.post("/account/export", {"confirm": True})
         self.assertEqual([row["id"] for row in export.json()["reports"]], [report["id"]])
         self.assertNotIn(other["id"], export.text)
         self.enable()
         job = self.enqueue(alice, report).json()
         self.assertEqual(alice.request("DELETE", "/account").status_code, 204)
-        self.assertEqual(alice.get("/account/export").status_code, 401)
+        self.assertEqual(alice.post("/account/export", {"confirm": True}).status_code, 401)
         self.assertEqual(bob.get(f"/reports/{other['id']}").status_code, 200)
         with self.store.transaction() as db:
             self.assertIsNone(db.scalar(select(REPORTS.c.id).where(REPORTS.c.id == report["id"])))
@@ -443,12 +455,12 @@ class HardeningTests(unittest.TestCase):
         app = create_app(settings, store,
                          attempt_limiter=AttemptLimiter(sleep=lambda _: None))
         admin = Visitor(app, "owner")
-        self.assertEqual(admin.post("/session", {}).status_code, 204)
+        self.assertEqual(admin.post("/session", {"consent_version": TERMS_VERSION}).status_code, 204)
         invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
         cookies = []
         for index in range(5):
             visitor = Visitor(app, "alice")
-            body = {"code": invite["code"]} if index == 0 else {}
+            body = {"code": invite["code"], "consent_version": TERMS_VERSION} if index == 0 else {}
             response = visitor.post("/session", body)
             self.assertEqual(response.status_code, 204, response.text)
             cookies.append(visitor.client.cookies.get(settings.cookie_name))
@@ -487,7 +499,7 @@ class HardeningTests(unittest.TestCase):
         limiter = AttemptLimiter(8.0, sleep=sleeps.append)
         app = create_app(settings, store, attempt_limiter=limiter)
         admin = Visitor(app, "owner")
-        self.assertEqual(admin.post("/session", {}).status_code, 204)
+        self.assertEqual(admin.post("/session", {"consent_version": TERMS_VERSION}).status_code, 204)
         invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
         alice = Visitor(app, "alice")
         wrong = "A" * 43
@@ -496,7 +508,7 @@ class HardeningTests(unittest.TestCase):
         # Progressive waits were slept through before later attempts...
         self.assertTrue(sleeps and max(sleeps) <= 8.0)
         # ...and the correct code still works: no lockout.
-        self.assertEqual(alice.post("/session", {"code": invite["code"]}).status_code, 204)
+        self.assertEqual(alice.post("/session", {"code": invite["code"], "consent_version": TERMS_VERSION}).status_code, 204)
 
     def test_pool_is_bounded_and_reads_bypass_the_write_gate(self):
         temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)
@@ -515,3 +527,272 @@ class HardeningTests(unittest.TestCase):
                 self.assertIsNotNone(reader.scalar(
                     select(func.count()).select_from(REPORTS)))
 
+
+
+class Stage1Tests(unittest.TestCase):
+    """Invite-distribution stage 1: consent, audit, rate limits, migrations."""
+
+    def setUp(self):
+        HostedTests.setUp(self)
+        for helper in ("invite", "member", "report", "enable", "enqueue"):
+            setattr(self, helper, getattr(HostedTests, helper).__get__(self))
+
+    def test_consent_gates_invite_acceptance_without_consuming_it(self):
+        invite = self.invite("alice")
+        alice = Visitor(self.app, "alice")
+        terms = alice.get("/terms").json()
+        self.assertEqual(terms["version"], TERMS_VERSION)
+        self.assertTrue(terms["draft"])
+        joined = " ".join(section["body"] for section in terms["sections"])
+        for phrase in ("투자 자문", "평문", "partial", "백업", "쿼터", "모델"):
+            self.assertIn(phrase, joined)
+        refused = alice.post("/session", {"code": invite["code"]})
+        self.assertEqual((refused.status_code, refused.json()["error"]),
+                         (403, "consent_required"))
+        stale = alice.post("/session", {"code": invite["code"],
+                                        "consent_version": "old-version"})
+        self.assertEqual(stale.status_code, 403)
+        # The invite survived both refusals and works with consent.
+        accepted = alice.post("/session", {"code": invite["code"],
+                                           "consent_version": TERMS_VERSION})
+        self.assertEqual(accepted.status_code, 204, accepted.text)
+        with self.store.transaction(read_only=True) as db:
+            rows = db.execute(select(CONSENTS)).mappings().all()
+        mine = [row for row in rows if row["terms_version"] == TERMS_VERSION]
+        self.assertEqual(len(mine), 2)  # admin + alice, version + time recorded
+        self.assertTrue(all(row["accepted_at"] > 0 for row in mine))
+
+    def test_terms_version_bump_blocks_until_reconsent(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+        with self.store.transaction() as db:
+            db.execute(update(CONSENTS).values(terms_version="previous-version"))
+        profile = alice.get("/session").json()
+        self.assertEqual(profile["state"], "consent")
+        self.assertEqual(alice.get("/reports").status_code, 403)
+        # Data rights stay open without consent; everything else waits.
+        self.assertEqual(alice.post("/account/export", {"confirm": True}).status_code, 200)
+        self.assertEqual(alice.post("/consent", {"version": "previous-version"}).status_code, 403)
+        self.assertEqual(alice.post("/consent", {"version": TERMS_VERSION}).status_code, 204)
+        self.assertEqual(alice.get("/session").json()["state"], "authenticated")
+        self.assertEqual(alice.get(f"/reports/{report['id']}").status_code, 200)
+
+    def test_audit_log_minimum_set_without_private_material(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+        self.assertEqual(alice.post(f"/reports/{report['id']}/export/md",
+                                    {"confirm": True}).status_code, 200)
+        self.assertEqual(alice.post("/account/export", {"confirm": True}).status_code, 200)
+        self.enable()
+        self.assertEqual(self.admin.request("PUT", "/admin/ai", {"enabled": False}).status_code, 204)
+        bob = self.member("bob")
+        bob_id = bob.get("/session").json()["account_id"]
+        self.assertEqual(self.admin.request("DELETE", f"/admin/members/{bob_id}").status_code, 204)
+        spare = self.invite("carol")
+        self.assertEqual(self.admin.request("DELETE", f"/admin/invites/{spare['id']}").status_code, 204)
+        self.assertEqual(alice.request("DELETE", "/account").status_code, 204)
+        audit = self.admin.get("/admin").json()["audit"]
+        events = [row["event"] for row in audit]
+        for event in ("invite_issued", "invite_revoked", "member_revoked",
+                      "ai_switch", "account_deleted", "account_export",
+                      "report_export", "consent_recorded"):
+            self.assertIn(event, events)
+        blob = str(audit)
+        for private in ("FAMALPHA", "alice@example.test", "63000"):
+            self.assertNotIn(private, blob)
+        self.assertEqual(bob.get("/admin").status_code, 401)
+
+    def test_export_and_report_rate_limits_per_account_and_ip(self):
+        clock = [1000.0]
+        limiter = SlidingWindowLimiter(clock=lambda: clock[0])
+        account = (("export", "a"), 2, 3600)
+        ip = (("export-ip", "h"), 3, 3600)
+        self.assertEqual(limiter.check([account, ip]), 0)
+        self.assertEqual(limiter.check([account, ip]), 0)
+        self.assertGreater(limiter.check([account, ip]), 0)  # account cap
+        # A rejected hit is not recorded against the IP key either.
+        other = (("export", "b"), 2, 3600)
+        self.assertEqual(limiter.check([other, ip]), 0)
+        self.assertGreater(limiter.check([other, ip]), 0)  # IP cap now
+        clock[0] += 3601
+        self.assertEqual(limiter.check([account, ip]), 0)
+
+    def test_export_rate_limit_returns_429(self):
+        from hosted.app import create_app as make_app
+        app = make_app(self.settings, self.store,
+                       rate_limiter=SlidingWindowLimiter())
+        admin = Visitor(app, "owner")
+        self.assertEqual(admin.post("/session", {}).status_code, 204)
+        invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
+        alice = Visitor(app, "alice")
+        self.assertEqual(alice.post("/session", {"code": invite["code"],
+            "consent_version": TERMS_VERSION}).status_code, 204)
+        statuses = [alice.post("/account/export", {"confirm": True}).status_code
+                    for _ in range(12)]
+        self.assertEqual(statuses[:10], [200] * 10)
+        self.assertEqual(statuses[10:], [429, 429])
+
+    def test_migrations_recorded_and_upgrade_is_idempotent(self):
+        with self.store.transaction(read_only=True) as db:
+            versions = sorted(db.execute(
+                select(SCHEMA_MIGRATIONS.c.version)).scalars())
+        self.assertEqual(versions, [1, 2])
+        self.store.initialize()  # second run: no-op, still ready
+        # Simulate a pre-stage-1 deployment: drop stage-1 tables and
+        # their version row, then migrate again in place.
+        from sqlalchemy import text as sql_text
+        with self.store.engine.begin() as db:
+            db.execute(sql_text("DROP TABLE consents"))
+            db.execute(sql_text("DROP TABLE audit_log"))
+            db.execute(sql_text("DELETE FROM schema_migrations WHERE version = 2"))
+        self.store.initialize()
+        with self.store.transaction(read_only=True) as db:
+            versions = sorted(db.execute(
+                select(SCHEMA_MIGRATIONS.c.version)).scalars())
+            self.assertEqual(db.scalar(select(func.count()).select_from(AUDIT_LOG)), 0)
+        self.assertEqual(versions, [1, 2])
+
+    def test_data_rights_entry_after_session_expiry_without_consent(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+        with self.store.transaction() as db:
+            db.execute(update(CONSENTS).values(terms_version="previous-version"))
+        # Session expires (logout stands in for expiry): the gate now
+        # reports login + consent owed + an existing account.
+        self.assertEqual(alice.request("DELETE", "/session").status_code, 204)
+        profile = alice.get("/session").json()
+        self.assertEqual(profile["state"], "login")
+        self.assertTrue(profile["consent_required"])
+        self.assertTrue(profile["account_exists"])
+        # A normal sign-in still demands consent...
+        refused = alice.post("/session", {})
+        self.assertEqual((refused.status_code, refused.json()["error"]),
+                         (403, "consent_required"))
+        # ...but the data-rights entry opens export/delete only.
+        self.assertEqual(alice.post("/session", {"data_rights": True}).status_code, 204)
+        profile = alice.get("/session").json()
+        self.assertEqual(profile["state"], "consent")
+        self.assertTrue(profile["account_id"])
+        self.assertGreater(profile["backup_retention_days"], 0)
+        for path in ("/reports", "/portfolio", "/jobs", "/admin"):
+            self.assertEqual(alice.get(path).status_code, 403, path)
+        exported = alice.post("/account/export", {"confirm": True})
+        self.assertEqual(exported.status_code, 200)
+        self.assertEqual([row["id"] for row in exported.json()["reports"]],
+                         [report["id"]])
+        # No consent was recorded on the way in, and logout works.
+        self.assertEqual(alice.get("/session").json()["state"], "consent")
+        self.assertEqual(alice.request("DELETE", "/session").status_code, 204)
+        # Deletion is reachable the same way, without consenting.
+        self.assertEqual(alice.post("/session", {"data_rights": True}).status_code, 204)
+        self.assertEqual(alice.request("DELETE", "/account").status_code, 204)
+        profile = alice.get("/session").json()
+        self.assertEqual(profile["state"], "invitation")
+        self.assertFalse(profile["account_exists"])
+        self.assertEqual(alice.post("/session", {"data_rights": True}).status_code, 403)
+
+    def test_data_rights_never_creates_account_or_consumes_invite(self):
+        invite = self.invite("carol")
+        carol = Visitor(self.app, "carol")
+        self.assertEqual(carol.post("/session", {"data_rights": True}).status_code, 403)
+        self.assertEqual(carol.post("/session", {"code": invite["code"],
+                                                 "data_rights": True}).status_code, 403)
+        profile = carol.get("/session").json()
+        self.assertEqual(profile["state"], "invitation")
+        self.assertFalse(profile["account_exists"])
+        # The invite survived and still joins with consent.
+        self.assertEqual(carol.post("/session", {"code": invite["code"],
+            "consent_version": TERMS_VERSION}).status_code, 204)
+        self.assertEqual(carol.get("/session").json()["state"], "authenticated")
+
+    def test_retry_after_is_the_actual_limiter_wait(self):
+        from hosted.app import create_app as make_app
+        clock = [1000.0]
+        app = make_app(self.settings, self.store,
+                       rate_limiter=SlidingWindowLimiter(clock=lambda: clock[0]))
+        admin = Visitor(app, "owner")
+        self.assertEqual(admin.post("/session", {}).status_code, 204)
+        invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
+        alice = Visitor(app, "alice")
+        self.assertEqual(alice.post("/session", {"code": invite["code"],
+            "consent_version": TERMS_VERSION}).status_code, 204)
+        for _ in range(10):
+            self.assertEqual(alice.post("/account/export",
+                                        {"confirm": True}).status_code, 200)
+        clock[0] += 600  # oldest hit expires in exactly 3000s
+        limited = alice.post("/account/export", {"confirm": True})
+        self.assertEqual(limited.status_code, 429)
+        self.assertEqual(limited.headers["retry-after"], "3000")
+
+    def test_audit_store_rejects_symbol_shaped_free_text(self):
+        actor, target = str(uuid4()), str(uuid4())
+        with self.store.transaction() as db:
+            Store.audit(db, actor, target, "report_export", "md")
+            Store.audit(db, actor, None, "ai_switch", "enabled")
+            Store.audit(db, None, target, "member_revoked")
+            Store.audit(db, actor, actor, "consent_recorded", TERMS_VERSION)
+            for args in (
+                (actor, target, "report_export", "FAMALPHA"),
+                (actor, target, "report_export", "005930"),
+                (actor, target, "account_export", "md"),
+                (actor, None, "ai_switch", None),
+                (actor, actor, "consent_recorded", "FAMALPHA"),
+                ("alice@example.test", target, "account_export", None),
+                (actor, "FAMALPHA", "report_export", "json"),
+                (12345, target, "account_export", None),
+                (actor, target, "unknown_event", None),
+            ):
+                with self.assertRaises(ValueError, msg=str(args)):
+                    Store.audit(db, *args)
+        with self.store.transaction(read_only=True) as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(AUDIT_LOG)
+                                       .where(AUDIT_LOG.c.actor_id == actor)), 3)
+
+    def test_ready_rejects_future_migration_version(self):
+        with self.store.engine.begin() as db:
+            db.execute(insert(SCHEMA_MIGRATIONS).values(version=999,
+                                                       applied_at=epoch()))
+        with self.assertRaises(RuntimeError):
+            self.store.ready()
+        with self.assertRaises(RuntimeError):
+            self.store.initialize()
+        with self.store.engine.begin() as db:
+            db.execute(delete(SCHEMA_MIGRATIONS)
+                       .where(SCHEMA_MIGRATIONS.c.version == 999))
+        self.store.ready()  # known versions only: ready again
+
+    def test_export_404_and_assembly_failure_spend_no_limit_or_audit(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+
+        def audit_count(event):
+            with self.store.transaction(read_only=True) as db:
+                return db.scalar(select(func.count()).select_from(AUDIT_LOG)
+                                 .where(AUDIT_LOG.c.event == event))
+
+        # More 404s than the hourly export cap: none may spend it.
+        for _ in range(12):
+            missing = alice.post(f"/reports/{uuid4()}/export/json",
+                                 {"confirm": True})
+            self.assertEqual(missing.status_code, 404)
+        self.assertEqual(audit_count("report_export"), 0)
+        # Assembly (rendering) failures likewise spend nothing.
+        with patch("hosted.app.render_report", side_effect=RuntimeError("boom")):
+            for _ in range(12):
+                with self.assertRaises(RuntimeError):
+                    alice.post(f"/reports/{report['id']}/export/md",
+                               {"confirm": True})
+        self.assertEqual(audit_count("report_export"), 0)
+        with patch("hosted.app.public_report", side_effect=RuntimeError("boom")):
+            for _ in range(12):
+                with self.assertRaises(RuntimeError):
+                    alice.post("/account/export", {"confirm": True})
+        self.assertEqual(audit_count("account_export"), 0)
+        # The full allowance is still there for real exports, and
+        # each success writes exactly one audit row.
+        self.assertEqual(alice.post(f"/reports/{report['id']}/export/md",
+                                    {"confirm": True}).status_code, 200)
+        self.assertEqual(alice.post("/account/export",
+                                    {"confirm": True}).status_code, 200)
+        self.assertEqual(audit_count("report_export"), 1)
+        self.assertEqual(audit_count("account_export"), 1)

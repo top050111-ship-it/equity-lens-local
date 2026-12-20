@@ -23,6 +23,8 @@ const errors: Record<string, string> = {
   analysis_interrupted: "분석을 계속할 수 없습니다.",
   queue_expired: "작업 대기 시간이 만료되었습니다.",
   invalid_response: "서버 응답 형식이 예상과 다릅니다. 다시 불러와 주세요.",
+  consent_required: "이용 약관·개인정보·면책 안내에 동의해야 계속할 수 있습니다.",
+  rate_limited: "요청이 너무 잦습니다. 잠시 후 다시 시도해 주세요.",
 };
 
 export class ApiError extends Error {
@@ -47,7 +49,10 @@ const isNumber = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value);
 
 export const validSession = (value: unknown) => isRecord(value) &&
-  ["login", "invitation"].includes(String(value.state)) ||
+  (["login", "invitation"].includes(String(value.state)) && isString(value.terms_version) &&
+   typeof value.consent_required === "boolean" && typeof value.account_exists === "boolean") ||
+  (isRecord(value) && value.state === "consent" && isString(value.terms_version) &&
+   isString(value.account_id) && isNumber(value.backup_retention_days)) ||
   (isRecord(value) && value.state === "authenticated" && isString(value.account_id) &&
    isString(value.email) && (value.role === "admin" || value.role === "member") &&
    isRecord(value.quota) && isNumber(value.quota.day_jobs) && isNumber(value.quota.month_jobs) &&
@@ -67,7 +72,14 @@ export const validSavedReport = (value: unknown) => isRecord(value) && isString(
 export const validInvite = (value: unknown) => isRecord(value) && isString(value.code);
 export const validAdminState = (value: unknown) => isRecord(value) &&
   Array.isArray(value.members) && Array.isArray(value.invites) &&
-  Array.isArray(value.usage) && isRecord(value.queue);
+  Array.isArray(value.usage) && isRecord(value.queue) && Array.isArray(value.audit);
+export type Terms = {version: string; draft: boolean; notice: string;
+  backup_retention_days: number; disclaimer: string;
+  sections: {title: string; body: string}[]};
+export const validTerms = (value: unknown) => isRecord(value) && isString(value.version) &&
+  isString(value.notice) && isNumber(value.backup_retention_days) &&
+  Array.isArray(value.sections) && value.sections.every(section =>
+    isRecord(section) && isString(section.title) && isString(section.body));
 
 export async function api<T>(route: string, method = "GET", body?: unknown,
                              validate?: (value: unknown) => boolean): Promise<T> {
@@ -87,6 +99,26 @@ export async function api<T>(route: string, method = "GET", body?: unknown,
   });
   if (validate && !validate(data)) throw new ApiError(response.status, "invalid_response");
   return data as T;
+}
+// Exports require an explicit confirmation POST; the file is saved
+// from the response blob so no bare GET link can trigger a download.
+export async function downloadExport(route: string, fallbackName: string): Promise<void> {
+  const response = await fetch(apiUrl(route), {
+    method: "POST", credentials: "same-origin", cache: "no-store",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({confirm: true}),
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    throw new ApiError(response.status, isRecord(data) && isString(data.error)
+      ? data.error : "service_unavailable");
+  }
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const name = /filename="([^"]+)"/.exec(disposition)?.[1] ?? fallbackName;
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url; link.download = name; link.click();
+  URL.revokeObjectURL(url);
 }
 export const won = (n: string | null) => n === null ? "—" : "₩" + Number(n).toLocaleString("ko-KR", {maximumFractionDigits: 0});
 export const timestamp = (seconds: number) => new Intl.DateTimeFormat("ko-KR", {

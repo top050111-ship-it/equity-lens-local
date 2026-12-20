@@ -19,6 +19,18 @@ export async function bridgeAssertion(request, identity, issuer, secret) {
     iss: issuer, aud: "equity-lens-hosted", sub: identity.id, email: identity.email,
     iat: now, exp: now + 20, htm: request.method, path: new URL(request.url).pathname,
   };
+  // Rate-limit key only: an HMAC of the platform client-IP header, so
+  // the raw IP never reaches the API. Whether Sites strips a
+  // client-supplied cf-connecting-ip must be verified at deployment
+  // (runbook); a forged value can only evade the IP delay, never the
+  // per-account limits, and delays never lock anyone out.
+  const clientIp = request.headers.get("cf-connecting-ip");
+  if (clientIp) {
+    const key = await crypto.subtle.importKey("raw", encoder.encode(secret),
+      {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
+    const mac = await crypto.subtle.sign("HMAC", key, encoder.encode("ip:" + clientIp));
+    claims.iph = [...new Uint8Array(mac)].map(b => b.toString(16).padStart(2, "0")).join("");
+  }
   const value = segment({alg: "HS256", typ: "JWT"}) + "." + segment(claims);
   const key = await crypto.subtle.importKey("raw", encoder.encode(secret), {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
   const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(value));

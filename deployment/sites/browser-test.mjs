@@ -67,8 +67,12 @@ try {
     await page.goto(origin + "/_synthetic/sign-in?account=" + account);
     if (code) {
       await page.getByLabel("일회용 초대 코드").fill(code);
+      await page.getByLabel(/동의합니다/).check();
       await page.getByRole("button", {name: "초대 수락"}).click();
-    } else if (account === "owner") await page.getByRole("button", {name: "내 공간 열기"}).click();
+    } else if (account === "owner") {
+      await page.getByLabel(/동의합니다/).check();
+      await page.getByRole("button", {name: "내 공간 열기"}).click();
+    }
   };
   const admin = await context();
   await admin.goto(origin);
@@ -79,6 +83,7 @@ try {
   assert.equal((await rejected.json()).error, "origin_denied");
   const pendingLogin = admin.waitForResponse(response =>
     response.url() === origin + "/api/hosted/session" && response.request().method() === "POST");
+  await admin.getByLabel(/동의합니다/).check();
   await admin.getByRole("button", {name: "내 공간 열기"}).click();
   assert.equal((await pendingLogin).status(), 204);
   await admin.getByRole("button", {name: "서비스 관리"}).click();
@@ -122,8 +127,11 @@ try {
   await alice.getByText("₩63,000", {exact: true}).waitFor();
   const reports = await (await alice.request.get(origin + "/api/hosted/reports")).json();
   const reportId = reports[0].id;
-  assert.equal((await bob.request.get(origin + `/api/hosted/reports/${reportId}/export/json`)).status(), 404);
-  assert.equal((await alice.request.get(origin + `/api/hosted/reports/${reportId}/export/md`)).status(), 200);
+  assert.equal((await bob.request.post(origin + `/api/hosted/reports/${reportId}/export/json`,
+    {data: {confirm: true}, headers: {Origin: origin}})).status(), 404);
+  assert.equal((await alice.request.get(origin + `/api/hosted/reports/${reportId}/export/md`)).status(), 405);
+  assert.equal((await alice.request.post(origin + `/api/hosted/reports/${reportId}/export/md`,
+    {data: {confirm: true}, headers: {Origin: origin}})).status(), 200);
 
   await admin.getByRole("button", {name: "내 포트폴리오"}).click();
   await admin.getByRole("button", {name: "서비스 관리"}).click();
