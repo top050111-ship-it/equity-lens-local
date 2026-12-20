@@ -1,0 +1,27 @@
+# Point both processes at the same approved managed PostgreSQL database.
+x-runtime: &runtime
+  image: equity-lens-hosted:review
+  env_file: ${EQUITY_HOSTED_ENV_FILE:?set absolute path to approved runtime configuration}
+  restart: unless-stopped
+  init: true
+services:
+  api:
+    <<: *runtime
+    build:
+      context: ../..
+      dockerfile: deployment/hosted/Dockerfile
+    ports:
+      - "127.0.0.1:8086:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health',timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  worker:
+    <<: *runtime
+    command: ["python", "-m", "hosted.worker", "run"]
+  initialize:
+    <<: *runtime
+    restart: 'no'
+    profiles: ["initialize"]
+    command: ["python", "-m", "hosted.worker", "init-db"]

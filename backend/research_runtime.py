@@ -7,13 +7,14 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import cast
-from urllib.parse import quote
 from common import decimal, now, stamp, age_seconds
 from broker import yahoo_symbol
-from collectors import yahoo, portfolio_bundle, macro_bundle
+from collectors import yahoo, naver_matches_position, portfolio_bundle, macro_bundle
+from price_history_sources import NAVER_KR, NAVER_US
 from agents import run_agents, failure, progress_wait
 from diagnostics import issuer_failure_reason, macro_link_failure_reason
 from holdings_cache import research_snapshot, research_file
+from portfolio_scenarios import FX_SYMBOL, calculate_scenarios, position_history_issue, scenario_report
 
 # Bounded collection retry: one initial attempt plus one retry. Collection
 # failures are usually transient (network / upstream 429 / 503), while a
@@ -34,12 +35,14 @@ def refresh_public_prices(snapshot, config, *, checked=None):
                 continue
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
-                tasks[pool.submit(yahoo, symbol, 0)] = (p, symbol)
+                tasks[pool.submit(yahoo, symbol, 0, allow_naver=naver_matches_position(p, symbol))] = p
             except ValueError:
                 notes.append(p['symbol'] + ': 공개 시세 심볼 매핑 없음; 저장 가격 유지.')
         needs_fx = any(p['currency'] == 'USD' for p in result['positions']) and (checked is None or None not in checked)
         fx_task = pool.submit(yahoo, 'KRW=X', 0) if needs_fx else None
         for task, (p, symbol) in tasks.items():
+        fx_task = pool.submit(yahoo, 'KRW=X', 0) if any(p['currency'] == 'USD' for p in result['positions']) else None
+        for task, p in tasks.items():
             try:
                 entries, quote_warnings = task.result()
                 source = next((s for s in entries if s['kind'] == 'quote'), None)
@@ -59,6 +62,11 @@ def refresh_public_prices(snapshot, config, *, checked=None):
                          price_url='https://finance.yahoo.com/quote/' + quote(symbol, safe='') + '/')
                 if checked is not None:
                     checked.add(p['symbol'])
+                provider = source['provider'] if source['provider'] in (NAVER_KR, NAVER_US) else 'Yahoo Finance'
+                if provider in (NAVER_KR, NAVER_US):
+                    notes.extend(quote_warnings)
+                p.update(price=str(price), price_at=at, price_source=provider + ' · 저장 수량 기준',
+                         price_url=source['url'])
             except Exception as exc:
                 notes.append(p['symbol'] + ': 공개 시세 갱신 실패 (' + type(exc).__name__ + '); 저장 가격·시각 유지.')
         if fx_task:
@@ -463,6 +471,75 @@ def attach_technical_analysis(result, snapshot, sources, config=None, price_hist
     return result['technical_analysis']
 
 
+def _scenario_placeholder(snapshot, config, report_as_of):
+    options = config.get('portfolio_scenarios', {})
+    if not isinstance(options, dict) or not isinstance(options.get('enabled', True), bool):
+        return scenario_report(snapshot, report_as_of, reason='시나리오 설정의 enabled 값을 확인하세요.')
+    if not options.get('enabled', True):
+        return scenario_report(snapshot, report_as_of, status='disabled', reason='설정에서 시나리오를 껐습니다.')
+    return scenario_report(snapshot, report_as_of, status='pending', reason='가격·환율 자료 확인 중입니다.')
+
+
+def _run_price_sections(snapshot, sources, config, scenario, dossiers):
+    if scenario['status'] != 'pending':
+        return {**run_technical_agent(snapshot, sources, config, dossiers=dossiers),
+                'portfolio_scenarios': scenario}
+
+    from price_history import TOTAL_RETURN_CHART_RANGE, get_price_history, technical_price_window
+
+    positions = {p['symbol']: p for p in snapshot.get('positions', [])}
+    eligible, blocked = {}, {}
+    for symbol, position in positions.items():
+        if position_history_issue(position):
+            continue
+        ticker = _yahoo_symbol_for(symbol, snapshot, config)
+        if ticker != yahoo_symbol(position):
+            blocked[symbol] = {'status': 'missing', 'yahoo_symbol': ticker,
+                               'reason': '설정된 Yahoo 심볼이 보유 종목과 동일한 상품인지 검증할 수 없습니다.'}
+        else:
+            eligible[symbol] = ticker
+    extended = {}
+    dossiers = dossiers or {}
+
+    def price_options(symbol):
+        position = positions[symbol]
+        return {'asset_type': dossiers.get(symbol, {}).get('asset_type') or position.get('asset_type'),
+                'market': position.get('market')}
+
+    def long_history(symbol, yahoo_sym):
+        if yahoo_sym not in extended:
+            try:
+                history = get_price_history(
+                    symbol, yahoo_symbol=yahoo_sym, chart_range=TOTAL_RETURN_CHART_RANGE,
+                    technical_fallback=True, **price_options(symbol))
+            except Exception as exc:
+                history = {'status': 'missing', 'reason': '가격 공급 조회 실패 (' + type(exc).__name__ + ')'}
+            extended[yahoo_sym] = history if isinstance(history, dict) else {
+                'status': 'missing', 'reason': '가격 공급 응답 형식을 확인할 수 없습니다.'}
+        return extended[yahoo_sym]
+
+    def for_technical(symbol, *, yahoo_symbol):
+        if symbol in eligible:
+            return technical_price_window(long_history(symbol, yahoo_symbol))
+        return get_price_history(symbol, yahoo_symbol=yahoo_symbol, **price_options(symbol))
+
+    result = run_technical_agent(snapshot, sources, config, for_technical, dossiers=dossiers)
+    try:
+        histories = {symbol: long_history(symbol, ticker) for symbol, ticker in eligible.items()}
+        histories.update(blocked)
+        fx_history = None
+        if any(positions[symbol]['currency'] == 'USD' for symbol in eligible):
+            try:
+                fx_history = get_price_history(FX_SYMBOL, chart_range=TOTAL_RETURN_CHART_RANGE)
+            except Exception as exc:
+                fx_history = {'status': 'missing', 'reason': '환율 공급 조회 실패 (' + type(exc).__name__ + ')'}
+        result['portfolio_scenarios'] = calculate_scenarios(snapshot, histories, fx_history, scenario['report_as_of'])
+    except Exception as exc:
+        result['portfolio_scenarios'] = {**scenario, 'status': 'unavailable',
+                                         'reason': '시나리오 계산 실패 (' + type(exc).__name__ + ')'}
+    return result
+
+
 def _run_research_agents(model, snapshot, portfolio, macro):
     print('[시작] 독립 거시 분석 → 종목별 심층 분석 → 기업·거시 연결', flush=True)
     try:
@@ -521,6 +598,7 @@ def record_section_status(result, portfolio=None, macro=None, *, preserve_stages
 
 
 def collect_research(model, snapshot, config, *, on_base_report=None):
+    scenario = _scenario_placeholder(snapshot, config, now())
     first_call = len(getattr(model, 'telemetry', []))
     with progress_wait('기업·거시 자료 수집'):
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -531,9 +609,10 @@ def collect_research(model, snapshot, config, *, on_base_report=None):
           f'거시 근거 {len(macro.get("sources", []))}개', flush=True)
     print('[시작] 기술적 분석 · 종목별 가격 이력 수집', flush=True)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        technical = pool.submit(run_technical_agent, snapshot, portfolio['sources'] + macro['sources'],
-                                config, dossiers=portfolio.get('dossiers'))
+        price_sections = pool.submit(_run_price_sections, snapshot, portfolio['sources'] + macro['sources'],
+                                     config, scenario, portfolio.get('dossiers'))
         result = _run_research_agents(model, snapshot, portfolio, macro)
+        result['portfolio_scenarios'] = scenario
         result['warnings'] = list(dict.fromkeys(snapshot.get('warnings', []) + result.get('warnings', [])))
         calls = copy.deepcopy(getattr(model, 'telemetry', [])[first_call:])
         diagnostics = result.setdefault('diagnostics', {})
@@ -546,16 +625,19 @@ def collect_research(model, snapshot, config, *, on_base_report=None):
         diagnostics['runtime'] = runtime_info()
         result['model'] = {'backend': getattr(model, 'backend', 'fixture'),
                            'model': getattr(model, 'model', 'fixture')}
-        if on_base_report is not None and not technical.done():
+        if on_base_report is not None and not price_sections.done():
             record_section_status(result, portfolio, macro)
             on_base_report(result)
         try:
-            result.update(technical.result())
+            result.update(price_sections.result())
         except Exception as exc:
             reason = '기술적 분석 실행 실패 (' + type(exc).__name__ + ')'
             result['technical_analysis'] = {
                 row['symbol']: {'status': 'missing', 'reason': reason}
                 for row in snapshot.get('positions', []) if row.get('symbol')
             }
+            if scenario['status'] == 'pending':
+                result['portfolio_scenarios'] = {**scenario, 'status': 'unavailable',
+                                                 'reason': '가격 이력 처리 실패 (' + type(exc).__name__ + ')'}
     record_section_status(result, portfolio, macro)
     return result

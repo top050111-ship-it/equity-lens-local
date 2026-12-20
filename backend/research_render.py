@@ -85,6 +85,63 @@ def update_changes(result,output,*,persist=True):
     return state
 
 
+def _scenario_cell(method, loss_label, status):
+    if method['status'] != 'ok':
+        label = {'insufficient_history': '이력 부족', 'insufficient_windows': '표본 부족'}.get(method['status'])
+        label = label or {'disabled': '꺼짐', 'pending': '조회 중'}.get(status, '계산 불가')
+        return label + (' · ' + esc(method['reason']) if method.get('reason') else '')
+    text = (f"중앙값 {method['median']:.2%} · P10 {method['p10']:.2%} · P90 {method['p90']:.2%}"
+            f" · {loss_label} {method['loss_frequency']:.2%} ({method['sample_count']:,}개)")
+    return text + (' · ' + esc(method['note']) if method.get('note') else '')
+
+
+def portfolio_scenario_summary(result, heading='##'):
+    scenario = result.get('portfolio_scenarios')
+    if not scenario:
+        return []
+    lines = [heading + ' 포트폴리오 수익률 시나리오', '',
+             '| 기간 | 과거 롤링 | 몬테카를로 |', '|---|---|---|']
+    for row in scenario['horizons']:
+        basis = '누적' if row['return_basis'] == 'cumulative' else '연환산(CAGR)'
+        rolling = _scenario_cell(row['rolling'], '과거 구간 중 손실 비율', scenario['status'])
+        monte_carlo = _scenario_cell(row['monte_carlo'], '모델 경로 중 손실 비율', scenario['status'])
+        lines.append(f"| {row['months'] // 12}년 {basis} | {rolling} | {monte_carlo} |")
+    lines += ['', 'P10과 P90은 관측 구간 또는 모델 경로의 하위·상위 10% 경계입니다.', '']
+    if scenario['reason']:
+        lines += ['**' + esc(scenario['reason']) + '**', '']
+    coverage = scenario['coverage_pct']
+    coverage_text = '미확인' if coverage is None else f'{coverage:.2f}%'
+    lines += [f"- 보유 기준 {esc(scenario['snapshot_as_of'] or '미확인')} · "
+              f"평가 갱신 {esc(scenario['valuation_at'] or '미확인')} · "
+              f"보고서 기준 {esc(scenario['report_as_of'] or '미확인')} · 기준 통화 {esc(scenario['currency'])}",
+              f"- 커버리지 {coverage_text} ({esc(scenario['coverage_scope'])} 대비 최근 완료월 수익률 확인 비중). "
+              '스냅샷 밖 현금과 기타 자산의 비중은 확인할 수 없습니다.']
+    if scenario['history_start']:
+        lines.append(f"- 공통 월말 관측 {esc(scenario['history_start'])}~{esc(scenario['history_end'])} · "
+                     f"연속 월수익률 {scenario['history_months']}개월")
+    if scenario['history_limit']:
+        lines.append('- ' + esc(scenario['history_limit']))
+    settings = scenario['settings']
+    lines += [f"- 완료월 기준 UTC · 마지막 완료월 {esc(scenario['last_completed_month'] or '미확인')} · "
+              f"월말 직전 {settings['month_end_lag_days']}일 이내의 마지막 가격·환율 관측 사용",
+              f"- 과거 롤링 최소 {settings['min_rolling_windows']}구간 · 몬테카를로 "
+              f"{settings['block_months']}개월 블록 / 기간별 {settings['paths']:,}경로 / 시드 {settings['seed']} · "
+              "1·5·10년 최소 이력 " + '·'.join(str(n) for n in settings['min_bootstrap_months']) + '개월']
+    sources = [('조정종가', source) for source in scenario['price_sources']]
+    if scenario['fx_source']:
+        sources.append(('환율', scenario['fx_source']))
+    for label, source in sources:
+        dates = f" · 월말 관측 {source['first_date']}~{source['last_date']}" if source['first_date'] else ''
+        cached = ' · 캐시' if source['cached'] else ''
+        reason = ' · ' + esc(source['reason']) if source['reason'] else ''
+        lines.append(f"- {label} {esc(source['symbol'])} ({esc(source['ticker'])}) · "
+                     f"{esc(source['source'] or '출처 미확인')}{esc(dates)}{cached}{reason}")
+    if not scenario['fx_source'] and scenario['price_sources']:
+        lines.append('- 환율 적용 대상 없음.')
+    lines += ['- ' + esc(assumption) for assumption in scenario['assumptions']]
+    return lines + ['']
+
+
 def technical_summary(result):
     technical = result.get('technical_analysis') or {}
     if not technical:
@@ -122,6 +179,7 @@ def render_deep_report(result,snapshot):
         '현재 공개자료를 사용합니다. 저장 수량 기준일의 과거 정보만 사용한 백테스트가 아닙니다. 현금 제외 주식 비중입니다.','',
         f"종목 분석 {q['verified_companies']}/{q['companies']} · 기업–거시 연결 {q['linked_companies']}/{q['companies']} · 통과 논점 {q['accepted_insights']}개",'',
         '분석 단계: '+('완료' if result['complete'] else '일부 미완료 — 아래 누락·탈락 항목 확인'),'',
+        *portfolio_scenario_summary(result),
         '비중은 아래 시세 기준의 참고치입니다. 시세 갱신 실패 시 현재 비중이 아닙니다.', '',
         '| 종목 | 주식 내 비중 | 시세 기준 | 심층 분석 | 거시 연결 |','|---|---:|---|---|---|']
     by_symbol={p['symbol']:p for p in snapshot['positions']}

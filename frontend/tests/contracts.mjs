@@ -53,5 +53,23 @@ try {
  });
  assert.equal(mainReportComplete(legacy), true);
  assert.equal(mainReportComplete(reportSchema.parse({...legacy, macro: stage})), false);
- console.log('Frontend contracts passed (13 assertions)');
+ assert.equal(legacy.portfolio_scenarios, undefined);
+ const distribution = {status:"ok",sample_count:25,median:0.12,p10:-0.15,p90:0.29,loss_frequency:0.2};
+ const limited = {status:"insufficient_history",sample_count:0,reason:"연속 공통 이력 36개월 / 최소 60개월"};
+ const scenario = {
+   version:1,status:"partial",reason:null,currency:"KRW",snapshot_as_of:at,valuation_at:at,report_as_of:at,
+   coverage_pct:100,coverage_scope:"스냅샷 전체 평가금액",last_completed_month:"2026-10",
+   history_months:36,history_start:"2023-10",history_end:"2026-10",history_limit:null,
+   settings:{block_months:3,paths:4000,seed:2026,min_rolling_windows:24,min_bootstrap_months:[36,60,144],month_end_lag_days:7},
+   assumptions:["리밸런싱 미실시"],price_sources:[],fx_source:null,
+   horizons:[{months:12,return_basis:"cumulative",rolling:distribution,monte_carlo:{...distribution,sample_count:4000}},
+     ...[60,120].map(months=>({months,return_basis:"cagr",rolling:limited,monte_carlo:limited}))],
+ };
+ const scenarioReport = reportSchema.parse({...legacy,portfolio_scenarios:scenario});
+ assert.deepEqual(scenarioReport.portfolio_scenarios.horizons, scenario.horizons);
+ assert.equal(scenarioReport.portfolio_scenarios.coverage_pct, 100);
+ const invalidOptional = reportSchema.parse({...legacy,portfolio_scenarios:{...scenario,coverage_pct:200}});
+ assert.equal(invalidOptional.portfolio_scenarios, undefined);
+ assert.equal(mainReportComplete(invalidOptional), true);
+ console.log('Frontend contracts passed (18 assertions)');
 } finally {fs.rmSync(temp,{force:true});}

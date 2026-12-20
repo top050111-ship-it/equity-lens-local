@@ -53,6 +53,7 @@ def render_snapshot(snapshot, demo=False):
 
 
 def render_report(result, snapshot, demo=False):
+    from research_render import portfolio_scenario_summary, technical_summary
     if result.get('research_v2') and not demo:
         from research_render import render_deep_report
         return render_deep_report(result, snapshot)
@@ -77,6 +78,8 @@ def render_report(result, snapshot, demo=False):
         stage = result[key]
         report = stage['report']
         lines += ['', '## ' + labels[key], '', '**상태: ' + stage['status'] + '**', '', md(report['summary'])]
+        if key == 'synthesis' and result.get('portfolio_scenarios'):
+            lines += ['', *portfolio_scenario_summary(result, heading='###')]
         for f in report['findings']:
             lines += ['', '### ' + md(f['subject']), '',
                       f"{kinds[f['kind']]} · 분석 신뢰도(모델 평가) {f['confidence']} · 출처 {', '.join(f['evidence_ids'])}", '',
@@ -92,7 +95,6 @@ def render_report(result, snapshot, demo=False):
             lines += ['', '### 다음 확인 사항', '', *('- ' + md(x) for x in report['watchlist'])]
         if report['limitations']:
             lines += ['', '### 한계', '', *('- ' + md(x) for x in report['limitations'])]
-    from research_render import technical_summary
     lines += ['', *technical_summary(result), '## 근거 목록', '']
     for s in result['sources']:
         url = s['url'].replace(' ', '%20').replace('(', '%28').replace(')', '%29')

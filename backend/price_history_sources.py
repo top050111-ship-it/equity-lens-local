@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Seungbeom Hong
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Independent sources for daily closes when Yahoo limits requests."""
+"""Independent public sources for Yahoo quote and daily-close failover."""
 from __future__ import annotations
 
 import csv
@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from defusedxml import ElementTree
 
-from common import NetworkError, request
+from common import NetworkError, age_seconds, decimal, request, stamp
 
 NAVER_KR = '네이버페이 증권'
 NAVER_US = '네이버페이 증권(미국)'
@@ -111,21 +111,28 @@ def fetch_nasdaq(ticker, asset_type, timeout):
     raise ValueError('종목이 일치하는 Nasdaq 가격 이력이 없습니다.')
 
 
-def fetch_naver_us(symbol, market, timeout):
-    """Read the overseas daily chart using Naver's listing-specific code."""
+def _naver_us_codes(symbol, market):
     ticker = re.sub(r'[.-]([A-Z])$', lambda match: match[1].lower(), symbol)
     # Some US ETFs use .K or a bare ticker even when the broker reports NASDAQ.
     if market == 'NASDAQ':
-        candidates = (ticker + '.O', ticker, ticker + '.K')
-    else:
-        candidates = (ticker, ticker + '.K', ticker + '.O')
+        return ticker + '.O', ticker, ticker + '.K'
+    if market == 'NYSE':
+        return ticker + '.N', ticker, ticker + '.K'
+    if market == 'AMEX':
+        return ticker + '.A', ticker, ticker + '.K'
+    return ticker, ticker + '.K', ticker + '.O'
+
+
+def fetch_naver_us(symbol, market, timeout):
+    """Read the overseas daily chart using Naver's listing-specific code."""
+    codes = _naver_us_codes(symbol, 'NASDAQ' if market == 'NASDAQ' else None)
     now = datetime.now(ZoneInfo('America/New_York'))
     through = now.date() - timedelta(days=int(now.hour < 16))
     start = through - timedelta(days=370)
     recent_session = (through - timedelta(days=7)).isoformat()
     query = urlencode(dict(startDateTime=f'{start:%Y%m%d}0000', endDateTime=f'{through:%Y%m%d}2359'))
     headers = {**_BROWSER_HEADERS, 'Referer': 'https://m.stock.naver.com/'}
-    for code in candidates:
+    for code in codes:
         url = 'https://api.stock.naver.com/chart/foreign/item/' + quote(code, safe='') + '/day?' + query
         try:
             rows = request(url, headers=headers, timeout=timeout, attempts=1, max_bytes=750_000)
@@ -148,7 +155,7 @@ def fetch_naver_us(symbol, market, timeout):
 def alternate_sources(symbol, yahoo_symbol):
     # Match the same listing. A custom Yahoo override for another listing
     # cannot be used to select data by the original portfolio ticker.
-    if re.fullmatch(r'[0-9]{6}', symbol) and yahoo_symbol in (symbol + '.KS', symbol + '.KQ'):
+    if re.fullmatch(r'[0-9][A-Z0-9]{5}', symbol) and yahoo_symbol in (symbol + '.KS', symbol + '.KQ'):
         return (NAVER_KR,)
     if re.fullmatch(r'[A-Z]{1,6}(?:[.-][A-Z])?', symbol) and yahoo_symbol == symbol.replace('.', '-'):
         return (NAVER_US, NASDAQ)
@@ -161,3 +168,54 @@ def fetch_alternate(provider, symbol, yahoo_symbol, market, asset_type, timeout)
     if provider == NAVER_US:
         return fetch_naver_us(symbol, market, timeout)
     return fetch_nasdaq(yahoo_symbol, asset_type, timeout)
+
+
+def fetch_naver_quote(yahoo_symbol, timeout=5):
+    """Return same-listing price, currency and provider observation time."""
+    symbol = yahoo_symbol.split('.')[0]
+    providers = alternate_sources(symbol, yahoo_symbol)
+    if not providers:
+        return None
+    provider = providers[0]
+    domestic = provider == NAVER_KR
+    if domestic:
+        codes = (symbol,)
+    else:
+        codes = tuple(dict.fromkeys(code for market in (None, 'NYSE', 'AMEX')
+                                   for code in _naver_us_codes(symbol, market)))
+    currency = 'KRW' if domestic else 'USD'
+    expected_exchange = {'KS': 'KOSPI', 'KQ': 'KOSDAQ'}.get(yahoo_symbol.rsplit('.', 1)[-1])
+    headers = {**_BROWSER_HEADERS, 'Referer': 'https://m.stock.naver.com/'}
+    for code in codes:
+        encoded = quote(code, safe='')
+        try:
+            row = request(f'https://api.stock.naver.com/stock/{encoded}/basic',
+                          headers=headers, timeout=timeout, attempts=1, max_bytes=300_000)
+        except NetworkError as exc:
+            if exc.status in (400, 404):
+                continue
+            raise
+        if not isinstance(row, dict) or row.get('currencyType') != currency:
+            continue
+        if domestic:
+            exchange = row.get('stockExchangeType')
+            exchange = exchange.get('code') if isinstance(exchange, dict) else exchange
+            if row.get('itemCode') != symbol or exchange not in (None, expected_exchange):
+                continue
+        else:
+            observed_code = row.get('reutersCode')
+            if observed_code not in codes:
+                continue
+            encoded = quote(observed_code, safe='')
+        try:
+            price = decimal(str(row.get('closePrice')).replace(',', ''))
+        except ValueError:
+            continue
+        at = stamp(row.get('localTradedAt'))
+        age = age_seconds(at.isoformat()) if at else None
+        if price <= 0 or age is None or not -300 <= age <= 7 * 86400:
+            continue
+        market = 'domestic' if domestic else 'worldstock'
+        return {'provider': provider, 'url': f'https://m.stock.naver.com/{market}/stock/{encoded}/total',
+                'observed_at': at.isoformat(), 'price': str(price), 'currency': currency}
+    raise ValueError('네이버 시세의 종목·통화·관측 시각을 확인할 수 없습니다.')

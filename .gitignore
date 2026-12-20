@@ -54,3 +54,8 @@ __pycache__/
 # 중복 복사본 제외
 * 2.*
 * 2
+
+# Hosted build assets and local synthetic database
+/frontend/dist-hosted/
+/frontend/node_modules
+/.venv-hosted
