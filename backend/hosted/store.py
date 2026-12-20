@@ -12,6 +12,7 @@ the busy timeout.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from contextlib import contextmanager
 import secrets
 import threading
