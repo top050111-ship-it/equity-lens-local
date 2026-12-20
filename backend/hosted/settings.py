@@ -28,11 +28,30 @@ class JobLimits:
 
 
 POLICIES = {
-    "summary": JobLimits(1, 2048, 512, 2_000, 30),
+    # Summary ceiling covers the stage 2 real provider worst case:
+    # 2048 input + 512 output tokens at gpt-5.4-mini Standard rates
+    # ($0.75/$4.50 per 1M) with the 10% regional-endpoint uplift is
+    # 4_224 micro-USD; 4_500 keeps headroom without loosening quotas.
+    "summary": JobLimits(1, 2048, 512, 4_500, 30),
     "deep": JobLimits(36, 160_000, 18_000, 150_000, 180),
 }
 DEEP_SYMBOLS = 8
 DEEP_SOURCES = 40
+# Stage 2: exactly one real provider/model pair is approved, so its
+# pricing, tokenizer and retention terms are the ones in the runbook.
+# The key is read only from platform secret settings, never the repo
+# or the browser. Regional endpoints are the documented OpenAI data
+# residency hosts; anything else is rejected so the key cannot be
+# pointed at an arbitrary origin.
+PROVIDER_MODELS = {"openai": frozenset({"gpt-5.4-mini"})}
+PROVIDER_BASE_URLS = frozenset({
+    "https://api.openai.com", "https://us.api.openai.com",
+    "https://eu.api.openai.com", "https://au.api.openai.com",
+    "https://jp.api.openai.com", "https://in.api.openai.com",
+    "https://ae.api.openai.com", "https://ca.api.openai.com",
+    "https://sg.api.openai.com", "https://kr.api.openai.com",
+    "https://gb.api.openai.com",
+})
 
 
 @dataclass(frozen=True)
@@ -58,6 +77,25 @@ class Settings:
     db_statement_timeout_ms: int = 15_000
     max_sessions_per_account: int = 5
     attempt_delay_cap_seconds: float = 8.0
+    # Stage 2 real provider (summary only). The key is excluded from
+    # reprs; an empty key means the provider gate stays closed.
+    provider_model: str = ""
+    provider_api_key: str = field(default="", repr=False)
+    provider_base_url: str = "https://api.openai.com"
+
+    @property
+    def provider_configured(self) -> bool:
+        """First half of the AI double gate (owner switch is second).
+
+        mock is synthetic-only; openai needs the approved model and
+        an operator key from platform secrets. disabled never opens.
+        """
+        if self.provider == "mock":
+            return True
+        return (self.provider == "openai"
+                and self.provider_model in PROVIDER_MODELS["openai"]
+                and bool(self.provider_api_key)
+                and self.provider_base_url in PROVIDER_BASE_URLS)
 
     @property
     def cookie_name(self) -> str:
@@ -70,7 +108,7 @@ class Settings:
         secret = os.environ["EQUITY_SITES_BRIDGE_SECRET"]
         issuer = os.environ["EQUITY_SITES_ISSUER"]
         provider = os.getenv("EQUITY_HOSTED_PROVIDER", "disabled")
-        if environment not in {"local", "staging", "production"} or provider not in {"disabled", "mock"}:
+        if environment not in {"local", "staging", "production"} or provider not in {"disabled", "mock", "openai"}:
             raise ValueError("invalid hosted environment or provider")
         if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", secret):
             raise ValueError("invalid Sites bridge secret")
@@ -85,8 +123,29 @@ class Settings:
                 raise ValueError("hosted PostgreSQL requires TLS hostname verification")
         elif issuer != "urn:equity-lens:synthetic":
             raise ValueError("local mode requires the synthetic issuer")
-        if environment == "production" and provider != "disabled":
+        if environment == "local" and provider == "openai":
+            raise ValueError("local synthetic mode cannot use a real provider")
+        if environment == "production" and provider == "mock":
             raise ValueError("production AI has no approved provider")
+        # Stage 2 double gate, first half: a real provider is only
+        # configured with the approved model, an operator key from
+        # platform secrets, and a documented endpoint. The owner AI
+        # switch (service_control.ai_enabled) is the second half and
+        # starts off; configuring the provider never enables AI.
+        provider_model = os.getenv("EQUITY_HOSTED_PROVIDER_MODEL", "")
+        provider_key = os.getenv("EQUITY_HOSTED_PROVIDER_API_KEY", "")
+        provider_base_url = os.getenv(
+            "EQUITY_HOSTED_PROVIDER_BASE_URL", "https://api.openai.com")
+        if provider == "openai" and (
+                provider_model not in PROVIDER_MODELS["openai"]
+                or not provider_key
+                or provider_base_url not in PROVIDER_BASE_URLS):
+            raise ValueError("real provider is not fully configured")
+        if provider != "openai":
+            # A stray key must not quietly arm a later provider flip
+            # in the same process; it is dropped, not stored.
+            provider_model = provider_key = ""
+            provider_base_url = "https://api.openai.com"
 
         def limit(name, default, maximum=100_000_000):
             value = int(os.getenv("EQUITY_HOSTED_" + name, str(default)))
@@ -103,4 +162,7 @@ class Settings:
                    limit("CONCURRENCY", 2, 8),
                    limit("DB_POOL_SIZE", 5, 50), limit("DB_POOL_TIMEOUT_SECONDS", 10, 120),
                    limit("DB_STATEMENT_TIMEOUT_MS", 15_000, 300_000),
-                   limit("MAX_SESSIONS_PER_ACCOUNT", 5, 50))
+                   limit("MAX_SESSIONS_PER_ACCOUNT", 5, 50),
+                   provider_model=provider_model,
+                   provider_api_key=provider_key,
+                   provider_base_url=provider_base_url)

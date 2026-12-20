@@ -217,7 +217,14 @@ test("hosted API validators accept real shapes and reject drift", () => {
   assert.equal(validInvite({}), false);
   assert.equal(validAdminState({admin_id: "owner", members: [], invites: [],
     recent_members: [], global_caps: {day: {}, month: {}},
+    provider: "openai", provider_configured: true,
+    provider_model: "gpt-5.4-mini", ai_enabled: false,
     usage: [], queue: {}, audit: []}), true);
+  assert.equal(validAdminState({admin_id: "owner", members: [], invites: [],
+    recent_members: [], global_caps: {day: {}, month: {}},
+    provider: "openai", provider_configured: "yes",
+    provider_model: null, ai_enabled: false,
+    usage: [], queue: {}, audit: []}), false);
   assert.equal(validAdminState({members: [], invites: [], usage: [], queue: {}, audit: []}), false);
   assert.equal(validAdminState({members: []}), false);
 });

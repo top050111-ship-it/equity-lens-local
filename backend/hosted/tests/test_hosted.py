@@ -244,7 +244,7 @@ class HostedTests(unittest.TestCase):
         for user, report in ((alice, report_a), (bob, report_b)):
             self.assertEqual(self.enqueue(user, report).status_code, 202)
         self.queue = Queue(self.store)
-        self.queue.settings = replace(self.settings, global_daily_micro_usd=2000)
+        self.queue.settings = replace(self.settings, global_daily_micro_usd=4500)
         with ThreadPoolExecutor(max_workers=2) as pool:
             claims = list(pool.map(lambda _: self.queue.claim(), range(2)))
         self.assertEqual(sum(claim is not None for claim in claims), 1)
@@ -257,7 +257,7 @@ class HostedTests(unittest.TestCase):
             job = db.execute(select(JOBS).where(JOBS.c.id == job_id)).mappings().one()
             usage = db.execute(select(USAGE).where(USAGE.c.job_id == job_id)).mappings().one()
             self.assertTrue(usage["uncertain"])
-            self.assertEqual(usage["held"], 2000)
+            self.assertEqual(usage["held"], 4500)
             self.assertEqual(job["reason"], "billing_unknown")
         for user, report in ((alice, report_a), (bob, report_b)):
             if report["id"] == job["report_id"]:
@@ -1041,16 +1041,16 @@ class Stage15Tests(unittest.TestCase):
         # 50/80 thresholds surface from ledger usage vs the cap.
         self.assertEqual(self.admin.request(
             "PUT", "/admin/global-caps",
-            {"day_micro_usd": 4_000, "month_micro_usd": None}
+            {"day_micro_usd": 9_000, "month_micro_usd": None}
         ).status_code, 204)
         claimed = self.queue.claim()
-        self.assertIsNotNone(claimed)  # holds 2_000 of the 4_000 cap
+        self.assertIsNotNone(claimed)  # holds 4_500 of the 9_000 cap
         caps = self.admin_state()["global_caps"]
-        self.assertEqual(caps["day"]["used_micro_usd"], 2_000)
+        self.assertEqual(caps["day"]["used_micro_usd"], 4_500)
         self.assertEqual(caps["day"]["level"], 50)
         self.assertEqual(self.admin.request(
             "PUT", "/admin/global-caps",
-            {"day_micro_usd": 2_500, "month_micro_usd": None}
+            {"day_micro_usd": 5_625, "month_micro_usd": None}
         ).status_code, 204)
         self.assertEqual(self.admin_state()["global_caps"]["day"]["level"], 80)
 
@@ -1230,7 +1230,7 @@ class Stage15Tests(unittest.TestCase):
         # cap, so carol is refused at enqueue, not only at claim.
         self.assertEqual(self.admin.request(
             "PUT", "/admin/global-caps",
-            {"day_micro_usd": 2_000, "month_micro_usd": None}).status_code, 204)
+            {"day_micro_usd": 4_500, "month_micro_usd": None}).status_code, 204)
         job_b = self.enqueue(bob, report_b)
         self.assertEqual(job_b.status_code, 202, job_b.text)
         self.assertEqual(self.enqueue(carol, report_c).status_code, 429)

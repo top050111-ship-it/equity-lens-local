@@ -50,7 +50,11 @@ class Queue:
         self.settings = store.settings
 
     def _ai_enabled(self, connection):
-        return self.settings.provider != "disabled" and bool(connection.scalar(select(CONTROL.c.ai_enabled)))
+        # AI double gate: a configured provider (approved model +
+        # operator key in platform secrets, or the synthetic mock)
+        # AND the owner's switch. Either half alone keeps AI off.
+        return (self.settings.provider_configured
+                and bool(connection.scalar(select(CONTROL.c.ai_enabled))))
 
     def can_dispatch(self, connection, job, now):
         if job["cancel_requested"] or not self._ai_enabled(connection):
@@ -61,7 +65,20 @@ class Queue:
                 ~ACCOUNTS.c.blocked,
                 SESSIONS.c.digest == job["session_digest"], ~SESSIONS.c.revoked,
                 SESSIONS.c.expires_at > now)).first()
+        # Stage 2 real provider is summary-only: a deep job queued
+        # before the provider flip must not dispatch to it.
+        if job["kind"] == "deep" and self.settings.provider == "openai":
+            return False
         return account is not None and job["report_id"] is not None and (job["kind"] != "deep" or account[0])
+
+    @staticmethod
+    def _has_uncertain(connection, owner_id, exclude_job_id=None):
+        """Unsettled uncertain charge anywhere on the account."""
+        query = select(USAGE.c.job_id).where(
+            USAGE.c.owner_id == owner_id, USAGE.c.uncertain)
+        if exclude_job_id is not None:
+            query = query.where(USAGE.c.job_id != exclude_job_id)
+        return connection.execute(query.limit(1)).first() is not None
 
     def enqueue(self, connection, owner, session, report, kind, intent):
         existing = connection.execute(select(JOBS).where(
@@ -71,13 +88,19 @@ class Queue:
             if existing["report_id"] != report["id"] or existing["kind"] != kind:
                 raise Rejected(409, "intent_conflict")
             return show_job(existing)
-        if not self._ai_enabled(connection) or kind == "deep" and not owner["deep_allowed"]:
+        if (not self._ai_enabled(connection)
+                or kind == "deep" and (not owner["deep_allowed"]
+                                       or self.settings.provider == "openai")):
+            # Deep stays synthetic-only until stage 3 re-prices it.
             raise Rejected(403, "analysis_unavailable")
         if kind == "deep" and len(report["snapshot"]["positions"]) > DEEP_SYMBOLS:
             raise Rejected(422, "deep_symbol_limit")
-        if connection.execute(select(JOBS.c.id).join(USAGE, USAGE.c.job_id == JOBS.c.id).where(
-            JOBS.c.owner_id == owner["id"], JOBS.c.report_id == report["id"], JOBS.c.kind == kind, USAGE.c.uncertain
-        ).limit(1)).first():
+        if self._has_uncertain(connection, owner["id"]):
+            # Account-wide, not per report/kind: an unsettled
+            # uncertain charge blocks every new AI job until the
+            # operator settles it manually, so creating a fresh
+            # report cannot bypass the hold. The settlement path
+            # (reconcile_unknown) is unaffected.
             raise Rejected(409, "billing_unknown")
         if report[kind] and report[kind].get("status") == "completed":
             raise Rejected(409, "analysis_already_saved")
@@ -234,6 +257,11 @@ class Queue:
             pending = connection.execute(select(JOBS).where(JOBS.c.status == "queued").order_by(
                 JOBS.c.created_at, JOBS.c.id)).mappings().all()
             for job in pending:
+                if self._has_uncertain(connection, job["owner_id"]):
+                    # Queued before the uncertain charge landed:
+                    # hold (do not cancel) until manual settlement;
+                    # the queue-age reaper still bounds the wait.
+                    continue
                 if not self.can_dispatch(connection, job, now):
                     self._terminal(connection, job, "cancelled", "analysis_unavailable", now)
                     continue
@@ -280,6 +308,13 @@ class Queue:
             limits = POLICIES[job["kind"]]
             now = epoch()
             remaining = connection.scalar(select(USAGE.c.held).where(USAGE.c.job_id == job_id))
+            if self._has_uncertain(connection, job["owner_id"],
+                                   exclude_job_id=job_id):
+                # A parallel job on this account went uncertain
+                # after this one started: no new paid call until
+                # manual settlement. Calls already settled on
+                # this job stay settled.
+                raise StopWork("billing_unknown")
             if (job["lease_until"] <= now or not self.can_dispatch(connection, job, now)
                     or remaining is None or maximum_micro_usd > remaining
                     or job["in_flight"] or job["calls"] >= limits.calls
@@ -324,8 +359,12 @@ class Queue:
             if job["in_flight"]:
                 status, payload, reason = "failed", None, "billing_unknown"
             if not self.can_dispatch(connection, job, now):
-                status, payload = "cancelled", None
-                reason = reason or job["reason"] or "analysis_unavailable"
+                payload = None
+                if reason not in ("billing_unknown", "provider_budget_breach"):
+                    # A budget breach disables AI itself; the job
+                    # that breached is a failure, not a cancellation.
+                    status = "cancelled"
+                    reason = reason or job["reason"] or "analysis_unavailable"
             if now >= job["lease_until"] and status in {"completed", "partial"}:
                 status, payload, reason = "failed", None, "deadline"
             if payload is not None and status in {"completed", "partial"}:
