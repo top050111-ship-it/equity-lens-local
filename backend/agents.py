@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import copy
 import time
 import threading
@@ -1065,9 +1066,48 @@ def failure(reason, *, code=None):
     return result
 
 
+# Every StopWork refusal the hosted queue/provider/analysis can
+# raise (hosted.jobs, hosted.provider, hosted.analysis). Keep in
+# sync with hosted.analysis.STOP_WORK_REASONS, which names each
+# code for the user; a code outside this list is not a refusal we
+# can explain and must not reach partial_reasons/markdown.
+_STOP_WORK_CODES = frozenset({
+    'deadline_partial', 'call_limit', 'output_limit', 'input_limit',
+    'tokenizer_unavailable', 'provider_not_configured',
+    'unsupported_role', 'summary_only_provider', 'billing_unknown',
+    'usage_unconfirmed', 'provider_budget_breach',
+    'analysis_unavailable', 'lease_lost', 'byok_key_required', 'data_unavailable',
+})
+
+
+def _is_stop_work(exc):
+    # isinstance against the real hosted class without importing it:
+    # agents.py also runs locally, where hosted.jobs (and its
+    # SQLAlchemy stack) must stay unloaded. A genuine StopWork can
+    # only exist if hosted.jobs is already in sys.modules, and a
+    # look-alike class named StopWork from any other module fails
+    # the isinstance check.
+    module = sys.modules.get('hosted.jobs')
+    stop_work = getattr(module, 'StopWork', None) if module else None
+    return isinstance(stop_work, type) and isinstance(exc, stop_work)
+
+
 def error_code(exc):
     if getattr(exc, 'code', None) == 'BUDGET_EXCEEDED':
         return 'BUDGET_EXCEEDED'
+    # Hosted StopWork refusals (deadline_partial, call_limit, quota and
+    # provider ceilings) carry a stable machine reason. Preserve an
+    # allowlisted code verbatim instead of collapsing every refusal
+    # to the type name, so partial_reasons/markdown name the actual
+    # cause. An unknown code -- or a fake StopWork class -- collapses
+    # to one generic code, never arbitrary snake_case text.
+    genuine_stop = _is_stop_work(exc)
+    if genuine_stop or type(exc).__name__ == 'StopWork':
+        stop_code = getattr(exc, 'code', None) or (
+            exc.args[0] if exc.args else None)
+        if genuine_stop and stop_code in _STOP_WORK_CODES:
+            return stop_code
+        return 'analysis_interrupted'
     if isinstance(exc, ModelSettingsError):
         return 'MODEL_SETTINGS_INVALID'
     if isinstance(exc, ModelOutputError):
@@ -1158,8 +1198,11 @@ def safe_analyze(model, role, payload, *, source_candidate=None, allow_fund_rech
         # Avoid exposing credentials or model request bodies in exception text.
         print('  - ' + role + ' 분석/근거 검토 실패: ' + type(exc).__name__, flush=True)
         code = error_code(exc)
-        return failure('모델 호출 또는 근거 검토 실패 [' + code + '] (' + type(exc).__name__ +
-                       '). 검토하지 못한 주장은 보고서에 포함하지 않았습니다.', code=code)
+        # The user-facing sentence names the stable code only; the
+        # internal exception type name stays in the console log
+        # above, never in partial_reasons/markdown.
+        return failure('모델 호출 또는 근거 검토 실패 [' + code +
+                       ']. 검토하지 못한 주장은 보고서에 포함하지 않았습니다.', code=code)
 
 
 def run_legacy_agents(model, snapshot, portfolio, macro):

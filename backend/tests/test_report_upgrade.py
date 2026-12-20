@@ -159,7 +159,11 @@ class ReportUpgradeTests(unittest.TestCase):
 
     def test_public_failure_can_use_csv_and_recent_cache_but_not_old_series(self):
         day = datetime.now(timezone.utc).date() - timedelta(days=2)
-        timestamp = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc).timestamp()
+        # A real Yahoo daily bar is stamped at the exchange open
+        # (09:30 New York = 14:30 UTC), not UTC midnight, which is
+        # still the previous New York date.
+        timestamp = (datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
+                     + timedelta(hours=14, minutes=30)).timestamp()
         chart = {'chart': {'result': [{'timestamp': [timestamp],
                  'indicators': {'quote': [{'close': [100], 'volume': [400]}]}}]}}
         failed = Mock(side_effect=TimeoutError('offline'))

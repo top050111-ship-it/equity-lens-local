@@ -2,26 +2,43 @@
 
 ## 현재 기준선 · 2026년 12월 20일 KST 실측
 
-아래 수치는 2026-12-20 심층 분석 후속 수정(PR 1~5 묶음)과 초대 단계 1·1.5·2
-(단계 2 실모델 요약 어댑터는 합성 전송으로만 검증)를 적용한
+아래 수치는 2026-12-20 심층 분석 후속 수정(PR 1~5 묶음)과 초대 단계 1·1.5·2·3·4
+(단계 2 실모델 요약, 단계 3 심층 역할·SEC·DART·시세 수집, 단계 4 암호화·관측·세션·BYOK·OIDC 경로는 합성 전송·가짜 IdP/웹훅으로만 검증)를 적용한
 작업 트리에서 합성 데이터만으로 실측한 현재 기준선입니다. 이 문서의
 그 아래 기록(v2.0 이하)은 당시 수치의 역사 기록이며 현재 개수가
 아닙니다.
 
 | 검증 | 결과 |
 |---|---|
-| 백엔드 회귀 검사 | 490개 통과 (`cd backend && python -m unittest discover -s tests`) |
-| 호스팅 백엔드 검사 | 54개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
+| 백엔드 회귀 검사 | 507개 통과 (`cd backend && python -m unittest discover -s tests`) |
+| 호스팅 백엔드 검사 | 131개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
 | 프런트엔드 계약 검사 | 28개 단언 통과 (`node frontend/tests/contracts.mjs`) |
-| 호스팅·Sites 계약 검사 | 19개 통과 (`node --experimental-transform-types --test frontend/tests/hosted-contracts.mjs deployment/sites/tests.mjs`) |
+| 호스팅·Sites 계약 검사 | 21개 통과 (`node --experimental-transform-types --test frontend/tests/hosted-contracts.mjs deployment/sites/tests.mjs`) |
 | 타입 검사 | 로컬·호스팅 모두 통과 (`tsc --noEmit`, `tsc --noEmit -p tsconfig.hosted.json`) |
 | 빌드 | 로컬·공개·호스팅 빌드 통과 (`vite build`, `vite build --mode public --outDir dist-public`, `vite build --config vite.hosted.config.ts`). CI가 커밋된 `dist`/`dist-public` 신선도를 강제합니다. `dist-hosted`는 gitignore 대상이고 패키징 때 `deployment/sites/build.mjs`가 다시 빌드하므로 커밋본 신선도가 아니라 CI 호스팅 빌드 성공(`hosted.html` 생성 포함)을 게이트로 둡니다 |
 | doctor | 파일 31개·의존성 7개 점검 통과 (`python backend/doctor.py`). httpx는 테스트 전용, yfinance는 미사용이라 요구하지 않습니다 |
 
+최종 검사 B 정적 지적 후속(2026-12-20): 마감 후 최종 봉 미게시 시
+lagging 시리즈를 완전하다고 기록하지 않고 15분 단기 캐시 후 재조회
+(마감 정각 2분 유예 포함), 귀속 표현은 출처 문장의 용어·값 연결까지
+검사하고 부드러운 추천 표현을 추가 탐지, 배율 금액은 가수(mantissa)가
+아닌 배율 적용 값으로 대조, 전체 내보내기 12MB 초과 시 경고와
+포트폴리오 복원 파일 분리, BYOK 지문 내보내기 제외, JWKS·웹훅
+리다이렉트/내부망 차단, 작업 사유 라벨 보완을 합성 테스트로 고정했습니다.
+새로고침 시 draft 보존은 명세 요구가 아니어서(탭 유지+beforeunload
+경고가 요구) 브라우저 저장소 보존 대신 문구로 범위를 명시했습니다.
+배율 없는 일반 금액의 맥락(어느 계정인지)은 계정-금액 대조와 의미
+검토에 의존하는 한계가 남습니다.
+
 자동 테스트는 실제 모델 호출, 실제 계좌, 외부 제공자의 실시간 응답을
-포함하지 않습니다. 단계 2 실모델 요약 어댑터(OpenAI, 요약 전용)는
-구현됐지만 합성 전송으로만 검증됐고 실호출은 미검증입니다. 심층
-분석은 아직 합성 전용이며, 실데이터 수집 연결과 실배포는 없습니다.
+포함하지 않습니다. 단계 2 실모델 요약과 단계 3 심층 역할(OpenAI),
+SEC·DART·Yahoo·네이버·Nasdaq 수집 경로는 구현됐지만 합성 전송으로만
+검증됐고 실호출·실데이터 응답·클라우드 차단 여부·실배포는 미검증입니다.
+모든 실데이터·심층 게이트는 기본 꺼짐이며, 거시(FRED·뉴스)와 ETF 공식
+상품문서는 연결하지 않아 실데이터 심층 보고서는 partial로 남습니다.
+심층 상한은 실측 자료가 없어 기존값(180초 임대 포함)을 유지했고, 수집·모델·마무리
+예약과 partial 저장 유예로 느린 수집도 partial 사유와 함께 저장되게 했습니다.
+약관은 요약 비중 % 전송·심층 비중 미전송, 심층 파생 관찰·논점·경고 전송, 저장 암호화(설정 시, 평문 행 잔존 시 전환 중 고지)·키 분실 시 복구 불능, BYOK(단독 운용·키 삭제 시 작업 취소 포함)와 세션 기기 정보·메타데이터 평문 고지를 담은 draft-7입니다. 단계 4 게이트(암호화 키, BYOK, OIDC, 알림 웹훅)는 전부 기본 꺼짐이며 실키·실 IdP·실 웹훅·PostgreSQL 실환경 마이그레이션은 미검증입니다.
 
 ## v2.0 (역사 기록)
 

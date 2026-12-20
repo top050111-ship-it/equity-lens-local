@@ -281,7 +281,8 @@ class ProviderGate:
         with self._lock:
             self._cooldown_until.pop(provider, None)
 
-    def acquire(self, provider, *, sleep=time.sleep, clock=time.monotonic, is_retry=False):
+    def acquire(self, provider, *, sleep=time.sleep, clock=time.monotonic,
+                is_retry=False, max_wait=None):
         """Reserve the next start slot, sleeping outside the lock.
 
         A fresh request during a 429 cooldown fails fast with
@@ -289,9 +290,14 @@ class ProviderGate:
         use a fallback provider at once. A retry of the request that was
         rate-limited already waited its backoff, so it only re-applies
         the minimum interval instead of tripping its own circuit.
+        ``max_wait`` bounds the gate wait itself (spacing queue plus a
+        short cooldown, up to ~2.6s): a slot that cannot start within
+        it raises ``category='deadline'`` without reserving, so a
+        deadline-bound caller never sleeps past its budget here.
+        Returns the seconds waited.
         """
         if provider is None:
-            return
+            return 0.0
         with self._lock:
             moment = clock()
             remaining = self._cooldown_until.get(provider, 0.0) - moment
@@ -300,10 +306,13 @@ class ProviderGate:
             start = max(moment, self._last_start.get(provider, 0.0) + self.interval(provider))
             if remaining > 0 and not is_retry:
                 start = max(start, self._cooldown_until[provider])
-            self._last_start[provider] = start
             wait = start - moment
+            if max_wait is not None and wait > max_wait:
+                raise NetworkError(0, category='deadline', retry_after=wait)
+            self._last_start[provider] = start
         if wait > 0:
             sleep(wait)
+        return wait
 
 
 provider_gate = ProviderGate()
@@ -343,7 +352,7 @@ def _retry_after_seconds(headers):
 
 def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, attempts=3,
             max_bytes=8_000_000, capture_error=False, public_only=False,
-            sleep=None, max_retry_delay=30.0):
+            sleep=None, max_retry_delay=30.0, deadline=None):
     """Unified bounded transport for every outbound HTTP call.
 
     Policy, identical for collectors, official sources and credentialled
@@ -363,6 +372,10 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
     endpoint. Failure causes stay distinguishable on the raised
     ``NetworkError``: ``status`` for HTTP (429 vs 400 vs 3xx redirect),
     ``category`` in {timeout, connection, proxy tunnel, circuit_open}.
+    ``deadline`` (epoch seconds) bounds the whole call: the provider
+    gate wait must fit inside it, the socket timeout shrinks to what
+    remains after the gate, and a retry backoff that would cross it
+    is abandoned instead of slept through (``category='deadline'``).
     """
     if public_only:
         assert_public_http_url(url)
@@ -377,11 +390,24 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
     provider = provider_for_url(url)
     if provider is None and public_only:
         provider = (urlsplit(str(url)).hostname or '').lower().rstrip('.') or None
+    def _remaining():
+        return None if deadline is None else deadline - time.time()
+
     for attempt in range(attempts):
         try:
-            provider_gate.acquire(provider, sleep=sleep_fn, is_retry=attempt > 0)
+            remaining = _remaining()
+            if remaining is not None and remaining <= 0:
+                raise NetworkError(0, category='deadline')
+            provider_gate.acquire(provider, sleep=sleep_fn,
+                                  is_retry=attempt > 0,
+                                  max_wait=remaining)
+            remaining = _remaining()
+            if remaining is not None and remaining <= 0:
+                raise NetworkError(0, category='deadline')
+            effective_timeout = (timeout if remaining is None
+                                 else min(timeout, remaining))
             req = Request(url, data=data, headers=headers)
-            with _open_url(req, timeout=timeout) as r:
+            with _open_url(req, timeout=effective_timeout) as r:
                 text = r.read(max_bytes + 1)
                 if len(text) > max_bytes:
                     raise ValueError('response too large')
@@ -406,11 +432,13 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
                 # the full Retry-After (is_retry bypasses its circuit).
                 provider_gate.note_rate_limited(provider, retry_after)
             if exc.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
-                if retry_after is not None and retry_after > max_retry_delay:
+                delay = (max(1.0, retry_after)
+                         if retry_after is not None else float(2 ** attempt))
+                remaining = _remaining()
+                if ((retry_after is not None and retry_after > max_retry_delay)
+                        or (remaining is not None and delay >= remaining)):
                     pass  # give up this call; fallback / partial instead
                 else:
-                    delay = (max(1.0, retry_after)
-                             if retry_after is not None else float(2 ** attempt))
                     sleep_fn(delay)
                     continue
             detail=None
@@ -441,9 +469,16 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
                     provider_gate.note_rate_limited(provider)
                 if status < 500 or attempt == attempts - 1:
                     raise NetworkError(status, category='proxy tunnel') from None
+                remaining = _remaining()
+                if remaining is not None and float(2 ** attempt) >= remaining:
+                    raise NetworkError(status, category='proxy tunnel') from None
                 sleep_fn(float(2 ** attempt))
                 continue
             if attempt == attempts - 1:
+                category = 'timeout' if isinstance(reason, TimeoutError) else 'connection'
+                raise NetworkError(0, category=category) from None
+            remaining = _remaining()
+            if remaining is not None and float(2 ** attempt) >= remaining:
                 category = 'timeout' if isinstance(reason, TimeoutError) else 'connection'
                 raise NetworkError(0, category=category) from None
             sleep_fn(float(2 ** attempt))

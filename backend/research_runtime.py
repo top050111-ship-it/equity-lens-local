@@ -258,7 +258,11 @@ def build_section_status(result, portfolio=None, macro=None):
         if bundle.get('collection_error'):
             entry['reason'] = str(bundle['collection_error'])
         elif count == 0:
-            entry['reason'] = '수집된 출처 없음'
+            # Name the specific collection gap (e.g. a disconnected
+            # feed) instead of a generic empty-collection label, so
+            # partial_reasons says why nothing was collected.
+            entry['reason'] = gap_warnings[0] if gap_warnings \
+                else '수집된 출처 없음'
         elif gap_warnings:
             entry['reason'] = gap_warnings[0]
         if bundle.get('warnings'):

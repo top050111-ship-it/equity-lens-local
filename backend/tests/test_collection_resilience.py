@@ -5,6 +5,7 @@ Synthetic payloads and fake transports only; no network, no real keys.
 """
 import json
 import subprocess
+import time as time_module
 from datetime import date, datetime, time, timedelta, timezone
 from email.message import Message
 from tempfile import TemporaryDirectory
@@ -149,6 +150,48 @@ class ProviderGateTests(ResilienceCase):
         gate.note_rate_limited("yahoo", 60, clock=lambda: clock[0])
         gate.note_success("yahoo")
         self.assertEqual(gate.cooldown_remaining("yahoo", clock=lambda: clock[0]), 0.0)
+
+    def test_gate_max_wait_refuses_without_reserving(self):
+        gate = ProviderGate({"yahoo": 0.5})
+        clock = [100.0]
+        sleeps = []
+        gate.acquire("yahoo", sleep=sleeps.append, clock=lambda: clock[0])
+        # Next slot is 0.5s out; a 0.2s budget refuses as deadline
+        # and must not push the queue further back.
+        with self.assertRaises(NetworkError) as caught:
+            gate.acquire("yahoo", sleep=sleeps.append,
+                         clock=lambda: clock[0], max_wait=0.2)
+        self.assertEqual(caught.exception.category, "deadline")
+        self.assertEqual(sleeps, [])
+        gate.acquire("yahoo", sleep=sleeps.append, clock=lambda: clock[0])
+        self.assertEqual(sleeps, [0.5])
+
+    def test_request_deadline_bounds_gate_wait_and_socket_timeout(self):
+        # A short 429 cooldown (<=2s) would normally be slept through
+        # inside the gate, extending past a caller's deadline.
+        common.provider_gate.note_rate_limited("yahoo", 1.5)
+        with patch("common._open_url") as opener:
+            with self.assertRaises(NetworkError) as caught:
+                common.request(
+                    "https://query1.finance.yahoo.com/x", attempts=1,
+                    timeout=8, deadline=time_module.time() + 0.2)
+        opener.assert_not_called()
+        self.assertEqual(caught.exception.category, "deadline")
+        # With room to wait, the socket timeout shrinks to what
+        # remains after the gate instead of the full timeout.
+        reset_provider_gate()
+        seen = {}
+
+        def opener(req, timeout=None):
+            seen["timeout"] = timeout
+            return FakeResponse({"ok": True})
+
+        with patch("common._open_url", side_effect=opener):
+            result = common.request(
+                "https://query1.finance.yahoo.com/x", attempts=1,
+                timeout=8, deadline=time_module.time() + 0.5)
+        self.assertEqual(result, {"ok": True})
+        self.assertLessEqual(seen["timeout"], 0.5)
 
     def test_provider_buckets_by_host(self):
         self.assertEqual(provider_for_url("https://query1.finance.yahoo.com/x"), "yahoo")

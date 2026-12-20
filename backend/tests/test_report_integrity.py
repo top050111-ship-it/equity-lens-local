@@ -408,3 +408,74 @@ class BudgetGuardTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AttributionLinkageTests(unittest.TestCase):
+    """Inspection B P2-4/P2-5: attribution must link term+value."""
+
+    def setUp(self):
+        self.sources = [source(
+            'A증권사는 목표주가를 120,000원으로 제시하고 매수 의견을 유지했다.')]
+
+    def test_own_voice_target_not_exempted_by_attribution_word(self):
+        for sentence in (
+                '증권사들도 보지만 우리 목표주가는 120,000원이다.',
+                '증권사에 따르면 우리 목표주가는 120,000원이다.',
+                '본 보고서의 목표주가는 120,000원이다.'):
+            with self.subTest(sentence=sentence):
+                self.assertTrue(prohibited_expression_issues(
+                    sentence, self.sources))
+
+    def test_attributed_value_must_match_source_value(self):
+        self.assertEqual(prohibited_expression_issues(
+            '증권사 리포트에 따르면 목표주가는 120,000원이다.',
+            self.sources), [])
+        # A value the source never stated is the model's own target,
+        # however it is attributed.
+        self.assertTrue(prohibited_expression_issues(
+            '증권사 리포트에 따르면 목표주가는 999,999원이다.',
+            self.sources))
+
+    def test_soft_recommendation_forms_are_dropped(self):
+        for sentence in ('매수하는 편이 낫습니다.', '매수가 바람직합니다.',
+                         '포트폴리오에 편입하세요.',
+                         '목표가는 10만원입니다.',
+                         'We rate it a Buy.', 'Our target is $200.',
+                         'Investors should buy the stock.'):
+            with self.subTest(sentence=sentence):
+                self.assertTrue(prohibited_expression_issues(
+                    sentence, self.sources))
+
+    def test_signal_and_conditional_description_still_passes(self):
+        for sentence in ('매수 신호가 강해졌다.',
+                         '실적이 개선되면 매수 신호가 나타날 수 있다.',
+                         '과매도 구간은 반등 조건을 확인할 신호다.',
+                         '목표가 달성이 중요하다.',
+                         '매수가 바람직하지 않습니다.'):
+            with self.subTest(sentence=sentence):
+                self.assertEqual(prohibited_expression_issues(
+                    sentence, self.sources), [])
+
+
+class NumericContextTests(unittest.TestCase):
+    """Inspection B P2-6: scale-word amounts compare scaled values."""
+
+    def setUp(self):
+        self.sources = [source(
+            '매출은 100억 원, 직원 수는 500명, 설립 연도는 1998년이다.')]
+
+    def test_other_context_mantissa_cannot_license_amount(self):
+        self.assertTrue(numeric_issues('매출은 500억 원이다.', self.sources))
+        self.assertTrue(numeric_issues('순이익은 1998억 원이다.', self.sources))
+        self.assertTrue(numeric_issues(
+            '매출은 삼백조 원이다.', [source('매출 300억 원')]))
+        self.assertTrue(numeric_issues(
+            '매출은 삼백억 원이다.', [source('직원 수는 300명이다.')]))
+
+    def test_same_amount_in_any_form_passes(self):
+        self.assertEqual(numeric_issues('매출은 100억 원이다.', self.sources), [])
+        self.assertEqual(numeric_issues('매출은 백억 원이다.', self.sources), [])
+        # Structured raw value licenses the scaled display form.
+        raw = [source('{"value": "12000000000", "unit": "KRW"}')]
+        self.assertEqual(numeric_issues('매출은 120억 원이다.', raw), [])
+        self.assertEqual(numeric_issues('매출은 백이십억 원이다.', raw), [])

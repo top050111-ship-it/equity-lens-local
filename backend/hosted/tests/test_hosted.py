@@ -26,7 +26,7 @@ from hosted.market import SyntheticMarket
 from hosted.store import (AUDIT_LOG, CONSENTS, INVITES, PORTFOLIOS, REPORTS,
                           SCHEMA_MIGRATIONS, SESSIONS, AttemptLimiter,
                           SlidingWindowLimiter, Store, epoch)
-from hosted.terms import TERMS_VERSION
+from hosted.terms import TERMS_VERSION, consent_version
 
 KEY = "synthetic-local-testing-bridge-key-" + "x" * 24
 ISSUER = "urn:equity-lens:synthetic"
@@ -91,7 +91,7 @@ class HostedTests(unittest.TestCase):
         self.queue = Queue(self.store)
         self.app = create_app(self.settings, self.store)
         self.admin = Visitor(self.app, "owner")
-        self.assertEqual(self.admin.post("/session", {"consent_version": TERMS_VERSION}).status_code, 204)
+        self.assertEqual(self.admin.post("/session", {"consent_version": consent_version("off")}).status_code, 204)
 
     def invite(self, name):
         issued = self.admin.post("/admin/invites", {"email": name + "@example.test"})
@@ -105,7 +105,7 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(profile["state"], "invitation")
         self.assertTrue(profile["consent_required"])
         self.assertEqual(member.post("/session", {"code": invite["code"],
-                                                  "consent_version": TERMS_VERSION}).status_code, 204)
+                                                  "consent_version": consent_version("off")}).status_code, 204)
         return member
 
     def report(self, member, *, data=SYNTH):
@@ -128,7 +128,7 @@ class HostedTests(unittest.TestCase):
         alice, bob = Visitor(self.app, "alice"), Visitor(self.app, "bob")
         invitation = self.invite("alice")
         self.assertEqual(bob.post("/session", {"code": invitation["code"]}).status_code, 403)
-        self.assertEqual(alice.post("/session", {"code": invitation["code"], "consent_version": TERMS_VERSION}).status_code, 204)
+        self.assertEqual(alice.post("/session", {"code": invitation["code"], "consent_version": consent_version("off")}).status_code, 204)
         self.assertEqual(alice.post("/session", {"code": invitation["code"]}).status_code, 403)
         self.assertEqual(bob.get("/reports").status_code, 401)
         expired = self.invite("bob")
@@ -333,15 +333,27 @@ class HostedTests(unittest.TestCase):
         contact = "service@example.test"
         with self.assertRaisesRegex(FeedUnavailable, "sec_disabled"):
             SecPublicTransport(self.store, contact, transport=request).get(url)
-        first = SecPublicTransport(self.store, contact, approved=True, transport=request)
-        separate_worker = SecPublicTransport(Store(self.settings), contact, approved=True, transport=request)
+        sleeps = []
+        first = SecPublicTransport(self.store, contact, approved=True,
+                                   transport=request,
+                                   sleep=sleeps.append)
+        separate_worker = SecPublicTransport(
+            Store(self.settings), contact, approved=True,
+            transport=request, sleep=sleeps.append)
         self.addCleanup(separate_worker.store.engine.dispose)
         with self.assertRaisesRegex(FeedUnavailable, "sec_unapproved_route"):
             first.get("https://unrelated.example/submissions/CIK0000000001.json")
         self.assertEqual(first.get(url), {"filings": {}})
-        with self.assertRaisesRegex(FeedUnavailable, "sec_rate_limit"):
-            separate_worker.get(url)
+        # Shared cache: the same document from another worker is a
+        # cache hit, not a second live request.
+        self.assertEqual(separate_worker.get(url), {"filings": {}})
         request.assert_called_once()
+        # A different document waits for the deployment-wide fair
+        # access slot (250ms) instead of bursting or failing.
+        other = "https://data.sec.gov/submissions/CIK0000000002.json"
+        self.assertEqual(separate_worker.get(other), {"filings": {}})
+        self.assertEqual(request.call_count, 2)
+        self.assertTrue(sleeps and 0 < sleeps[-1] <= 0.25)
         self.assertEqual(request.call_args.kwargs["headers"]["User-Agent"], "Equity Lens research " + contact)
 
     def test_personal_keys_cannot_enable_production_models(self):
@@ -470,12 +482,12 @@ class HardeningTests(unittest.TestCase):
         app = create_app(settings, store,
                          attempt_limiter=AttemptLimiter(sleep=lambda _: None))
         admin = Visitor(app, "owner")
-        self.assertEqual(admin.post("/session", {"consent_version": TERMS_VERSION}).status_code, 204)
+        self.assertEqual(admin.post("/session", {"consent_version": consent_version("off")}).status_code, 204)
         invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
         cookies = []
         for index in range(5):
             visitor = Visitor(app, "alice")
-            body = {"code": invite["code"], "consent_version": TERMS_VERSION} if index == 0 else {}
+            body = {"code": invite["code"], "consent_version": consent_version("off")} if index == 0 else {}
             response = visitor.post("/session", body)
             self.assertEqual(response.status_code, 204, response.text)
             cookies.append(visitor.client.cookies.get(settings.cookie_name))
@@ -514,7 +526,7 @@ class HardeningTests(unittest.TestCase):
         limiter = AttemptLimiter(8.0, sleep=sleeps.append)
         app = create_app(settings, store, attempt_limiter=limiter)
         admin = Visitor(app, "owner")
-        self.assertEqual(admin.post("/session", {"consent_version": TERMS_VERSION}).status_code, 204)
+        self.assertEqual(admin.post("/session", {"consent_version": consent_version("off")}).status_code, 204)
         invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
         alice = Visitor(app, "alice")
         wrong = "A" * 43
@@ -523,7 +535,7 @@ class HardeningTests(unittest.TestCase):
         # Progressive waits were slept through before later attempts...
         self.assertTrue(sleeps and max(sleeps) <= 8.0)
         # ...and the correct code still works: no lockout.
-        self.assertEqual(alice.post("/session", {"code": invite["code"], "consent_version": TERMS_VERSION}).status_code, 204)
+        self.assertEqual(alice.post("/session", {"code": invite["code"], "consent_version": consent_version("off")}).status_code, 204)
 
     def test_pool_is_bounded_and_reads_bypass_the_write_gate(self):
         temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)
@@ -556,7 +568,9 @@ class Stage1Tests(unittest.TestCase):
         invite = self.invite("alice")
         alice = Visitor(self.app, "alice")
         terms = alice.get("/terms").json()
-        self.assertEqual(terms["version"], TERMS_VERSION)
+        self.assertEqual(terms["version"], consent_version("off"))
+        self.assertEqual(terms["terms_version"], TERMS_VERSION)
+        self.assertNotIn("plaintext_remaining", terms)
         self.assertTrue(terms["draft"])
         joined = " ".join(section["body"] for section in terms["sections"])
         for phrase in ("투자 자문", "평문", "partial", "백업", "쿼터", "모델"):
@@ -569,11 +583,12 @@ class Stage1Tests(unittest.TestCase):
         self.assertEqual(stale.status_code, 403)
         # The invite survived both refusals and works with consent.
         accepted = alice.post("/session", {"code": invite["code"],
-                                           "consent_version": TERMS_VERSION})
+                                           "consent_version": consent_version("off")})
         self.assertEqual(accepted.status_code, 204, accepted.text)
         with self.store.transaction(read_only=True) as db:
             rows = db.execute(select(CONSENTS)).mappings().all()
-        mine = [row for row in rows if row["terms_version"] == TERMS_VERSION]
+        mine = [row for row in rows
+                if row["terms_version"] == consent_version("off")]
         self.assertEqual(len(mine), 2)  # admin + alice, version + time recorded
         self.assertTrue(all(row["accepted_at"] > 0 for row in mine))
 
@@ -588,7 +603,7 @@ class Stage1Tests(unittest.TestCase):
         # Data rights stay open without consent; everything else waits.
         self.assertEqual(alice.post("/account/export", {"confirm": True}).status_code, 200)
         self.assertEqual(alice.post("/consent", {"version": "previous-version"}).status_code, 403)
-        self.assertEqual(alice.post("/consent", {"version": TERMS_VERSION}).status_code, 204)
+        self.assertEqual(alice.post("/consent", {"version": consent_version("off")}).status_code, 204)
         self.assertEqual(alice.get("/session").json()["state"], "authenticated")
         self.assertEqual(alice.get(f"/reports/{report['id']}").status_code, 200)
 
@@ -641,7 +656,7 @@ class Stage1Tests(unittest.TestCase):
         invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
         alice = Visitor(app, "alice")
         self.assertEqual(alice.post("/session", {"code": invite["code"],
-            "consent_version": TERMS_VERSION}).status_code, 204)
+            "consent_version": consent_version("off")}).status_code, 204)
         statuses = [alice.post("/account/export", {"confirm": True}).status_code
                     for _ in range(12)]
         self.assertEqual(statuses[:10], [200] * 10)
@@ -651,7 +666,7 @@ class Stage1Tests(unittest.TestCase):
         with self.store.transaction(read_only=True) as db:
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
-        self.assertEqual(versions, [1, 2, 3])
+        self.assertEqual(versions, [1, 2, 3, 4, 5])
         self.store.initialize()  # second run: no-op, still ready
         # Simulate a pre-stage-1 deployment: drop stage-1 tables and
         # their version row, then migrate again in place.
@@ -665,7 +680,7 @@ class Stage1Tests(unittest.TestCase):
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
             self.assertEqual(db.scalar(select(func.count()).select_from(AUDIT_LOG)), 0)
-        self.assertEqual(versions, [1, 2, 3])
+        self.assertEqual(versions, [1, 2, 3, 4, 5])
 
     def test_data_rights_entry_after_session_expiry_without_consent(self):
         alice = self.member("alice")
@@ -717,7 +732,7 @@ class Stage1Tests(unittest.TestCase):
         self.assertFalse(profile["account_exists"])
         # The invite survived and still joins with consent.
         self.assertEqual(carol.post("/session", {"code": invite["code"],
-            "consent_version": TERMS_VERSION}).status_code, 204)
+            "consent_version": consent_version("off")}).status_code, 204)
         self.assertEqual(carol.get("/session").json()["state"], "authenticated")
 
     def test_retry_after_is_the_actual_limiter_wait(self):
@@ -730,7 +745,7 @@ class Stage1Tests(unittest.TestCase):
         invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
         alice = Visitor(app, "alice")
         self.assertEqual(alice.post("/session", {"code": invite["code"],
-            "consent_version": TERMS_VERSION}).status_code, 204)
+            "consent_version": consent_version("off")}).status_code, 204)
         for _ in range(10):
             self.assertEqual(alice.post("/account/export",
                                         {"confirm": True}).status_code, 200)
@@ -745,13 +760,15 @@ class Stage1Tests(unittest.TestCase):
             Store.audit(db, actor, target, "report_export", "md")
             Store.audit(db, actor, None, "ai_switch", "enabled")
             Store.audit(db, None, target, "member_revoked")
-            Store.audit(db, actor, actor, "consent_recorded", TERMS_VERSION)
+            Store.audit(db, actor, actor, "consent_recorded",
+                        consent_version("off"))
             for args in (
                 (actor, target, "report_export", "FAMALPHA"),
                 (actor, target, "report_export", "005930"),
                 (actor, target, "account_export", "md"),
                 (actor, None, "ai_switch", None),
                 (actor, actor, "consent_recorded", "FAMALPHA"),
+                (actor, actor, "consent_recorded", TERMS_VERSION),
                 ("alice@example.test", target, "account_export", None),
                 (actor, "FAMALPHA", "report_export", "json"),
                 (12345, target, "account_export", None),
@@ -798,7 +815,7 @@ class Stage1Tests(unittest.TestCase):
                     alice.post(f"/reports/{report['id']}/export/md",
                                {"confirm": True})
         self.assertEqual(audit_count("report_export"), 0)
-        with patch("hosted.app.public_report", side_effect=RuntimeError("boom")):
+        with patch.object(Store, "decode_report", side_effect=RuntimeError("boom")):
             for _ in range(12):
                 with self.assertRaises(RuntimeError):
                     alice.post("/account/export", {"confirm": True})
@@ -1110,7 +1127,7 @@ class Stage15Tests(unittest.TestCase):
         with self.store.transaction(read_only=True) as db:
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
-        self.assertEqual(versions, [1, 2, 3])
+        self.assertEqual(versions, [1, 2, 3, 4, 5])
 
 
     def test_admin_lineage_survives_over_200_invites(self):
@@ -1118,7 +1135,7 @@ class Stage15Tests(unittest.TestCase):
         alice = Visitor(self.app, "alice")
         self.assertEqual(alice.post("/session", {
             "code": invitation["code"],
-            "consent_version": TERMS_VERSION}).status_code, 204)
+            "consent_version": consent_version("off")}).status_code, 204)
         # 204 newer pending invites push alice's accepted invite out
         # of the 200-row display list (205 invites in total).
         with self.store.transaction() as db:
@@ -1171,7 +1188,7 @@ class Stage15Tests(unittest.TestCase):
         # General re-login stays blocked, consent or not.
         self.assertEqual(alice.post("/session", {}).status_code, 403)
         self.assertEqual(alice.post("/session", {
-            "consent_version": TERMS_VERSION}).status_code, 403)
+            "consent_version": consent_version("off")}).status_code, 403)
         # The data-rights-only session opens export/delete/logout.
         self.assertEqual(alice.post(
             "/session", {"data_rights": True}).status_code, 204)
@@ -1182,7 +1199,7 @@ class Stage15Tests(unittest.TestCase):
             self.assertEqual(alice.get(path).status_code, 401, path)
         # Not even consent recording: that would be a way back in.
         self.assertEqual(alice.post(
-            "/consent", {"version": TERMS_VERSION}).status_code, 401)
+            "/consent", {"version": consent_version("off")}).status_code, 401)
         self.assertEqual(self.enqueue(alice, report).status_code, 401)
         self.assertIsNone(self.queue.claim())
         exported = alice.post("/account/export", {"confirm": True})

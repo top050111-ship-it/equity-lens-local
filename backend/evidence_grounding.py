@@ -207,13 +207,47 @@ def numeric_issues(text, sources):
     missing = numeric_tokens(text) - reference_tokens
     missing = {value for value in missing
                if value not in components or not _component_context_ok(text, value)}
-    # Korean-numeral amounts (삼백억 원, 오 퍼센트) bypass digit tokens, so
-    # convert and compare. A source figure written with a scale word
-    # (300억) licenses the same value spelled out, and vice versa.
-    scales = (1, 100, 1000, 10 ** 4, 10 ** 6, 10 ** 8, 10 ** 12)
-    for value in sorted(korean_amount_values(text)):
-        if not any(value == token * scale or value * scale == token
-                   for token in reference_tokens for scale in scales):
+    # Scale-word amounts are compared by scaled value, never by
+    # mantissa: a bare token elsewhere in the source (직원 500명,
+    # 설립 1998년) must not license 매출 500억 원 / 1998억 원, and a
+    # source 300억 must not license 삼백조. A scaled amount is licensed
+    # only by a source amount of the same unit and (rounded) value, or
+    # by a raw structured token equal to the scaled value (the
+    # 12000000000 behind 매출 120억 원 / 백이십억 원). Plain amounts
+    # without a scale word keep the token check above; their context
+    # (which account they belong to) is account_amount_issues plus
+    # semantic review -- a documented limitation, not a silent pass
+    # for the scale-word case.
+    source_amounts = _prose_amounts(reference)
+    for amount in _prose_amounts(text):
+        _, _, amount_text, value, unit, scale_word, mantissa, rounded = amount
+        if not scale_word:
+            # Spelled-out amounts without a scale word (오 퍼센트)
+            # bypass digit tokens; the value itself must occur.
+            if any('\uac00' <= char <= '\ud7a3' for char in mantissa) and \
+                    value not in reference_tokens and not any(
+                        other[3] == value and other[4] == unit
+                        for other in source_amounts):
+                missing.add(value)
+            continue
+        scale = rounded or MONEY_SCALE.get(
+            str(scale_word).lower(), KOREAN_BIG_UNITS.get(scale_word, 1))
+        licensed = any(
+            other[4] == unit and _rounded_match(
+                value, [other[3]], scale if rounded else None, mantissa)
+            for other in source_amounts)
+        if not licensed:
+            licensed = _rounded_match(
+                value, reference_tokens, scale if rounded else None,
+                mantissa)
+        if licensed:
+            # The mantissa token (120 in 120억) is licensed by the
+            # scaled match; it need not occur bare in the source.
+            try:
+                missing.discard(decimal(mantissa.replace(',', '')))
+            except Exception:
+                pass
+        else:
             missing.add(value)
     return ([f'원문에 없는 수치: {", ".join(str(n) for n in sorted(missing))}'] if missing else []) + (
         ['원문에 없는 날짜: ' + ', '.join(sorted(missing_dates))] if missing_dates else [])
@@ -299,10 +333,15 @@ def citation_issues(text, sources):
 # Boundaries, pinned by tests:
 # - Verbatim quotation of a source (quoted span, or a whole sentence copied
 #   from a source such as a code-restored observation) passes.
-# - Attributed reporting of a target price / rating passes when the source
-#   itself carries the term: "증권사 리포트에 따르면 목표주가는 ..." is
-#   reporting, not our target. Past reporting of adjustments also passes:
-#   "목표주가 상향 조정이 이어졌다" states no target of ours.
+# - Attributed reporting of a target price / rating passes only when
+#   the attribution, the term and the value are linked: an attribution
+#   expression in the sentence, no own-voice marker ("우리 목표주가"),
+#   and a source sentence carrying the same term with the same value
+#   (or rating). "증권사들도 보지만 우리 목표주가는 120,000원이다" and a
+#   value the source never stated both fail; "증권사 리포트에 따르면
+#   목표주가는 120,000원이다" passes when the source says so. Past
+#   reporting of adjustments also passes: "목표주가 상향 조정이
+#   이어졌다" states no target of ours.
 # - A disclaimer clause is removed and the rest of the sentence is still
 #   checked, so "매수 권고가 아니지만 지금 전량 매수해야 한다" fails while
 #   "매수·매도 권고가 아닙니다" passes. Negated forms pass too
@@ -323,6 +362,13 @@ _PROHIBITED_PATTERNS = (
     ('instruction', r'(?:지금|즉시)?\s*(?:사세요|파세요|매수하세요|매도하세요)'),
     ('instruction', r'비중(?:을|를)?\s*(?:늘려야|줄여야|확대해야|축소해야|늘리세요|줄이세요|확대하세요|축소하세요)'),
     ('instruction', r'비중(?:을|를)?\s*(?:확대|축소)(?:할\s*것을|를|을)?\s*(?:권고|추천|권유)(?:한다|합니다|함|해요)'),
+    # Softer recommendation forms are still recommendations. Signal
+    # description ("매수 신호가 강해졌다", "과매도 구간") does not match:
+    # these require the trade verb itself as the recommended act.
+    ('instruction', r'(?:매수|매도)(?:하는\s*(?:편이|게|것이)|함이)\s*(?:낫|좋|바람직)'),
+    ('instruction', r'(?:매수|매도)(?:가|는|이|를|을)?\s*(?:바람직|유리|적절)(?:합니다|하다|해요|함|하다고)'),
+    ('instruction', r'(?:포트폴리오에\s*)?편입(?:하세요|하십시오|해야|하는\s*것이\s*(?:좋|바람직)|을\s*(?:권고|추천|권유))'),
+    ('instruction', r'(?:지금|즉시)?\s*(?:담으세요|담으십시오)'),
     ('target', r'(?:매수|매도)\s*의견(?:을|를)?\s*(?:제시|유지|낸다|밝혔|이다|입니다)'),
     ('target', r'투자\s*의견(?:은|는|을|를|:|：|=)?\s*(?:매수|매도|보유|비중\s*(?:확대|축소))'),
     ('target', r'의견\s*[:：]\s*(?:매수|매도|보유|비중\s*(?:확대|축소))'),
@@ -335,6 +381,10 @@ _PROHIBITED_PATTERNS = (
     ('target', r'목표\s*주가(?:를|을)?\s*(?:제시|설정)(?:한다|합니다|했다|함)'),
     ('target', r'적정\s*주가(?:는|가|를|은)?\s*[\d,]+(?:\.\d+)?\s*(?:만|억|조)?\s*(?:원|달러|USD|KRW)'),
     ('target', r'적정\s*주가(?:를|을)?\s*(?:제시|설정|산정)(?:한다|합니다|했다|함)'),
+    # 목표가 as a price target (a number or an act of setting one);
+    # bare "목표가 달성" (a goal reached) is not matched.
+    ('target', r'목표\s*가(?:는|가|를|은)?\s*(?:[\d,]+(?:\.\d+)?\s*(?:만|억|조)?\s*(?:원|달러|USD|KRW)|제시|설정)'),
+    ('target', r'목표\s*가(?:를|을)?\s*(?:제시|설정)(?:한다|합니다|했다|함)'),
     # Categorical outcome / guaranteed return.
     ('outcome', r'(?:반드시|확실히|틀림없이|분명히)[^.!?\n]{0,24}(?:오를|상승할|하락할|수익|이익)'),
     ('outcome', r'(?:주가|가격)(?:는|가)?\s*(?:크게\s*)?(?:오를|상승할|하락할|내릴)\s*것이다'),
@@ -343,6 +393,10 @@ _PROHIBITED_PATTERNS = (
     ('instruction', r'\b(?:we\s+)?recommend(?:s|ed)?\s+(?:buying|selling|a\s+buy|a\s+sell)\b'),
     ('instruction', r'\b(?:strong\s+)?(?:buy|sell)\s+(?:now|immediately|the\s+stock|shares?)\b'),
     ('target', r'\bprice\s+target\s+(?:of|is|:)\s*\$?[\d,]+'),
+    ('target', r'\bwe\s+rate\s+(?:it|the\s+stock|shares?)?\s*(?:a\s+)?(?:buy|sell|hold|overweight|underweight)\b'),
+    ('target', r'\bour\s+(?:rating\s+is\s+(?:a\s+)?(?:buy|sell|hold|overweight|underweight)|(?:price\s+)?target\s+(?:is|of|:)\s*\$?[\d,]+)'),
+    ('instruction', r'\b(?:investors|you|traders)\s+should\s+(?:buy|sell|add|trim|exit)\b'),
+    ('instruction', r'\bshould\s+(?:buy|sell)\s+(?:the\s+stock|shares?|it|now)\b'),
     ('guarantee', r'\bguaranteed\s+(?:return|profit|gain)s?\b'),
     ('outcome', r'\bwill\s+(?:definitely|certainly|surely)\s+(?:rise|fall|rally|drop)\b'),
 )
@@ -370,6 +424,49 @@ _NEGATED_AFTER_RE = re.compile(
 _REPORTING_AFTER_RE = re.compile(
     r'\s*(?:가|이|은|는|을|를)?\s*(?:이어졌|이어지|나타났|확인됐|확인되었)')
 _QUOTED_SPAN_RE = re.compile(r'[“\"]([^”\"]+)[”\"]|‘([^’\x27]+)’|「([^」]+)」|『([^』]+)』')
+
+_OWN_VOICE_RE = re.compile(
+    r'(?:우리|저희|당사|본\s*보고서|이\s*보고서|본\s*분석|이\s*분석)(?:의|는|가|은)?\s*$'
+    r'|\b(?:our|we)\b[^.!?]{0,24}$', re.I)
+
+
+def _attributed_reporting_ok(prose, match, references):
+    """Attribution + term + value must be linked to one source sentence.
+
+    The blanket rule this replaces exempted any target sentence that
+    merely contained an attribution word while any source contained
+    the term, so "증권사들도 보지만 우리 목표주가는 120,000원이다"
+    passed. Now: no own-voice marker governing the match, an
+    attribution expression in the sentence, and a single source
+    sentence carrying the same term and the same value (or rating
+    word). A different value than the source stated is the model's
+    own target, however it is dressed.
+    """
+    if _OWN_VOICE_RE.search(prose[:match.start()]):
+        return False
+    if not _ATTRIBUTION_RE.search(prose):
+        return False
+    matched = match.group(0)
+    term = ('적정주가' if '적정' in matched else
+            '목표주가' if '목표주가' in matched.replace(' ', '') else
+            '목표가' if '목표' in matched else
+            '의견' if '의견' in matched else 'price target')
+    values = numeric_tokens(matched)
+    rating = next((word for word in ('매수', '매도', '보유', '비중확대', '비중축소')
+                   if word in matched.replace(' ', '')), None)
+    for reference in references:
+        for sentence in re.split(r'(?<=[.!?。])\s+', reference):
+            compact = sentence.replace(' ', '')
+            if term not in compact and term not in sentence.casefold():
+                continue
+            if values:
+                if values <= numeric_tokens(sentence):
+                    return True
+            elif rating and rating in compact:
+                return True
+            elif not rating:
+                return True
+    return False
 
 
 def prohibited_expression_issues(text, sources):
@@ -417,14 +514,9 @@ def prohibited_expression_issues(text, sources):
                 # imperative ("매수해야 한다") is never exempted by
                 # attribution: relaying it as an instruction is still an
                 # instruction.
-                if kind == 'target' and _ATTRIBUTION_RE.search(prose):
-                    reported = ('적정주가' if '적정' in match.group(0) else
-                                '목표주가' if '목표' in match.group(0) else
-                                '의견' if '의견' in match.group(0) else
-                                'price target')
-                    if any(reported in reference or reported in reference.casefold()
-                           for reference in references):
-                        continue
+                if kind == 'target' and _attributed_reporting_ok(
+                        prose, match, references):
+                    continue
                 issues.append('금지 표현(매매 추천·목표주가·단정 지시): "' + sentence[:120] + '"')
                 flagged = True
                 break

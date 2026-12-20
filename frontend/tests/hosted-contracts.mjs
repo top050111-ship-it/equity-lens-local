@@ -235,6 +235,7 @@ test("error boundary, retry and duplicate-submit guards are wired", () => {
   const admin = fs.readFileSync(new URL("../src/hosted/admin.tsx", import.meta.url), "utf8");
   const reports = fs.readFileSync(new URL("../src/hosted/reports.tsx", import.meta.url), "utf8");
   const panel = fs.readFileSync(new URL("../src/hosted/portfolio-panel.tsx", import.meta.url), "utf8");
+  const client = fs.readFileSync(new URL("../src/hosted/client.ts", import.meta.url), "utf8");
   assert.match(hosted, /<ErrorBoundary label="hosted">/);
   assert.match(local, /<ErrorBoundary label="local">/);
   assert.match(hosted, /다시 불러오기/);
@@ -292,6 +293,10 @@ test("stage 1 consent, export confirmation and disclaimer are wired", () => {
   const terms = fs.readFileSync(new URL("../src/hosted/terms.tsx", import.meta.url), "utf8");
   assert.match(terms, /동의합니다/);
   assert.match(hosted, /consent_version/);
+  // Consent echoes the fetched terms version (the server's
+  // encryption-state token), never a hard-coded version.
+  assert.match(hosted, /needsConsent \? terms\?\.version/);
+  assert.match(hosted, /consent\(terms\.version\)/);
   assert.match(hosted, /backup_retention_days/);
   assert.match(hosted, /downloadExport\("\/account\/export"/);
   assert.match(reports, /DISCLAIMER/);
@@ -339,4 +344,78 @@ test("stage 1.5 admin remote user management is wired", () => {
   for (const marker of ["오늘", "이번 달", "전체", "비용 순", "토큰 순"]) {
     assert.match(admin, new RegExp(marker), marker);
   }
+});
+
+import { authorizeUrl, parseCallback } from "../src/hosted/oidc.ts";
+
+test("stage 4 sessions, BYOK, observability and OIDC are wired", () => {
+  const read = name => fs.readFileSync(
+    new URL(`../src/hosted/${name}`, import.meta.url), "utf8");
+  const account = read("account.tsx");
+  const admin = read("admin.tsx");
+  const reports = read("reports.tsx");
+  const client = read("client.ts");
+  // Session self-service + write-only BYOK key handling.
+  for (const marker of ["/sessions", "/sessions/revoke-others",
+                        "다른 세션 모두 로그아웃", "/byok",
+                        "개인 API 키 (BYOK)", "type=\"password\"",
+                        "setKeyInput(\"\")"]) {
+    assert.ok(account.includes(marker), marker);
+  }
+  assert.ok(!account.includes("localStorage"), "BYOK key in storage");
+  // Admin observability/alerts and BYOK funding choice.
+  for (const marker of ["관측과 알림", "/admin/alerts/dispatch",
+                        "미확정(uncertain) 원장", "알림 웹훅",
+                        "복호화 불가 필드", "unknown_key"]) {
+    assert.ok(admin.includes(marker), marker);
+  }
+  assert.ok(reports.includes("내 API 키(BYOK)"));
+  // BYOK-only lane, funding conflict, admin BYOK usage display.
+  assert.ok(reports.includes("operator_ai_enabled"));
+  assert.ok(admin.includes("byok_usage"));
+  assert.ok(admin.includes("alerts_dispatched"));
+  assert.ok(client.includes("funding_conflict"));
+  assert.ok(client.includes("byok_key_required"));
+  assert.ok(client.includes("data_unavailable"));
+  // OIDC PKCE authorize URL + state-checked callback parsing.
+  const url = new URL(authorizeUrl(
+    {issuer: "https://idp.example.test", clientId: "client-1",
+     redirectUri: "https://app.example.test/callback"},
+    "challenge-1", "state-1", "nonce-1"));
+  assert.equal(url.pathname, "/authorize");
+  const tenant = new URL(authorizeUrl(
+    {issuer: "https://idp.example.test/tenant-a", clientId: "client-1",
+     redirectUri: "https://app.example.test/callback"},
+    "challenge-1", "state-1", "nonce-1"));
+  assert.equal(tenant.pathname, "/tenant-a/authorize");
+  assert.equal(url.searchParams.get("code_challenge_method"), "S256");
+  assert.equal(url.searchParams.get("response_type"), "code");
+  assert.deepEqual(parseCallback("?code=abc&state=state-1", "state-1"),
+                   {code: "abc"});
+  assert.equal(parseCallback("?code=abc&state=wrong", "state-1"), null);
+  assert.equal(parseCallback("?error=access_denied&state=state-1",
+                             "state-1"), null);
+});
+
+test("export round-trip warning, restore file, reason labels, draft scope", () => {
+  const hosted = fs.readFileSync(new URL("../src/hosted/main.tsx", import.meta.url), "utf8");
+  const panel = fs.readFileSync(new URL("../src/hosted/portfolio-panel.tsx", import.meta.url), "utf8");
+  const client = fs.readFileSync(new URL("../src/hosted/client.ts", import.meta.url), "utf8");
+  // Oversized full export warns and the portfolio-only restore file
+  // is offered in both account settings and data rights.
+  assert.match(hosted, /restorable === false/);
+  assert.equal((hosted.match(/\/account\/export\/portfolio/g) ?? []).length, 2);
+  assert.match(client, /x-export-restorable/);
+  // Every backend job reason reads as Korean, never a raw code.
+  for (const code of ["permission_revoked", "ai_stopped",
+                      "membership_revoked", "session_revoked",
+                      "account_deleted", "report_deleted",
+                      "user_cancelled", "lease_lost",
+                      "deadline_partial", "usage_unconfirmed"]) {
+    assert.ok(client.includes(code + ":"), code);
+  }
+  // Draft scope is stated honestly: tab switches keep it, refresh
+  // does not (beforeunload warning, not browser-storage recovery).
+  assert.match(panel, /탭을 오가는 동안은 유지되지만, 새로고침하거나 페이지를 떠나면 사라집니다/);
+  assert.doesNotMatch(hosted, /localStorage\.setItem\([^)]*draft/);
 });

@@ -17,6 +17,9 @@ const errors: Record<string, string> = {
   input_limit: "입력 길이가 정책 상한을 초과해 분석을 시작하지 않았습니다.",
   tokenizer_unavailable: "입력 길이를 확인할 수 없어 분석을 시작하지 않았습니다.",
   summary_only_provider: "현재 제공자는 소형 모델 요약만 지원해 이 분석을 실행할 수 없습니다.",
+  unsupported_role: "지원하지 않는 분석 역할이라 실행을 시작하지 않았습니다.",
+  provider_not_configured: "모델 제공자가 설정되지 않아 분석을 시작하지 않았습니다.",
+  call_limit: "작업의 호출·토큰·금액 상한에 도달해 더 이상 호출하지 않았습니다.",
   output_limit: "출력 길이가 정책 상한을 초과해 분석을 시작하지 않았습니다.",
   summary_incomplete: "요약 지표 일부가 누락되어 결과를 저장하지 않았습니다.",
   service_unavailable: "서비스 연결을 확인하고 다시 시도해 주세요.",
@@ -32,6 +35,24 @@ const errors: Record<string, string> = {
   rate_limited: "요청이 너무 잦습니다. 잠시 후 다시 시도해 주세요.",
   trusted_protected: "지인으로 표시된 계정은 보호되어 있습니다. 먼저 지인 표시를 해제하세요.",
   invite_unused: "아직 사용되지 않은 초대 코드입니다. 계보 조치는 가입한 계정에만 가능합니다.",
+  funding_conflict: "같은 분석이 다른 비용 부담으로 이미 진행 중입니다. 완료되거나 취소된 뒤 다시 요청하세요.",
+  provider_budget_breach: "예산 상한 초과로 해당 비용 부담의 분석이 잠시 중단됐습니다. 잠시 후 다시 시도하세요.",
+  byok_key_deleted: "개인 API 키가 삭제되어 작업이 취소됐습니다.",
+  byok_unavailable: "현재 개인 API 키(BYOK) 사용이 켜져 있지 않습니다.",
+  byok_key_required: "등록된 개인 API 키가 없습니다. 계정 설정에서 키를 먼저 등록하세요.",
+  data_unavailable: "저장 데이터를 현재 읽을 수 없습니다. 운영자에게 문의하세요.",
+  // Job cancellation/failure reasons (reasonLabel): every code the
+  // backend writes must read as Korean, never as a raw code.
+  permission_revoked: "심층 분석 권한이 회수되어 작업이 취소됐습니다.",
+  ai_stopped: "운영자가 AI 분석을 중지해 작업이 취소됐습니다.",
+  membership_revoked: "계정 접근이 철회되어 작업이 취소됐습니다.",
+  session_revoked: "세션이 철회되어 작업이 취소됐습니다.",
+  account_deleted: "계정이 삭제되어 작업이 취소됐습니다.",
+  report_deleted: "보고서가 삭제되어 작업이 취소됐습니다.",
+  user_cancelled: "사용자가 작업을 취소했습니다.",
+  lease_lost: "작업 실행 권한이 만료되어 중단됐습니다.",
+  deadline_partial: "시간 한도에 도달해 일부만 완료됐습니다.",
+  usage_unconfirmed: "사용량 정산이 확인되지 않아 작업을 마치지 못했습니다.",
 };
 
 export class ApiError extends Error {
@@ -104,6 +125,9 @@ export const validAdminState = (value: unknown) => isRecord(value) &&
   isRecord(value.global_caps) && isRecord(value.global_caps.day) &&
   isRecord(value.global_caps.month) &&
   Array.isArray(value.usage) && isRecord(value.queue) && Array.isArray(value.audit) &&
+  (value.observability === undefined || (isRecord(value.observability) &&
+    isRecord(value.observability.worker) &&
+    Array.isArray(value.observability.alerts))) &&
   isString(value.provider) && typeof value.provider_configured === "boolean" &&
   (value.provider_model === null || isString(value.provider_model)) &&
   typeof value.ai_enabled === "boolean";
@@ -136,7 +160,8 @@ export async function api<T>(route: string, method = "GET", body?: unknown,
 }
 // Exports require an explicit confirmation POST; the file is saved
 // from the response blob so no bare GET link can trigger a download.
-export async function downloadExport(route: string, fallbackName: string): Promise<void> {
+export type ExportDownload = {bytes: number | null; restorable: boolean | null};
+export async function downloadExport(route: string, fallbackName: string): Promise<ExportDownload> {
   const response = await fetch(apiUrl(route), {
     method: "POST", credentials: "same-origin", cache: "no-store",
     headers: {"Content-Type": "application/json"},
@@ -153,6 +178,14 @@ export async function downloadExport(route: string, fallbackName: string): Promi
   const link = document.createElement("a");
   link.href = url; link.download = name; link.click();
   URL.revokeObjectURL(url);
+  // Account exports report size/restorability: past the 12MB import
+  // ceiling the full file cannot be re-imported, and the caller must
+  // warn and offer the portfolio-only restore file instead of
+  // letting the user discover it at restore time.
+  const bytes = Number(response.headers.get("x-export-bytes"));
+  const restorable = response.headers.get("x-export-restorable");
+  return {bytes: Number.isFinite(bytes) && bytes > 0 ? bytes : null,
+          restorable: restorable === null ? null : restorable === "true"};
 }
 export const won = (n: string | null) => n === null ? "—" : "₩" + Number(n).toLocaleString("ko-KR", {maximumFractionDigits: 0});
 export const timestamp = (seconds: number) => new Intl.DateTimeFormat("ko-KR", {

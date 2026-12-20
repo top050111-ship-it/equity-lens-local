@@ -419,8 +419,11 @@ def sec_cik(value):
 
 
 class SEC:
-    def __init__(self, cache):
-        ua = os.getenv("SEC_USER_AGENT", "").strip()
+    def __init__(self, cache, user_agent=None):
+        # Hosted mode injects the operator's declared identity from
+        # platform settings; the local app keeps reading its .env.
+        ua = (user_agent if user_agent is not None
+              else os.getenv("SEC_USER_AGENT", "")).strip()
         if not re.search(r"[^\s@]+@[^\s@]+\.[^\s@]+", ua):
             raise OfficialError("SEC", "SEC_USER_AGENT_REQUIRED")
         self.headers = {"User-Agent": ua, "Accept-Encoding": "identity"}
@@ -596,8 +599,12 @@ def _listing_cut_warning(symbol, label, cut):
 
 
 class DART:
-    def __init__(self, cache):
-        self.key = os.getenv("DART_API_KEY", "").strip()
+    def __init__(self, cache, api_key=None):
+        # Hosted mode injects the operator key from platform
+        # settings; a personal local key must never arm hosted
+        # collection, so hosted callers always pass it explicitly.
+        self.key = (api_key if api_key is not None
+                    else os.getenv("DART_API_KEY", "")).strip()
         self.cache = cache
         if not self.key:
             raise OfficialError("DART", "DART_API_KEY_REQUIRED")

@@ -17,6 +17,9 @@ type Member = {id: string; email: string; role: string; active: boolean;
   invite: {id: string; issued_by_email: string | null; issued_at: number | null;
     accepted_at: number | null; revoked: boolean} | null;
   usage: {today: UsageBucket; month: UsageBucket; total: UsageBucket};
+  byok_present?: boolean;
+  byok_usage?: {jobs: number; tokens: number; spent_micro_usd: number;
+    held_micro_usd: number};
   quota: Quota};
 type Invitation = {id: string; email: string; expires_at: number; revoked: boolean;
   accepted_by: string | null; accepted_email: string | null;
@@ -33,8 +36,30 @@ type AdminState = {
     created_at: number; trusted: boolean; blocked: boolean}[];
   global_caps: {day: Cap; month: Cap};
   provider: string; provider_configured: boolean;
+  byok_configured?: boolean; ai_configured?: boolean;
   provider_model: string | null; ai_enabled: boolean;
-  usage: {kind: string; jobs: number; spent_micro_usd: number; held_micro_usd: number}[];
+  deep_provider_enabled?: boolean;
+  data_sources?: {sec: boolean; dart: boolean; dart_daily_limit: number;
+    price: boolean; price_providers: string[]};
+  usage: {kind: string; funding?: string; jobs: number;
+    spent_micro_usd: number; held_micro_usd: number}[];
+  observability?: {
+    worker: {last_seen_at: number | null; age_seconds: number | null;
+      stale: boolean};
+    queue_depth: number; oldest_queued_age_seconds: number | null;
+    jobs_24h: {finished: number; failures: number;
+      partial?: number; cancelled?: number;
+      failure_rate: number | null; degraded_rate?: number | null};
+    uncertain: {count: number; held_micro_usd: number;
+      by_funding?: Record<string, {count: number;
+        held_micro_usd: number}>};
+    encryption: {configured: boolean; active_key: string | null;
+      inventory: {plaintext: number; encrypted: Record<string, number>;
+        unknown_key?: number; invalid?: number}};
+    byok_enabled: boolean; oidc_enabled: boolean;
+    alert_webhook_configured: boolean;
+    alerts: {event: string; level: string; threshold?: number}[];
+  };
   queue: Record<string, number>; audit: AuditRow[];
 };
 type BulkPreview = {action: string; count: number;
@@ -47,6 +72,9 @@ const auditLabel: Record<string, string> = {
   member_blocked: "계정 차단", member_unblocked: "차단 해제",
   member_quota_changed: "계정 쿼터 변경", global_cap_changed: "전체 비용 상한 변경",
   member_deep_changed: "심층 권한 변경", bulk_action: "일괄 조치",
+  session_revoked: "세션 종료(본인)", sessions_revoked_others: "다른 세션 로그아웃",
+  byok_key_set: "개인 API 키 등록", byok_key_deleted: "개인 API 키 삭제",
+  alerts_dispatched: "알림 수동 전송",
 };
 const reasonOptions: [string, string][] = [
   ["unspecified", "사유 미지정"], ["suspected_sharing", "초대 코드 공유 의심"],
@@ -271,14 +299,73 @@ export function Admin({refreshProfile, invite, setInvite}: {
     {state && <section className="card">
       <div className="card-title"><h2>서비스 상태와 월 사용량</h2><span className="tag">{state.ai_enabled ? "AI 켜짐" : "AI 꺼짐"}</span></div>
       <p>대기 {state.queue.queued ?? 0}건 · 실행 {state.queue.running ?? 0}건</p>
-      <p>제공자 {state.provider === "openai" ? `실모델 요약 (${state.provider_model ?? "모델 미설정"})`
-        : state.provider === "mock" ? "모의 (합성 검증 전용)" : "없음 (비활성)"}
+      <p>제공자 {state.provider === "openai"
+          ? `실모델 (${state.provider_model ?? "모델 미설정"}) · 심층 ${state.deep_provider_enabled ? "열림(계정별 권한 필요)" : "닫힘"}`
+          : state.provider === "mock" ? "모의 (합성 검증 전용)" : "없음 (비활성)"}
         {state.provider !== "disabled" && !state.provider_configured
-          ? " · 설정 미완료라 켤 수 없음" : ""}</p>
-      <ul className="sources">{state.usage.map(row => <li key={row.kind}>{row.kind === "summary" ? "요약" : "심층"} {row.jobs}건
+          ? state.byok_configured
+            ? " · 운영자 키 없음 (BYOK 본인 부담만 열림)"
+            : " · 설정 미완료라 켤 수 없음" : ""}</p>
+      {state.data_sources && <p>실데이터 출처 SEC {state.data_sources.sec ? "켜짐" : "꺼짐"}
+        {" · "}DART {state.data_sources.dart
+          ? `켜짐(일일 상한 ${state.data_sources.dart_daily_limit}건)` : "꺼짐"}
+        {" · "}시세 {state.data_sources.price
+          ? `켜짐(${state.data_sources.price_providers.join(", ")})` : "꺼짐"}</p>}
+      <ul className="sources">{state.usage.map(row => <li key={row.kind + (row.funding ?? "")}>{row.kind === "summary" ? "요약" : "심층"}{row.funding === "byok" ? " · BYOK(본인 부담)" : ""} {row.jobs}건
         · 정산 {usd(row.spent_micro_usd)} · 예약 {usd(row.held_micro_usd)}</li>)}</ul>
-      <button disabled={busy || !state.provider_configured} onClick={() => void run(() => api("/admin/ai", "PUT", {enabled: !state.ai_enabled}))}>
-        {state.ai_enabled ? "AI 중지" : state.provider === "openai" ? "실모델 요약 AI 시작" : "모의 AI 시작"}</button>
+      <button disabled={busy || !(state.ai_configured ?? state.provider_configured)} onClick={() => void run(() => api("/admin/ai", "PUT", {enabled: !state.ai_enabled}))}>
+        {state.ai_enabled ? "AI 중지" : state.provider === "openai" ? "실모델 AI 시작" : "모의 AI 시작"}</button>
+    </section>}
+
+    {state?.observability && <section className="card">
+      <div className="card-title"><h2>관측과 알림</h2>
+        <span className="tag">{state.observability.alerts.length
+          ? `알림 ${state.observability.alerts.length}건` : "알림 없음"}</span></div>
+      <p>워커 {state.observability.worker.last_seen_at === null
+          ? "아직 실행 기록 없음"
+          : `${state.observability.worker.age_seconds}초 전 확인${state.observability.worker.stale ? " · 응답 없음(오래됨)" : ""}`}
+        {" · "}대기열 {state.observability.queue_depth}건
+        {state.observability.oldest_queued_age_seconds !== null
+          ? ` · 가장 오래된 대기 ${state.observability.oldest_queued_age_seconds}초` : ""}</p>
+      <p>최근 24시간 종료 작업 {state.observability.jobs_24h.finished}건
+        · 실패 {state.observability.jobs_24h.failures}건
+        · 부분 완료 {state.observability.jobs_24h.partial ?? 0}건
+        · 취소 {state.observability.jobs_24h.cancelled ?? 0}건(실패율 제외)
+        {state.observability.jobs_24h.failure_rate !== null
+          ? ` (실패율 ${Math.round(state.observability.jobs_24h.failure_rate * 100)}%)` : ""}
+        {" · "}미확정(uncertain) 원장 운영자 {state.observability.uncertain.by_funding?.operator?.count ?? state.observability.uncertain.count}건
+        · BYOK {state.observability.uncertain.by_funding?.byok?.count ?? 0}건
+        · 예약 {usd(state.observability.uncertain.held_micro_usd)}</p>
+      <p>저장 암호화 {state.observability.encryption.configured
+          ? `켜짐 (활성 키 ${state.observability.encryption.active_key ?? "?"})`
+          : "꺼짐 (평문)"}
+        {" · "}평문 필드 {state.observability.encryption.inventory.plaintext}개
+        {((state.observability.encryption.inventory.invalid ?? 0)
+          + (state.observability.encryption.inventory.unknown_key ?? 0)) > 0
+          && <>{" · "}복호화 불가 필드 {(state.observability.encryption.inventory.invalid ?? 0)
+            + (state.observability.encryption.inventory.unknown_key ?? 0)}개
+            (미지 키 {state.observability.encryption.inventory.unknown_key ?? 0}
+            · 형식 오류 {state.observability.encryption.inventory.invalid ?? 0})</>}
+        {" · "}BYOK {state.observability.byok_enabled ? "켜짐" : "꺼짐"}
+        {" · "}OIDC {state.observability.oidc_enabled ? "켜짐" : "꺼짐"}
+        {" · "}알림 웹훅 {state.observability.alert_webhook_configured
+          ? "설정됨" : "꺼짐 (외부 전송 없음)"}</p>
+      {state.observability.alerts.length > 0 && <ul className="sources">
+        {state.observability.alerts.map((alert, index) => <li key={index}>
+          {alert.level === "error" ? "긴급" : "주의"} · {alert.event}
+          {alert.threshold ? ` · ${alert.threshold}% 도달` : ""}</li>)}
+      </ul>}
+      <div className="actions">
+        <button type="button" className="secondary" disabled={busy}
+          onClick={() => void run(async () => {
+            const result = await api<{sent: number; suppressed: number;
+              failed: number; webhook_configured: boolean}>(
+              "/admin/alerts/dispatch", "POST", {});
+            setNotice(result.webhook_configured
+              ? `알림 전송 ${result.sent}건 · 억제 ${result.suppressed}건 · 실패 ${result.failed}건`
+              : "웹훅이 설정되지 않아 외부로 전송하지 않았습니다.");
+          })}>현재 알림 전송</button>
+      </div>
     </section>}
 
     {state && <section className="card"><h2>감사 로그</h2>
@@ -319,6 +406,7 @@ function MemberRow({member, period, busy, isOwner, onAction, run, reason}: {
   return <li><div>
     <strong>{member.email}</strong>
     {member.trusted && <span className="tag">지인</span>}
+    {member.byok_present && <span className="tag">BYOK</span>}
     <small>{status}{member.deep_allowed ? " · 심층 분석 허용" : ""}
       {" · 가입 "}{when(member.created_at)}
       {" · 마지막 로그인 "}{when(member.last_login_at)}</small>
@@ -331,6 +419,11 @@ function MemberRow({member, period, busy, isOwner, onAction, run, reason}: {
       {" · 토큰 "}{usage.tokens.toLocaleString("ko-KR")}
       {" · 추정 비용 "}{usd(usage.total_micro_usd)}
       (정산 {usd(usage.spent_micro_usd)} · 예약 {usd(usage.held_micro_usd)})</small>
+    {member.byok_usage && (member.byok_present || member.byok_usage.jobs > 0) &&
+      <small>BYOK(본인 부담, 이번 달): 작업 {member.byok_usage.jobs}건
+        {" · 토큰 "}{member.byok_usage.tokens.toLocaleString("ko-KR")}
+        {" · 정산 "}{usd(member.byok_usage.spent_micro_usd)}
+        {" · 예약 "}{usd(member.byok_usage.held_micro_usd)}</small>}
     <small>쿼터: 일 작업 잔여 {member.quota.remaining.day_jobs}/
       {member.quota.effective.day_jobs} · 월 작업 잔여
       {" "}{member.quota.remaining.month_jobs}/{member.quota.effective.month_jobs}
