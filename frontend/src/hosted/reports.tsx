@@ -5,18 +5,26 @@ import { apiUrl, reasonLabel, timestamp, won } from "./client";
 
 export type Job = {id: string; report_id: string; kind: "summary" | "deep"; status: string; reason: string | null; cancel_requested: boolean};
 export type ReportItem = {id: string; created_at: number; as_of: string; position_count: number};
-type Finding = {subject: string; claim: string; evidence_ids: string[]};
-type Stage = {status: string; report?: {findings?: Finding[]; limitations?: string[]}};
-type Technical = {status: string; indicators?: {rsi_14?: number}; reason?: string};
+type Finding = {subject: string; claim: string; evidence_ids: string[];
+  counterpoint?: string; revisit_when?: string; confidence?: string};
+type Stage = {status: string; report?: {summary?: string; findings?: Finding[];
+  limitations?: string[]; watchlist?: string[]}};
+type Technical = {status: string; indicators?: {rsi_14?: number}; reason?: string;
+  warnings?: string[]; price_basis?: string; currency?: string | null;
+  as_of?: string | null; data_points?: number;
+  signals?: {indicator: string; observation: string}[]};
 type DeepData = {
   portfolio?: Stage; macro?: Stage; synthesis?: Stage; technical_analysis?: Record<string, Technical>;
   sources?: {id: string; title: string; provider: string; content?: string; observed_at?: string; url?: string}[];
   research_v2?: {missing_items?: {symbol?: string; reason: string}[]};
+  partial_reasons?: string[]; warnings?: string[]; complete?: boolean;
   synthetic?: boolean;
 };
 export type SavedReport = {
   id: string; created_at: number;
-  snapshot: { positions: { symbol: string; market: string; currency: string; value_krw: string | null; weight_pct: number; price_source: string }[] };
+  snapshot: { basis?: string; holdings_source?: string; warnings?: string[];
+    positions: { symbol: string; market: string; currency: string; value_krw: string | null;
+      weight_pct: number; price_source: string; price_quality?: string; price_at?: string }[] };
   basic: {as_of: string; valuation_source: string; total_krw: string | null; position_count: number; top_weight_pct: number;
     top_three_weight_pct: number; concentration_hhi: number; synthetic: boolean; scenario: PortfolioScenarios};
   summary: {takeaways: {metric: string; text: string; as_of: string; source_id: string}[]} | null;
@@ -62,21 +70,49 @@ function Scenarios({data}: {data: PortfolioScenarios}) {
 
 function Deep({value}: {value: NonNullable<SavedReport["deep"]>}) {
   const data = value.report;
+  const partial = [...(data.partial_reasons ?? []), ...(data.warnings ?? [])]
+    .filter((reason, index, all) => reason && all.indexOf(reason) === index);
   return <section className="card">
     <div className="card-title"><h2>심층 분석</h2><span className="tag">{statusLabel[value.status] ?? value.status}</span></div>
+    {partial.length > 0 && <div className="alert" role="status">
+      <strong>{data.complete ? "확인 사항" : "부분 완료 사유"}</strong>
+      <ul>{partial.map((reason, index) => <li key={index}>{reason}</li>)}</ul>
+    </div>}
     <div className="analysis-grid">
       {(["portfolio", "macro", "synthesis"] as const).map((key, index) => <article key={key}>
         <h3>{["기업·포트폴리오", "독립 거시", "종합 리서치"][index]}</h3>
         <p className="muted">{statusLabel[data[key]?.status ?? "missing"]}</p>
+        {data[key]?.report?.summary && <p>{data[key].report.summary}</p>}
         {(data[key]?.report?.findings ?? []).map((finding, i) => <div key={i}>
-          <strong>{finding.subject}</strong><p>{finding.claim}</p><small>근거 {finding.evidence_ids.join(", ")}</small>
+          <strong>{finding.subject}</strong><p>{finding.claim}</p>
+          {finding.counterpoint && <p><small>반대 설명 · {finding.counterpoint}</small></p>}
+          {finding.revisit_when && <p><small>재검토 조건 · {finding.revisit_when}</small></p>}
+          <small>근거 {finding.evidence_ids.join(", ")}</small>
         </div>)}
+        {!!data[key]?.report?.limitations?.length && <div>
+          <h4>한계</h4>
+          <ul>{data[key].report.limitations.map((note, i) => <li key={i}>{note}</li>)}</ul>
+        </div>}
+        {!!data[key]?.report?.watchlist?.length && <div>
+          <h4>확인 사항</h4>
+          <ul>{data[key].report.watchlist.map((note, i) => <li key={i}>{note}</li>)}</ul>
+        </div>}
       </article>)}
       <article><h3>기술적 분석</h3>
-        {Object.entries(data.technical_analysis ?? {}).map(([symbol, row]) => <p key={symbol}>
-          <strong>{symbol}</strong> · {statusLabel[row.status] ?? "자료 부족"}
+        {Object.entries(data.technical_analysis ?? {}).map(([symbol, row]) => <div key={symbol}>
+          <p><strong>{symbol}</strong> · {statusLabel[row.status] ?? "자료 부족"}
           {row.indicators?.rsi_14 != null ? ` · RSI ${row.indicators.rsi_14}` : ""}
-        </p>)}
+          {row.as_of ? ` · 기준 ${row.as_of.slice(0, 10)}` : ""}
+          {row.data_points != null ? ` · 관측 ${row.data_points}개` : ""}</p>
+          {(row.price_basis || row.currency) &&
+            <p className="muted">가격 기준 {row.price_basis ?? "종가(조정 여부 미확인)"}{row.currency ? ` · ${row.currency}` : ""}</p>}
+          {row.reason && <p className="muted">사유 · {row.reason}</p>}
+          {(row.warnings ?? []).filter(warning => warning !== row.reason)
+            .map((warning, i) => <p className="muted" key={i}>경고 · {warning}</p>)}
+          {(row.signals ?? []).map((signal, i) =>
+            <p key={i}><small>{signal.indicator} · {signal.observation}</small></p>)}
+        </div>)}
+        <p className="muted">기술적 지표는 과거 가격·거래량에서 관측된 신호일 뿐이며, 매수·매도 추천이 아닙니다.</p>
       </article>
     </div>
     {!!data.sources?.length && <details><summary>근거 자료</summary><ul className="sources">{data.sources.map(source =>
@@ -136,10 +172,17 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
       <div><span>집중도 HHI</span><strong>{base.concentration_hhi.toFixed(4)}</strong><small>비중 제곱의 합</small></div>
     </section>
     <section className="card"><h2>포트폴리오 구성</h2>
-      <div className="table-wrap"><table><thead><tr><th>종목</th><th>거래소</th><th>원화 평가액</th><th>비중</th><th>출처</th></tr></thead>
+      <p className="muted">입력 방식 {({priced: "수량·가격", value: "원화 평가액", weight: "비중"} as Record<string, string>)[selected.snapshot.basis ?? ""] ?? "미확인"}
+        {selected.snapshot.holdings_source ? ` · 출처 ${selected.snapshot.holdings_source}` : ""}</p>
+      {!!selected.snapshot.warnings?.length && <div className="alert" role="status">
+        <strong>스냅샷 품질 경고</strong>
+        <ul>{selected.snapshot.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul>
+      </div>}
+      <div className="table-wrap"><table><thead><tr><th>종목</th><th>거래소</th><th>원화 평가액</th><th>비중</th><th>출처</th><th>가격 품질</th></tr></thead>
         <tbody>{selected.snapshot.positions.map(row => <tr key={row.symbol}><th>{row.symbol}</th><td>{row.market} · {row.currency}</td>
           <td>{won(row.value_krw)}</td><td><strong>{percent(row.weight_pct)}</strong> <progress aria-label={row.symbol + " 비중"} max={100} value={row.weight_pct}/></td>
-          <td>{row.price_source}</td></tr>)}</tbody></table></div>
+          <td>{row.price_source}</td>
+          <td>{row.price_quality ?? "시각 미확인"}{row.price_at ? ` · ${row.price_at.slice(0, 10)}` : ""}</td></tr>)}</tbody></table></div>
     </section>
     <Scenarios data={base.scenario}/>
     <section className="card"><h2>AI 분석 옵션</h2>

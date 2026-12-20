@@ -27,6 +27,9 @@ export function ManualPortfolio() {
   const [error,setError] = useState("");
   const nextId = useRef(1);
   const leaving = useRef(false);
+  // Ref guard: state alone lets a same-tick double submit through
+  // before the re-render disables the fieldset.
+  const busyRef = useRef(false);
   const hasUSD = rows.some(row=>!domestic(row.market));
   // Same unsaved-edit pattern as the hosted panel: edits are compared
   // against the loaded portfolio, shown as dirty, and guarded on page
@@ -61,7 +64,8 @@ export function ManualPortfolio() {
 
   async function save(e:FormEvent) {
     e.preventDefault();
-    if (!saved || busy) return;
+    if (!saved || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true); setError("");
     try {
       const quoteAt = time===localDateTime(saved.quote_at) ? saved.quote_at : time ? new Date(time).toISOString() : null;
@@ -76,7 +80,8 @@ export function ManualPortfolio() {
       leaving.current = true;
       window.location.assign("/dashboard?source=manual");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "저장에 실패했습니다."); setBusy(false);
+      setError(e instanceof Error ? e.message : "저장에 실패했습니다.");
+      busyRef.current = false; setBusy(false);
     }
   }
 

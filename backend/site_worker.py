@@ -92,7 +92,9 @@ def run(config):
     endpoint = parsed.geturl().rstrip('/') + '/api/ingest'
     output = Path(os.getenv('EQUITY_DATA_DIR') or ROOT / 'data').expanduser().resolve()
     output.mkdir(parents=True, mode=0o700, exist_ok=True)
-    mode = os.getenv('EQUITY_HOLDINGS_MODE', 'live')
+    # Live (real-account) holdings only when explicitly configured;
+    # an unset/empty EQUITY_HOLDINGS_MODE defaults to cached.
+    mode = os.getenv('EQUITY_HOLDINGS_MODE') or 'cached'
     if mode == 'cached':
         broker = ResearchPortfolio(output, config, path=os.getenv('EQUITY_RESEARCH_FILE'))
     elif mode == 'live':

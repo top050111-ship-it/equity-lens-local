@@ -1,5 +1,5 @@
 "use client";
-import {useCallback,useEffect,useState} from "react";
+import {useCallback,useEffect,useRef,useState} from "react";
 import {Activity,AreaChart,BriefcaseBusiness,Globe2,Layers3,ArrowUpRight,Download,Play,RefreshCw,Info,Link2,ShieldCheck,ArrowRight,AlertTriangle,FileText,Clock3,CheckCircle2,MinusCircle} from "lucide-react";
 import {PieChart,Pie,Cell,ResponsiveContainer,Tooltip} from "recharts";
 import {Button} from "@/components/ui/button";
@@ -148,6 +148,9 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
  const [data,setData]=useState<Workspace>(demo?{...blankWorkspace,snapshot:demoSnapshot,report:demoReport}:blankWorkspace);
  const [loading,setLoading]=useState(!demo),[error,setError]=useState("");
  const [role,setRole]=useState<Role>("synthesis"),[sourceIds,setSourceIds]=useState<string[]|null>(null),[busy,setBusy]=useState(false);
+ // Ref guards: state alone lets a same-tick double click through
+ // before the re-render disables the button (duplicate job POSTs).
+ const busyRef=useRef(false),savingRef=useRef(false);
  const refresh=useCallback(async(quiet=false)=>{if(demo)return;try{const res=await fetch("/api/workspace"+query,{cache:"no-store"});const d=await res.json() as Workspace & {error?:string;token?:string};if(!res.ok)throw new Error(d.error);setData({...d,...(d.snapshot||d.report?packetSchema.parse({...(d.snapshot?{snapshot:d.snapshot}:{}),...(d.report?{report:d.report}:{})}):{})});setError("");if(!quiet)toast.success("저장된 최신 자료를 불러왔습니다.");}catch(e){setError(e instanceof Error?e.message:"불러오기에 실패했습니다.");}finally{setLoading(false);}},[demo,query]);
  useEffect(()=>{if(demo)return;void refresh(true);const id=setInterval(()=>{if(!document.hidden)void refresh(true)},10000);return()=>clearInterval(id)},[refresh,demo]);
  useEffect(()=>{
@@ -156,9 +159,11 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
   Promise.resolve(ctx.registerTool({name:"select_research_agent",title:"에이전트 보고서 선택",description:"표시할 에이전트 보고서를 선택합니다. 새 AI 분석을 요청하지 않습니다.",inputSchema:{type:"object",properties:{role:{type:"string",enum:agentRoles}},required:["role"],additionalProperties:false},annotations:{readOnlyHint:false,untrustedContentHint:true},execute:(input:unknown)=>{const v=input as {role?:Role};if(!v||!agentRoles.includes(v.role as Role))throw new Error("유효한 에이전트를 선택해야 합니다.");setRole(v.role!);document.getElementById("report-panel")?.scrollIntoView({behavior:"smooth"});return {selected:v.role,data_mode:demo?"synthetic_demo":"private_workspace"};}},{signal:lifecycle.signal})).catch(()=>{});return()=>lifecycle.abort();
  },[demo]);
  async function analyze(){if(demo){setRole("synthesis");document.getElementById("report-panel")?.scrollIntoView({behavior:"smooth"});toast.info("미리 작성한 시연 결과입니다. 실제 AI를 호출하지 않습니다.");return;}
-  setBusy(true);try{const res=await fetch("/api/jobs"+query+(manual&&data.revision?"&revision="+encodeURIComponent(data.revision):""),{method:"POST"});const d=await res.json() as Workspace & {error?:string;token?:string};if(!res.ok)throw new Error(d.error);toast.success("분석을 요청했습니다. 수집기가 순서대로 실행합니다.");await refresh(true);}catch(e){toast.error(e instanceof Error?e.message:"분석 요청에 실패했습니다.");}finally{setBusy(false);}
+  if(busyRef.current)return;busyRef.current=true;
+  setBusy(true);try{const res=await fetch("/api/jobs"+query+(manual&&data.revision?"&revision="+encodeURIComponent(data.revision):""),{method:"POST"});const d=await res.json() as Workspace & {error?:string;token?:string};if(!res.ok)throw new Error(d.error);toast.success("분석을 요청했습니다. 수집기가 순서대로 실행합니다.");await refresh(true);}catch(e){toast.error(e instanceof Error?e.message:"분석 요청에 실패했습니다.");}finally{busyRef.current=false;setBusy(false);}
  }
  const s=data.snapshot,r=data.report;
+ async function saveReport(){if(!r||savingRef.current)return;savingRef.current=true;try{await saveText(r,demo,query);}finally{savingRef.current=false;}}
  const online=!!data.heartbeat&&Date.now()-Date.parse(data.heartbeat)<90000;
  const pending=!!data.job&&["queued","running"].includes(data.job.status);
  const topWeight=s?Math.max(0,...s.positions.map(p=>p.weight_pct)):0;
@@ -215,7 +220,7 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
     }{data.job.error&&<p>{data.job.error}</p>}</div>}
    </section>
   </div>
-  <div className="research-grid"><section className="panel report-panel" id="report-panel"><div className="panel-heading"><div><h2>리서치 보고서</h2><p>{r?formattedAt(r.created_at):"첫 번째 분석을 기다리고 있습니다"}</p></div><Button variant="outline" size="sm" disabled={!r} onClick={()=>r&&saveText(r,demo,query)}><Download size={15}/>저장</Button></div>
+  <div className="research-grid"><section className="panel report-panel" id="report-panel"><div className="panel-heading"><div><h2>리서치 보고서</h2><p>{r?formattedAt(r.created_at):"첫 번째 분석을 기다리고 있습니다"}</p></div><Button variant="outline" size="sm" disabled={!r} onClick={saveReport}><Download size={15}/>저장</Button></div>
    {r&&<div className="px-4 pt-4"><SectionDiagnosticsPanel report={r}/></div>}
    <Tabs value={role} onValueChange={v=>setRole(v as Role)}><TabsList variant="line" className="report-tabs">{agentRoles.map(key=><TabsTrigger key={key} value={key}>{labels[key].number} {labels[key].tab}</TabsTrigger>)}</TabsList>{researchRoles.map(key=><TabsContent key={key} value={key} className="report-content">{r?<><div className="summary-box"><span className="micro-label">{r[key].status==="failed"?"ANALYSIS UNAVAILABLE":"RESEARCH BRIEF"}{demo&&" · DEMO"}</span><p className="whitespace-pre-line">{r[key].report.summary}</p></div>
     {key==="synthesis"&&r.portfolio_scenarios&&<PortfolioScenariosSection data={r.portfolio_scenarios}/>}

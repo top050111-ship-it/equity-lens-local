@@ -1,6 +1,27 @@
 # 검증 기록
 
-## v2.0
+## 현재 기준선 · 2026년 12월 20일 KST 실측
+
+아래 수치는 2026-12-20 심층 분석 후속 수정(PR 1~5 묶음)을 적용한
+작업 트리에서 합성 데이터만으로 실측한 현재 기준선입니다. 이 문서의
+그 아래 기록(v2.0 이하)은 당시 수치의 역사 기록이며 현재 개수가
+아닙니다.
+
+| 검증 | 결과 |
+|---|---|
+| 백엔드 회귀 검사 | 490개 통과 (`cd backend && python -m unittest discover -s tests`) |
+| 호스팅 백엔드 검사 | 16개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
+| 프런트엔드 계약 검사 | 28개 단언 통과 (`node frontend/tests/contracts.mjs`) |
+| 호스팅·Sites 계약 검사 | 16개 통과 (`node --experimental-transform-types --test frontend/tests/hosted-contracts.mjs deployment/sites/tests.mjs`) |
+| 타입 검사 | 로컬·호스팅 모두 통과 (`tsc --noEmit`, `tsc --noEmit -p tsconfig.hosted.json`) |
+| 빌드 | 로컬·공개·호스팅 빌드 통과 (`vite build`, `vite build --mode public --outDir dist-public`, `vite build --config vite.hosted.config.ts`). CI가 커밋된 `dist`/`dist-public` 신선도를 강제합니다. `dist-hosted`는 gitignore 대상이고 패키징 때 `deployment/sites/build.mjs`가 다시 빌드하므로 커밋본 신선도가 아니라 CI 호스팅 빌드 성공(`hosted.html` 생성 포함)을 게이트로 둡니다 |
+| doctor | 파일 31개·의존성 7개 점검 통과 (`python backend/doctor.py`). httpx는 테스트 전용, yfinance는 미사용이라 요구하지 않습니다 |
+
+자동 테스트는 실제 모델 호출, 실제 계좌, 외부 제공자의 실시간 응답을
+포함하지 않습니다. 실모델 어댑터와 실데이터 수집 연결, 실배포는 아직
+없으며 합성·모의 경로만 검증됐습니다.
+
+## v2.0 (역사 기록)
 
 | 검증 | 결과 |
 |---|---|
