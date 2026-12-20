@@ -45,6 +45,8 @@ EQUITY_HOSTED_SCREENSHOTS="$PWD/synthetic-screens" node deployment/sites/browser
 
 Chromium 검사는 로컬 합성 서버, 임시 DB와 새 브라우저 컨텍스트를 직접 관리합니다. 외부 Site나 실계정 세션은 사용하지 않습니다.
 
+Codex Cloud의 본인용 HTTP 미리보기에서 합성 앱을 열 때는 미리보기 포트의 공개 호스트를 `CODEX_PREVIEW_HOST`로 런처에 전달합니다. 앱은 그 주소를 브라우저의 HTTPS 출처로 사용합니다. 일반 로컬 검증에서는 `http://127.0.0.1:5173`을 사용하고, 합성 앱을 다른 검증 프록시에서 열 때는 `dev.mjs --origin <브라우저 출처>`를 사용할 수 있습니다.
+
 ## 승인 후 스테이징 준비
 
 1. 사용할 Site와 외부 **Viewer** 접근을 승인합니다. 대상 Site의 외부 초대 지원을 다시 읽고, **custom** 이메일 지정으로 초대합니다. 앱 초대 코드는 그와 별도로 발급합니다. 계정의 외부 초대가 허용되지 않으면 이메일 허용 목록과 관리형 OIDC를 지원하는 별도 클라우드 주소를 선택합니다.

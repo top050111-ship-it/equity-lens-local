@@ -3,6 +3,7 @@ const errors: Record<string, string> = {
   session_required: "세션이 만료되었거나 철회되었습니다. 다시 로그인해 주세요.",
   invitation_invalid: "이 이메일의 유효한 일회용 초대 코드를 확인해 주세요.",
   permission_required: "이 계정에는 접근 권한이 없습니다.",
+  origin_denied: "현재 접속 주소에서 요청을 확인하지 못했습니다. 페이지를 다시 열고 시도해 주세요.",
   not_found: "요청한 저장물을 찾을 수 없습니다.",
   invalid_input: "입력한 데이터의 형식과 합계를 확인해 주세요.",
   portfolio_changed: "저장 내역이 변경됐습니다. 다시 불러온 후 시도하세요.",

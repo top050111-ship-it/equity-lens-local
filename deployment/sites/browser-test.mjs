@@ -1,6 +1,7 @@
-/** Reproducible Chromium regression, using a fresh loopback-only synthetic API and browser contexts. */
+/** Chromium regression through a loopback proxy that rewrites Host like Cloud Preview. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createServer as createProxy, request as forward } from "node:http";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
@@ -19,10 +20,24 @@ const getPort = () => new Promise((done, fail) => {
   });
 });
 const port = await getPort(), apiPort = await getPort();
-const origin = "http://127.0.0.1:" + port;
-const server = spawn(process.execPath, ["dev.mjs", "--port", String(port)], {
+const proxy = createProxy((incoming, outgoing) => {
+  const upstream = forward({
+    hostname: "127.0.0.1", port, path: incoming.url, method: incoming.method,
+    headers: {...incoming.headers, host: "127.0.0.1:" + port},
+  }, response => {
+    outgoing.writeHead(response.statusCode, response.headers);
+    response.pipe(outgoing);
+  });
+  upstream.on("error", () => { outgoing.writeHead(502).end(); });
+  incoming.pipe(upstream);
+});
+await new Promise((done, fail) => proxy.once("error", fail).listen(0, "127.0.0.1", done));
+const origin = "http://127.0.0.1:" + proxy.address().port;
+const previewEnv = {...process.env};
+delete previewEnv.CODEX_PREVIEW_HOST;
+const server = spawn(process.execPath, ["dev.mjs", "--port", String(port), "--origin", origin], {
   cwd: here, stdio: ["ignore", "pipe", "pipe"],
-  env: {...process.env, EQUITY_SYNTHETIC_DATABASE: `sqlite+pysqlite:///${join(testRoot, "equity.sqlite")}`,
+  env: {...previewEnv, EQUITY_SYNTHETIC_DATABASE: `sqlite+pysqlite:///${join(testRoot, "equity.sqlite")}`,
         EQUITY_SYNTHETIC_API_PORT: String(apiPort), EQUITY_SYNTHETIC_HOST: "127.0.0.1"},
 });
 let logs = "";
@@ -56,7 +71,16 @@ try {
     } else if (account === "owner") await page.getByRole("button", {name: "내 공간 열기"}).click();
   };
   const admin = await context();
-  await signin(admin, "owner");
+  await admin.goto(origin);
+  await admin.getByRole("link", {name: "owner", exact: true}).click();
+  const rejected = await admin.request.post(origin + "/api/hosted/session", {data: {},
+    headers: {Origin: "https://other.example.test"}});
+  assert.equal(rejected.status(), 403);
+  assert.equal((await rejected.json()).error, "origin_denied");
+  const pendingLogin = admin.waitForResponse(response =>
+    response.url() === origin + "/api/hosted/session" && response.request().method() === "POST");
+  await admin.getByRole("button", {name: "내 공간 열기"}).click();
+  assert.equal((await pendingLogin).status(), 204);
   await admin.getByRole("button", {name: "서비스 관리"}).click();
   const invite = async name => {
     await admin.getByLabel("초대 이메일").fill(name + "@example.test");
@@ -175,9 +199,10 @@ try {
   const transmissions = allTraffic.map(item => item.data).join("\n");
   for (const value of [fakeKey, phrase, ciphertext, sensitiveColumn]) assert.equal(transmissions.includes(value), false);
   assert.deepEqual(errors, []);
-  console.log("Chromium verified 2 invited accounts, anonymous denial, manual/CSV reports, mocked AI, deletion and vault isolation.");
+  console.log("Chromium verified login through a Host-rewriting proxy, 2 invited accounts, isolation, manual/CSV reports, mocked AI, deletion and vault behavior.");
 } finally {
   await browser?.close();
+  await new Promise(done => proxy.close(done));
   server.kill();
   if (server.exitCode === null) await new Promise(done => server.once("exit", done));
   await rm(testRoot, {recursive: true, force: true});
