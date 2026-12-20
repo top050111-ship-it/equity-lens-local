@@ -1221,8 +1221,9 @@ class Store:
             # leaked row could be rainbow-checked against alone.
             # (Rows written before this keep their old fingerprint
             # until the key is re-registered.)
-            "fingerprint": _sha256(
-                f"{owner_id}:{api_key}".encode()).hexdigest()[:8],
+            "fingerprint": hashlib.pbkdf2_hmac(
+                "sha256", api_key.encode(), owner_id.encode(),
+                100_000).hex()[:8],
             "updated_at": epoch(),
         }
         if existing is None:
