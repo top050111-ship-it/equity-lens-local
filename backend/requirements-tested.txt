@@ -1,7 +1,7 @@
 # This is the direct-dependency environment used for offline checks, not a full lock file.
 pydantic==2.13.4
 yfinance==1.8.0
-websockets==16.0
+websockets==17.4
 certifi==2026.10.19
 fastapi==0.141.1
 uvicorn==0.52.1
