@@ -2,8 +2,9 @@ import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Activity, BriefcaseBusiness, ChartNoAxesCombined, FileText, LogOut, Settings, ShieldCheck } from "lucide-react";
 import { Admin, type InviteDraft } from "./admin";
-import { api, ApiError, apiUrl, describe, validJobList, validReportList,
+import { api, ApiError, describe, downloadExport, validJobList, validReportList,
   validSavedPortfolio, validSavedReport, validSession } from "./client";
+import { TermsBox, useTerms } from "./terms";
 import { Connections } from "./connections";
 import { PortfolioPanel } from "./portfolio-panel";
 import { emptyPortfolio, samePortfolio, type ParsedPortfolioFile, type Portfolio, type SavedPortfolio } from "./portfolio-input";
@@ -12,7 +13,12 @@ import { DeviceVault, SESSION_CHANGED } from "./vault";
 import { ErrorBoundary } from "../components/error-boundary";
 import "./style.css";
 
-type Session = {state: "loading" | "platform" | "invitation" | "login" | "denied"} | (Capability & {state: "authenticated"});
+type Session = {state: "loading" | "platform" | "denied"}
+  | {state: "invitation" | "login"; terms_version: string; consent_required: boolean;
+     account_exists: boolean}
+  | {state: "consent"; terms_version: string; email: string; account_id: string;
+     backup_retention_days: number}
+  | (Capability & {state: "authenticated"});
 type Config = {synthetic_login: boolean; sign_in: string; sign_out: string};
 type Tab = "portfolio" | "reports" | "connections" | "account" | "admin";
 const tabs = [
@@ -28,17 +34,78 @@ function Brand() {
     <div><strong>Equity<span>Lens</span></strong><small>비공개 투자 리서치</small></div></div>;
 }
 
-function Gate({session, config, authenticate}: {session: Session; config: Config; authenticate(code?: string): Promise<void>}) {
-  const [code, setCode] = useState("");
+// Data rights without consent: declining (re-)consent must not lock
+// the owner out of their own data. Export, account deletion and
+// logout stay available on the consent screen; the backend exempts
+// exactly those routes from the consent gate.
+function DataRights({accountId, backupRetentionDays, onLogout}: {
+  accountId: string; backupRetentionDays: number; onLogout(): void;
+}) {
+  const [confirm, setConfirm] = useState<"" | "export" | "delete">("");
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  async function run(action: () => Promise<void>) {
+    if (busyRef.current) return;
+    busyRef.current = true; setBusy(true); setError(""); setNotice("");
+    try {await action();} catch (err) {setError(describe(err));}
+    finally {busyRef.current = false; setBusy(false);}
+  }
+  return <div className="data-rights">
+    <strong>동의 없이 데이터 권리 행사</strong>
+    <p className="muted">동의하지 않아도 저장한 데이터를 내보내거나 계정을 삭제하고 로그아웃할 수 있습니다.</p>
+    {error && <p role="alert" className="alert">{error}</p>}
+    {notice && <p role="status" className="notice">{notice}</p>}
+    <div className="actions">
+      {confirm !== "export"
+        ? <button type="button" className="secondary" disabled={busy}
+            onClick={() => setConfirm("export")}>계정 데이터 내보내기</button>
+        : <><span role="alert">포트폴리오와 보고서 전체가 파일로 내려받아집니다. 안전한 곳에 보관하세요.</span>
+          <button type="button" disabled={busy} onClick={() => void run(async () => {
+            await downloadExport("/account/export", "equity-lens-account.json");
+            setConfirm(""); setNotice("계정 데이터를 내보냈습니다.");
+          })}>내보내기 확인</button>
+          <button type="button" className="secondary" onClick={() => setConfirm("")}>취소</button></>}
+      {confirm !== "delete" && <button type="button" className="secondary" disabled={busy}
+        onClick={() => setConfirm("delete")}>계정 삭제</button>}
+      <button type="button" className="secondary" disabled={busy} onClick={onLogout}>
+        <LogOut size={17}/>로그아웃</button>
+    </div>
+    {confirm === "delete" && <div className="notice">
+      <p>이 계정의 서버 저장물과 현재 기기의 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.
+        라이브 데이터는 즉시 삭제되지만, 삭제 이전 백업에는 최대 {backupRetentionDays}일 동안 사본이 남을 수 있습니다.</p>
+      <div className="actions">
+        <button type="button" className="danger" disabled={busy} onClick={() => void run(async () => {
+          await api("/account", "DELETE");
+          new DeviceVault(accountId, localStorage).remove();
+          onLogout();
+        })}>계정과 저장물 삭제 확인</button>
+        <button type="button" className="secondary" onClick={() => setConfirm("")}>취소</button>
+      </div>
+    </div>}
+  </div>;
+}
+
+function Gate({session, config, authenticate, consent, onLogout}: {session: Session; config: Config;
+  authenticate(code?: string, consentVersion?: string, dataRights?: boolean): Promise<void>;
+  consent(version: string): Promise<void>; onLogout(): void}) {
+  const [code, setCode] = useState("");
+  const [agreed, setAgreed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [error, setError] = useState("");
+  const {terms, error: termsError} = useTerms();
   const enteredSites = session.state === "login" || session.state === "invitation";
+  const needsConsent = session.state === "consent"
+    || (enteredSites && session.consent_required);
   return <main className="gate"><section className="gate-card">
     <Brand/>
-    <h1>{session.state === "invitation" ? "초대 코드 확인" : "비공개 리서치 공간"}</h1>
+    <h1>{session.state === "invitation" ? "초대 코드 확인"
+      : session.state === "consent" ? "약관 동의" : "비공개 리서치 공간"}</h1>
     <p>{session.state === "denied" ? "이 계정의 접근이 철회되었습니다."
       : session.state === "invitation" ? "승인된 이메일로 받은 일회용 코드를 입력하세요."
+      : session.state === "consent" ? "안내가 개정되어 다시 동의가 필요합니다."
       : "초대받은 계정으로 포트폴리오와 보고서를 관리하세요."}</p>
     {error && <p role="alert" className="alert">{error}</p>}
     {enteredSites ? <form onSubmit={e => {e.preventDefault();
@@ -46,16 +113,48 @@ function Gate({session, config, authenticate}: {session: Session; config: Config
       // invite code twice before the disabled state renders.
       if (busyRef.current) return;
       busyRef.current = true; setError(""); setBusy(true);
-      void authenticate(session.state === "invitation" ? code.trim() : undefined)
+      void authenticate(session.state === "invitation" ? code.trim() : undefined,
+          needsConsent ? terms?.version : undefined)
         .catch(err => setError(describe(err)))
         .finally(() => {setCode(""); busyRef.current = false; setBusy(false);});
     }}>
       {session.state === "invitation" && <label>일회용 초대 코드<input value={code} onChange={e => setCode(e.target.value)}
         type="password" autoComplete="off" required /></label>}
-      <button disabled={busy} type="submit">{session.state === "invitation" ? "초대 수락" : "내 공간 열기"}</button>
-    </form> : session.state === "loading" ? <p role="status">세션 확인 중</p>
-      : <a className="button" href={session.state === "denied" ? config.sign_out : config.sign_in} target="_top">
-        {session.state === "denied" ? "계정 전환" : "ChatGPT로 로그인"}</a>}
+      {needsConsent && <TermsBox terms={terms} error={termsError} agreed={agreed} setAgreed={setAgreed}/>}
+      <button disabled={busy || (needsConsent && (!agreed || !terms))} type="submit">{session.state === "invitation" ? "초대 수락" : "내 공간 열기"}</button>
+    </form> : null}
+    {/* Expired session + declined re-consent: a data-rights-only
+        session (existing account, no invite consumed) leads to the
+        consent screen's export/delete/logout, nothing else. */}
+    {session.state === "login" && session.consent_required && session.account_exists &&
+      <div className="data-rights">
+        <strong>동의 없이 데이터 권리 행사</strong>
+        <p className="muted">세션이 만료된 상태에서도, 다시 동의하지 않고 저장한 데이터를 내보내거나 계정을 삭제할 수 있습니다.</p>
+        <div className="actions"><button type="button" className="secondary" disabled={busy}
+          onClick={() => {
+            if (busyRef.current) return;
+            busyRef.current = true; setError(""); setBusy(true);
+            void authenticate(undefined, undefined, true)
+              .catch(err => setError(describe(err)))
+              .finally(() => {busyRef.current = false; setBusy(false);});
+          }}>내보내기·삭제만 열기</button></div>
+      </div>}
+    {session.state === "consent" ? <><form onSubmit={e => {e.preventDefault();
+      if (busyRef.current || !terms) return;
+      busyRef.current = true; setError(""); setBusy(true);
+      void consent(terms.version).catch(err => setError(describe(err)))
+        .finally(() => {busyRef.current = false; setBusy(false);});
+    }}>
+      <TermsBox terms={terms} error={termsError} agreed={agreed} setAgreed={setAgreed}/>
+      <button disabled={busy || !agreed || !terms} type="submit">동의하고 계속</button>
+    </form>
+    <DataRights accountId={session.account_id}
+      backupRetentionDays={session.backup_retention_days} onLogout={onLogout}/></>
+    : session.state === "loading" ? <p role="status">세션 확인 중</p>
+      : session.state === "platform" || session.state === "denied"
+        ? <a className="button" href={session.state === "denied" ? config.sign_out : config.sign_in} target="_top">
+          {session.state === "denied" ? "계정 전환" : "ChatGPT로 로그인"}</a>
+        : null}
     {config.synthetic_login && <div className="fixtures">
       <strong>합성 검증 계정</strong>
       <div className="actions">{["owner", "alice", "bob", "visitor"].map(name => <a key={name} className="button secondary"
@@ -76,6 +175,7 @@ function Workspace({profile, refreshProfile, onLogout}: {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirm, setConfirm] = useState(false);
+  const [exportConfirm, setExportConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [loadFailed, setLoadFailed] = useState(false);
@@ -230,9 +330,17 @@ function Workspace({profile, refreshProfile, onLogout}: {
           <div className="heading"><div><h1>계정 설정</h1><p>{profile.email}</p></div></div>
           <section className="card"><h2>내 데이터</h2><p>저장한 포트폴리오, 보고서와 작업 상태를 내보낼 수 있습니다.</p>
             {dirty && <p role="alert" className="alert">저장되지 않은 포트폴리오 변경은 내보내기 파일에 포함되지 않습니다. 먼저 저장하세요.</p>}
-            <div className="actions"><a className="button secondary" href={apiUrl("/account/export")}>계정 데이터 내보내기</a>
+            <div className="actions">{!exportConfirm
+              ? <button className="secondary" onClick={() => setExportConfirm(true)}>계정 데이터 내보내기</button>
+              : <><span role="alert">포트폴리오와 보고서 전체가 파일로 내려받아집니다. 안전한 곳에 보관하세요.</span>
+                <button disabled={busy} onClick={() => void run(async () => {
+                  await downloadExport("/account/export", "equity-lens-account.json");
+                  setExportConfirm(false); setNotice("계정 데이터를 내보냈습니다.");
+                })}>내보내기 확인</button>
+                <button className="secondary" onClick={() => setExportConfirm(false)}>취소</button></>}
               {!confirm && <button className="secondary" onClick={() => setConfirm(true)}>계정 삭제</button>}</div>
-            {confirm && <div className="notice"><p>이 계정의 서버 저장물과 현재 기기의 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.</p>
+            {confirm && <div className="notice"><p>이 계정의 서버 저장물과 현재 기기의 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.
+              라이브 데이터는 즉시 삭제되지만, 삭제 이전 백업에는 최대 {profile.backup_retention_days}일 동안 사본이 남을 수 있습니다.</p>
               {hasUnsaved && <p role="alert" className="alert">{unsavedRisks.join("과 ")}도 함께 사라집니다.</p>}
               <div className="actions"><button className="danger" disabled={busy} onClick={() => void run(async () => {
                 await api("/account", "DELETE");
@@ -285,8 +393,14 @@ function App() {
     <Workspace key={session.account_id} profile={session} refreshProfile={refresh} onLogout={() => {void logout().catch(() => {});}}/> :
     <>{failure && <div role="alert" className="alert global-alert"><p>{failure}</p>
         <button type="button" onClick={() => void refresh()}>세션 다시 확인</button></div>}
-      <Gate session={session} config={config} authenticate={async code => {
-        await api("/session", "POST", code ? {code} : {}); await refresh();
+      <Gate session={session} config={config} onLogout={() => {void logout().catch(() => {});}}
+        authenticate={async (code, consentVersion, dataRights) => {
+        await api("/session", "POST", {...(code ? {code} : {}),
+          ...(consentVersion ? {consent_version: consentVersion} : {}),
+          ...(dataRights ? {data_rights: true} : {})});
+        await refresh();
+      }} consent={async version => {
+        await api("/consent", "POST", {version}); await refresh();
       }}/></>;
 }
 

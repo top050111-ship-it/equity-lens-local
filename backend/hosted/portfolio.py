@@ -14,6 +14,8 @@ from common import NetworkError
 from portfolio_scenarios import ScenarioSettings, calculate_scenarios, scenario_report
 from research_render import portfolio_scenario_summary
 
+from .terms import DISCLAIMER
+
 MARKETS = {"KOSPI", "KOSDAQ", "NYSE", "NASDAQ", "AMEX"}
 NUMERIC = Annotated[Decimal, Field(gt=0, max_digits=24, decimal_places=10, allow_inf_nan=False)]
 PERCENT = Annotated[Decimal, Field(gt=0, le=100, max_digits=14, decimal_places=10, allow_inf_nan=False)]
@@ -114,7 +116,8 @@ def basic_report(snapshot, history_source, at: str):
 def render_report(packet):
     base = packet["basic"]
     total = base["total_krw"] if base["total_krw"] is not None else "—"
-    lines = ["# Equity Lens 기본 보고서", "", f"- 평가 기준일 {base['as_of'][:10]}",
+    lines = ["# Equity Lens 기본 보고서", "", f"> {DISCLAIMER}", "",
+             f"- 평가 기준일 {base['as_of'][:10]}",
              f"- 평가액 {total}원 · {base['valuation_source']}",
              f"- 종목 {base['position_count']}개 · 상위 3종목 {base['top_three_weight_pct']}%",
              f"- 집중도 HHI {base['concentration_hhi']}", ""]

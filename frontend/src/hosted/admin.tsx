@@ -3,10 +3,17 @@ import { api, describe, timestamp, validAdminState, validInvite } from "./client
 
 type Member = {id: string; email: string; active: boolean; deep_allowed: boolean};
 type Invitation = {id: string; email: string; expires_at: number; revoked: boolean; accepted_by: string | null};
+type AuditRow = {created_at: number; actor_id: string | null; target_id: string | null;
+  event: string; detail: string | null};
 type AdminState = {
   members: Member[]; invites: Invitation[]; provider: string; ai_enabled: boolean;
   usage: {kind: string; jobs: number; spent_micro_usd: number; held_micro_usd: number}[];
-  queue: Record<string, number>;
+  queue: Record<string, number>; audit: AuditRow[];
+};
+const auditLabel: Record<string, string> = {
+  invite_issued: "초대 발급", invite_revoked: "초대 철회", member_revoked: "멤버 철회",
+  ai_switch: "AI 스위치", account_deleted: "계정 삭제", account_export: "계정 내보내기",
+  report_export: "보고서 내보내기", consent_recorded: "약관 동의",
 };
 
 export type InviteDraft = {email: string; code: string};
@@ -78,6 +85,14 @@ export function Admin({refreshProfile, invite, setInvite}: {
         · 정산 ${(row.spent_micro_usd / 1_000_000).toFixed(4)} · 예약 ${(row.held_micro_usd / 1_000_000).toFixed(4)}</li>)}</ul>
       <button disabled={busy || state.provider === "disabled"} onClick={() => void run(() => api("/admin/ai", "PUT", {enabled: !state.ai_enabled}))}>
         {state.ai_enabled ? "AI 중지" : "모의 AI 시작"}</button>
+    </section>}
+    {state && <section className="card"><h2>감사 로그</h2>
+      <p>최근 100건. 포트폴리오·종목·토큰은 기록하지 않습니다.</p>
+      {!state.audit.length && <p>아직 기록이 없습니다.</p>}
+      <ul className="report-list">{state.audit.map((row, index) => <li key={index}>
+        <div><strong>{auditLabel[row.event] ?? row.event}{row.detail ? ` · ${row.detail}` : ""}</strong>
+          <small>{timestamp(row.created_at)} · 행위자 {row.actor_id?.slice(0, 8) ?? "—"} · 대상 {row.target_id?.slice(0, 8) ?? "—"}</small></div>
+      </li>)}</ul>
     </section>}
   </>;
 }

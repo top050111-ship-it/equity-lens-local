@@ -187,8 +187,12 @@ import { validAdminState, validInvite, validJobList, validReportList,
          validSavedPortfolio, validSavedReport, validSession } from "../src/hosted/client.ts";
 
 test("hosted API validators accept real shapes and reject drift", () => {
-  assert.equal(validSession({state: "login"}), true);
-  assert.equal(validSession({state: "invitation"}), true);
+  assert.equal(validSession({state: "login", terms_version: "v1", consent_required: false, account_exists: true}), true);
+  assert.equal(validSession({state: "invitation", terms_version: "v1", consent_required: true, account_exists: false}), true);
+  assert.equal(validSession({state: "login", terms_version: "v1", consent_required: true}), false);
+  assert.equal(validSession({state: "consent", terms_version: "v1", account_id: "a", backup_retention_days: 7}), true);
+  assert.equal(validSession({state: "consent", terms_version: "v1"}), false);
+  assert.equal(validSession({state: "login"}), false);
   assert.equal(validSession({state: "authenticated", account_id: "a",
     email: "a@example.test", role: "member",
     quota: {day_jobs: 1, month_jobs: 2}, analysis_limits: {}}), true);
@@ -207,7 +211,7 @@ test("hosted API validators accept real shapes and reject drift", () => {
   assert.equal(validSavedReport({id: "r", basic: {}}), false);
   assert.equal(validInvite({code: "x".repeat(43)}), true);
   assert.equal(validInvite({}), false);
-  assert.equal(validAdminState({members: [], invites: [], usage: [], queue: {}}), true);
+  assert.equal(validAdminState({members: [], invites: [], usage: [], queue: {}, audit: []}), true);
   assert.equal(validAdminState({members: []}), false);
 });
 
@@ -265,4 +269,33 @@ test("PR5 deep display, snapshot quality and remaining busy guards", () => {
     const source = fs.readFileSync(new URL(path, import.meta.url), "utf8");
     assert.match(source, /busyRef\.current/, path);
   }
+});
+
+test("stage 1 consent, export confirmation and disclaimer are wired", () => {
+  const hosted = fs.readFileSync(new URL("../src/hosted/main.tsx", import.meta.url), "utf8");
+  const reports = fs.readFileSync(new URL("../src/hosted/reports.tsx", import.meta.url), "utf8");
+  const admin = fs.readFileSync(new URL("../src/hosted/admin.tsx", import.meta.url), "utf8");
+  const terms = fs.readFileSync(new URL("../src/hosted/terms.tsx", import.meta.url), "utf8");
+  assert.match(terms, /동의합니다/);
+  assert.match(hosted, /consent_version/);
+  assert.match(hosted, /backup_retention_days/);
+  assert.match(hosted, /downloadExport\("\/account\/export"/);
+  assert.match(reports, /DISCLAIMER/);
+  assert.match(reports, /downloadExport/);
+  assert.match(admin, /감사 로그/);
+  assert.doesNotMatch(hosted + reports, /href=\{apiUrl\([^)]*export/);
+});
+
+test("data rights stay reachable without consent, even after expiry", () => {
+  const hosted = fs.readFileSync(new URL("../src/hosted/main.tsx", import.meta.url), "utf8");
+  // Consent screen carries export/delete/logout without agreeing.
+  assert.match(hosted, /동의 없이 데이터 권리 행사/);
+  assert.match(hosted, /function DataRights/);
+  assert.match(hosted, /downloadExport\("\/account\/export"/);
+  assert.match(hosted, /api\("\/account", "DELETE"\)/);
+  // Expired session: data-rights-only entry, only for an existing
+  // account that still owes consent (never for a fresh invite).
+  assert.match(hosted, /session\.state === "login" && session\.consent_required && session\.account_exists/);
+  assert.match(hosted, /data_rights: true/);
+  assert.match(hosted, /내보내기·삭제만 열기/);
 });
