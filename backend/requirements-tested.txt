@@ -2,7 +2,7 @@
 pydantic==2.13.4
 yfinance==1.8.0
 websockets==16.0
-certifi==2026.10.19
+certifi==2026.11.20
 fastapi==0.141.1
 uvicorn==0.52.1
 tzdata==2026.6
