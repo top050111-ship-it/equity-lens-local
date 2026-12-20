@@ -15,9 +15,9 @@ import "./style.css";
 
 type Session = {state: "loading" | "platform" | "denied"}
   | {state: "invitation" | "login"; terms_version: string; consent_required: boolean;
-     account_exists: boolean}
-  | {state: "consent"; terms_version: string; email: string; account_id: string;
-     backup_retention_days: number}
+     account_exists: boolean; blocked: boolean}
+  | {state: "consent" | "data_rights"; terms_version: string; email: string;
+     account_id: string; backup_retention_days: number}
   | (Capability & {state: "authenticated"});
 type Config = {synthetic_login: boolean; sign_in: string; sign_out: string};
 type Tab = "portfolio" | "reports" | "connections" | "account" | "admin";
@@ -38,8 +38,8 @@ function Brand() {
 // the owner out of their own data. Export, account deletion and
 // logout stay available on the consent screen; the backend exempts
 // exactly those routes from the consent gate.
-function DataRights({accountId, backupRetentionDays, onLogout}: {
-  accountId: string; backupRetentionDays: number; onLogout(): void;
+function DataRights({accountId, backupRetentionDays, onLogout, blocked = false}: {
+  accountId: string; backupRetentionDays: number; onLogout(): void; blocked?: boolean;
 }) {
   const [confirm, setConfirm] = useState<"" | "export" | "delete">("");
   const [busy, setBusy] = useState(false);
@@ -53,8 +53,10 @@ function DataRights({accountId, backupRetentionDays, onLogout}: {
     finally {busyRef.current = false; setBusy(false);}
   }
   return <div className="data-rights">
-    <strong>동의 없이 데이터 권리 행사</strong>
-    <p className="muted">동의하지 않아도 저장한 데이터를 내보내거나 계정을 삭제하고 로그아웃할 수 있습니다.</p>
+    <strong>{blocked ? "차단된 계정의 데이터 권리" : "동의 없이 데이터 권리 행사"}</strong>
+    <p className="muted">{blocked
+      ? "계정이 차단되어 일반 기능은 사용할 수 없지만, 저장한 데이터를 내보내거나 계정을 삭제하고 로그아웃할 수 있습니다."
+      : "동의하지 않아도 저장한 데이터를 내보내거나 계정을 삭제하고 로그아웃할 수 있습니다."}</p>
     {error && <p role="alert" className="alert">{error}</p>}
     {notice && <p role="status" className="notice">{notice}</p>}
     <div className="actions">
@@ -97,18 +99,22 @@ function Gate({session, config, authenticate, consent, onLogout}: {session: Sess
   const [error, setError] = useState("");
   const {terms, error: termsError} = useTerms();
   const enteredSites = session.state === "login" || session.state === "invitation";
+  const blockedLogin = session.state === "login" && session.blocked;
   const needsConsent = session.state === "consent"
-    || (enteredSites && session.consent_required);
+    || (enteredSites && session.consent_required && !blockedLogin);
   return <main className="gate"><section className="gate-card">
     <Brand/>
     <h1>{session.state === "invitation" ? "초대 코드 확인"
-      : session.state === "consent" ? "약관 동의" : "비공개 리서치 공간"}</h1>
+      : session.state === "consent" ? "약관 동의"
+      : session.state === "data_rights" ? "데이터 권리" : "비공개 리서치 공간"}</h1>
     <p>{session.state === "denied" ? "이 계정의 접근이 철회되었습니다."
       : session.state === "invitation" ? "승인된 이메일로 받은 일회용 코드를 입력하세요."
       : session.state === "consent" ? "안내가 개정되어 다시 동의가 필요합니다."
+      : session.state === "data_rights" || blockedLogin
+        ? "이 계정은 차단되어 일반 기능을 사용할 수 없습니다. 데이터 내보내기·삭제만 가능합니다."
       : "초대받은 계정으로 포트폴리오와 보고서를 관리하세요."}</p>
     {error && <p role="alert" className="alert">{error}</p>}
-    {enteredSites ? <form onSubmit={e => {e.preventDefault();
+    {enteredSites && !blockedLogin ? <form onSubmit={e => {e.preventDefault();
       // Ref guard: a same-tick double submit must not send the
       // invite code twice before the disabled state renders.
       if (busyRef.current) return;
@@ -123,13 +129,16 @@ function Gate({session, config, authenticate, consent, onLogout}: {session: Sess
       {needsConsent && <TermsBox terms={terms} error={termsError} agreed={agreed} setAgreed={setAgreed}/>}
       <button disabled={busy || (needsConsent && (!agreed || !terms))} type="submit">{session.state === "invitation" ? "초대 수락" : "내 공간 열기"}</button>
     </form> : null}
-    {/* Expired session + declined re-consent: a data-rights-only
-        session (existing account, no invite consumed) leads to the
-        consent screen's export/delete/logout, nothing else. */}
-    {session.state === "login" && session.consent_required && session.account_exists &&
+    {/* Expired session + declined re-consent, or a blocked account:
+        a data-rights-only session (existing account, no invite
+        consumed) leads to export/delete/logout, nothing else. */}
+    {session.state === "login" && session.account_exists &&
+      (session.consent_required || session.blocked) &&
       <div className="data-rights">
-        <strong>동의 없이 데이터 권리 행사</strong>
-        <p className="muted">세션이 만료된 상태에서도, 다시 동의하지 않고 저장한 데이터를 내보내거나 계정을 삭제할 수 있습니다.</p>
+        <strong>{session.blocked ? "차단된 계정의 데이터 권리" : "동의 없이 데이터 권리 행사"}</strong>
+        <p className="muted">{session.blocked
+          ? "차단 상태에서도 저장한 데이터를 내보내거나 계정을 삭제할 수 있습니다. 일반 로그인은 차단 해제가 필요합니다."
+          : "세션이 만료된 상태에서도, 다시 동의하지 않고 저장한 데이터를 내보내거나 계정을 삭제할 수 있습니다."}</p>
         <div className="actions"><button type="button" className="secondary" disabled={busy}
           onClick={() => {
             if (busyRef.current) return;
@@ -150,6 +159,9 @@ function Gate({session, config, authenticate, consent, onLogout}: {session: Sess
     </form>
     <DataRights accountId={session.account_id}
       backupRetentionDays={session.backup_retention_days} onLogout={onLogout}/></>
+    : session.state === "data_rights"
+      ? <DataRights accountId={session.account_id} blocked
+          backupRetentionDays={session.backup_retention_days} onLogout={onLogout}/>
     : session.state === "loading" ? <p role="status">세션 확인 중</p>
       : session.state === "platform" || session.state === "denied"
         ? <a className="button" href={session.state === "denied" ? config.sign_out : config.sign_in} target="_top">

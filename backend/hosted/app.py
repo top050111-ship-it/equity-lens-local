@@ -17,7 +17,7 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from .identity import Identity, digest, verify_assertion
-from .jobs import Queue, show_job
+from .jobs import Queue, periods, show_job, usage_in
 from .market import MarketData, SyntheticMarket
 from .portfolio import Portfolio, StrictModel, basic_report, render_report
 from .settings import DEEP_SYMBOLS, POLICIES, SESSION_TTL, Settings, email_address
@@ -65,9 +65,10 @@ class LimitedBody:
 class SessionInput(StrictModel):
     code: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
     consent_version: str | None = Field(default=None, max_length=40)
-    # Existing account, expired session, declined re-consent: open a
-    # session that can only exercise data rights (export/delete)
-    # until consent is recorded. Never joins or consumes an invite.
+    # Existing account, expired session, declined re-consent, or a
+    # blocked account: open a session that can only exercise data
+    # rights (export/delete/logout). Never joins or consumes an
+    # invite, and never restores general access.
     data_rights: bool = Field(default=False, strict=True)
 
 
@@ -101,6 +102,55 @@ class StartJob(StrictModel):
 
 class Toggle(StrictModel):
     enabled: bool = Field(strict=True)
+    reason_code: Literal["unspecified", "suspected_sharing", "cost_control",
+                         "security", "policy_violation", "owner_request"] | None = None
+
+
+# Admin action reasons are allowlisted codes only (mirrors
+# store.REASON_CODES): free-text reasons never reach the audit log.
+ReasonCode = Literal["unspecified", "suspected_sharing", "cost_control",
+                     "security", "policy_violation", "owner_request"]
+
+
+class AdminAction(StrictModel):
+    reason_code: ReasonCode | None = None
+
+
+class BulkPreview(StrictModel):
+    action: Literal["force_logout", "block"]
+
+
+class BulkAction(StrictModel):
+    action: Literal["force_logout", "block"]
+    confirm: Literal[True]
+    reason_code: ReasonCode | None = None
+    # Accepted for client bookkeeping but deliberately ignored: the
+    # server recomputes targets at execution time, so a trusted-list
+    # change after preview always wins over a stale preview list.
+    expected_target_ids: list[UUID] | None = Field(default=None, max_length=500)
+
+
+class LineageAction(StrictModel):
+    action: Literal["force_logout", "block"]
+    confirm: Literal[True]
+    reason_code: ReasonCode | None = None
+
+
+class QuotaInput(StrictModel):
+    # NULL = settings default (tokens: unlimited), 0 = no allowance.
+    quota_day_jobs: int | None = Field(default=None, ge=0, le=10_000, strict=True)
+    quota_month_jobs: int | None = Field(default=None, ge=0, le=100_000, strict=True)
+    quota_day_tokens: int | None = Field(default=None, ge=0, le=100_000_000, strict=True)
+    quota_month_tokens: int | None = Field(default=None, ge=0, le=1_000_000_000, strict=True)
+    quota_day_micro_usd: int | None = Field(default=None, ge=0, le=1_000_000_000, strict=True)
+    quota_month_micro_usd: int | None = Field(default=None, ge=0, le=10_000_000_000, strict=True)
+    reason_code: ReasonCode | None = None
+
+
+class GlobalCapsInput(StrictModel):
+    day_micro_usd: int | None = Field(default=None, ge=0, le=10_000_000_000, strict=True)
+    month_micro_usd: int | None = Field(default=None, ge=0, le=100_000_000_000, strict=True)
+    reason_code: ReasonCode | None = None
 
 
 def public_report(row):
@@ -175,9 +225,10 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def cookie(request: Request):
         return request.cookies.get(config.cookie_name)
 
-    def owner(connection, request, principal, *, admin=False, consent_exempt=False):
+    def owner(connection, request, principal, *, admin=False, consent_exempt=False,
+              data_rights=False):
         return storage.require(connection, principal, cookie(request), admin=admin,
-                               consent_exempt=consent_exempt)
+                               consent_exempt=consent_exempt, data_rights=data_rights)
 
     def attempt_keys(kind, principal):
         keys = [(kind, principal.email)]
@@ -214,18 +265,27 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def profile(request: Request, principal: Identity = Depends(identity)):
         with storage.transaction(read_only=True) as db:
             member = storage.account(db, principal)
-            if member is not None and not member["active"]:
-                raise Rejected(403, "permission_required")
             try:
-                member = owner(db, request, principal, consent_exempt=True)
+                member = owner(db, request, principal, data_rights=True)
             except Rejected:
                 state = "login" if member or principal.email in config.admin_emails else "invitation"
                 return {"state": state, "terms_version": TERMS_VERSION,
                         # Lets the gate offer the data-rights entry
-                        # only when an account (and its data) exists.
+                        # only when an account (and its data) exists,
+                        # including a blocked account: general sign-in
+                        # stays refused, export/delete stay reachable.
                         "account_exists": member is not None,
+                        "blocked": member is not None and (
+                            not member["active"] or member["blocked"]),
                         "consent_required": member is None
                         or not storage.consented(db, member["id"])}
+            if not member["active"] or member["blocked"]:
+                # Data-rights-only session on a blocked account: the
+                # gate renders export/delete/logout and nothing else,
+                # whatever the consent state.
+                return {"state": "data_rights", "terms_version": TERMS_VERSION,
+                        "email": member["email"], "account_id": member["id"],
+                        "backup_retention_days": BACKUP_RETENTION_DAYS}
             if not storage.consented(db, member["id"]):
                 # The consent screen also carries export/delete/
                 # logout, so it needs the same identifiers the
@@ -273,7 +333,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def sign_out(request: Request, response: Response, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
             try:
-                owner(db, request, principal, consent_exempt=True)
+                owner(db, request, principal, data_rights=True)
             except Rejected:
                 pass
             else:
@@ -410,7 +470,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         # whole payload first (repeatable-read snapshot), then spend
         # the rate limit and write the audit row only on success.
         with storage.transaction(read_only=True) as db:
-            member = owner(db, request, principal, consent_exempt=True)
+            member = owner(db, request, principal, data_rights=True)
             owned_reports = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"])).mappings()
             reports = [public_report(row) for row in owned_reports]
             owned_jobs = db.execute(select(JOBS).where(JOBS.c.owner_id == member["id"])).mappings()
@@ -421,7 +481,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                        "reports": reports, "jobs": jobs}
         response = attachment("equity-lens-account.json", payload)
         with storage.transaction() as db:
-            member = owner(db, request, principal, consent_exempt=True)
+            member = owner(db, request, principal, data_rights=True)
             rate_check("export", principal, member["id"], EXPORT_LIMITS)
             storage.audit(db, member["id"], member["id"], "account_export")
         return response
@@ -429,28 +489,212 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     @app.delete(PREFIX + "/account", status_code=204)
     def remove_account(request: Request, response: Response, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
-            storage.delete_account(db, owner(db, request, principal, consent_exempt=True))
+            storage.delete_account(db, owner(db, request, principal, data_rights=True))
         response.delete_cookie(config.cookie_name, path="/", secure=config.environment != "local", httponly=True)
+
+    # --- Stage 1.5: admin remote user management -------------------
+    # Every route below re-checks the admin role server-side via
+    # owner(..., admin=True); hiding the screen is never the gate.
+    # There is no endpoint to grant/revoke the admin role itself.
+    def _ratio(used, cap):
+        if cap is None:
+            return None
+        if cap == 0:
+            return 1.0
+        return used / cap
+
+    def _cap_level(ratio):
+        if ratio is None:
+            return 0
+        for threshold in (100, 80, 50):
+            if ratio * 100 >= threshold:
+                return threshold
+        return 0
 
     @app.get(PREFIX + "/admin")
     def admin_status(request: Request, principal: Identity = Depends(identity)):
         with storage.transaction(read_only=True) as db:
-            owner(db, request, principal, admin=True)
-            members = db.execute(select(ACCOUNTS.c.id, ACCOUNTS.c.email, ACCOUNTS.c.active, ACCOUNTS.c.deep_allowed)
-                                 .where(ACCOUNTS.c.role == "member").order_by(ACCOUNTS.c.email)).mappings()
-            invites = db.execute(select(INVITES.c.id, INVITES.c.email, INVITES.c.expires_at, INVITES.c.accepted_by,
-                INVITES.c.revoked).where(INVITES.c.expires_at > epoch()).order_by(INVITES.c.expires_at.desc())).mappings()
-            usage = db.execute(select(USAGE.c.kind, func.count().label("jobs"),
-                func.sum(USAGE.c.spent).label("spent_micro_usd"), func.sum(USAGE.c.held).label("held_micro_usd"))
-                .where(USAGE.c.month == datetime.now(timezone.utc).date().isoformat()[:7]).group_by(USAGE.c.kind)).mappings()
-            statuses = db.execute(select(JOBS.c.status, func.count()).group_by(JOBS.c.status))
-            audit = db.execute(select(AUDIT_LOG.c.created_at, AUDIT_LOG.c.actor_id,
-                AUDIT_LOG.c.target_id, AUDIT_LOG.c.event, AUDIT_LOG.c.detail)
-                .order_by(AUDIT_LOG.c.created_at.desc(), AUDIT_LOG.c.id.desc()).limit(100)).mappings()
-            return {"members": [dict(row) for row in members], "invites": [dict(row) for row in invites],
-                    "usage": [dict(row) for row in usage], "ai_enabled": queue.allowance(db, None)["enabled"],
-                    "provider": config.provider, "audit": [dict(row) for row in audit],
-                    "queue": {status: count for status, count in statuses}}
+            admin = owner(db, request, principal, admin=True)
+            accounts = [dict(row) for row in db.execute(
+                select(ACCOUNTS).order_by(ACCOUNTS.c.email)).mappings()]
+            email_by_id = {row["id"]: row["email"] for row in accounts}
+            invites = [dict(row) for row in db.execute(
+                select(INVITES).order_by(INVITES.c.issued_at.desc(),
+                                         INVITES.c.expires_at.desc())
+                .limit(200)).mappings()]
+            # Lineage: the latest invite each account accepted. This
+            # is queried separately from the capped display list
+            # above, so lineage (and the lineage action keyed by its
+            # invite id) survives however many newer invites exist.
+            accepted = [dict(row) for row in db.execute(
+                select(INVITES).where(INVITES.c.accepted_by.is_not(None))
+            ).mappings()]
+            lineage = {}
+            for row in accepted:
+                if row["accepted_by"]:
+                    current = lineage.get(row["accepted_by"])
+                    if (current is None or (row["accepted_at"] or 0)
+                            >= (current["accepted_at"] or 0)):
+                        lineage[row["accepted_by"]] = row
+            day, month = periods(epoch())
+            # Per-account usage buckets from the cost ledger. Tokens
+            # count actuals plus still-reserved held_tokens.
+            buckets = {row["id"]: {name: {"reports": 0, "jobs": 0, "tokens": 0,
+                                          "spent_micro_usd": 0,
+                                          "held_micro_usd": 0}
+                                   for name in ("today", "month", "total")}
+                       for row in accounts}
+            usage_rows = db.execute(
+                select(USAGE.c.owner_id, USAGE.c.day, USAGE.c.month,
+                       func.count().label("jobs"),
+                       func.coalesce(func.sum(USAGE.c.spent), 0).label("spent"),
+                       func.coalesce(func.sum(USAGE.c.held), 0).label("held"),
+                       func.coalesce(func.sum(
+                           JOBS.c.input_tokens + JOBS.c.output_tokens
+                           + USAGE.c.held_tokens), 0).label("tokens"))
+                .join(JOBS, JOBS.c.id == USAGE.c.job_id)
+                .group_by(USAGE.c.owner_id, USAGE.c.day, USAGE.c.month)
+            ).mappings()
+            for row in usage_rows:
+                if row["owner_id"] not in buckets:
+                    continue
+                names = ["total"]
+                if row["month"] == month:
+                    names.append("month")
+                if row["day"] == day:
+                    names.append("today")
+                for name in names:
+                    bucket = buckets[row["owner_id"]][name]
+                    bucket["jobs"] += row["jobs"]
+                    bucket["tokens"] += int(row["tokens"])
+                    bucket["spent_micro_usd"] += int(row["spent"])
+                    bucket["held_micro_usd"] += int(row["held"])
+            for owner_id, created_at in db.execute(
+                    select(REPORTS.c.owner_id, REPORTS.c.created_at)):
+                if owner_id not in buckets:
+                    continue
+                report_day, report_month = periods(created_at)
+                buckets[owner_id]["total"]["reports"] += 1
+                if report_month == month:
+                    buckets[owner_id]["month"]["reports"] += 1
+                if report_day == day:
+                    buckets[owner_id]["today"]["reports"] += 1
+            members = []
+            for row in accounts:
+                limits = queue.effective_limits(db, row["id"])
+                allowance = queue.allowance(db, row["id"])
+                usage = buckets[row["id"]]
+                for bucket in usage.values():
+                    bucket["total_micro_usd"] = (bucket["spent_micro_usd"]
+                                                 + bucket["held_micro_usd"])
+                invite = lineage.get(row["id"])
+                members.append({
+                    "id": row["id"], "email": row["email"],
+                    "role": row["role"], "active": row["active"],
+                    "blocked": row["blocked"], "trusted": row["trusted"],
+                    "deep_allowed": row["deep_allowed"],
+                    "created_at": row["created_at"],
+                    "last_login_at": row["last_login_at"],
+                    "invite": None if invite is None else {
+                        "id": invite["id"],
+                        "issued_by_id": invite["issued_by"],
+                        "issued_by_email": email_by_id.get(invite["issued_by"]),
+                        "issued_at": invite["issued_at"],
+                        "accepted_at": invite["accepted_at"],
+                        "expires_at": invite["expires_at"],
+                        "revoked": invite["revoked"],
+                    },
+                    "usage": usage,
+                    "quota": {
+                        "effective": limits,
+                        "overrides": {field: row[field] for field in (
+                            "quota_day_jobs", "quota_month_jobs",
+                            "quota_day_tokens", "quota_month_tokens",
+                            "quota_day_micro_usd", "quota_month_micro_usd")},
+                        "remaining": {
+                            key: (None if allowance[key] == float("inf")
+                                  else allowance[key])
+                            for key in ("day_jobs", "month_jobs", "day_tokens",
+                                        "month_tokens", "day_micro_usd",
+                                        "month_micro_usd")},
+                        "ratio": {
+                            "day_cost": _ratio(usage["today"]["total_micro_usd"],
+                                               limits["day_micro_usd"]),
+                            "month_cost": _ratio(usage["month"]["total_micro_usd"],
+                                                 limits["month_micro_usd"]),
+                            "month_jobs": _ratio(usage["month"]["jobs"],
+                                                 limits["month_jobs"]),
+                        },
+                    },
+                })
+            recent = sorted(
+                (row for row in members if row["created_at"] is not None),
+                key=lambda row: row["created_at"], reverse=True)[:10]
+            control = db.execute(select(CONTROL).where(
+                CONTROL.c.id == 1)).mappings().one()
+            _, global_day_used = usage_in(db, USAGE.c.day, day)
+            _, global_month_used = usage_in(db, USAGE.c.month, month)
+            global_limits = queue.effective_limits(db, None)
+
+            def cap_payload(used, cap, override, default):
+                ratio = _ratio(used, cap)
+                return {"cap_micro_usd": cap, "used_micro_usd": int(used),
+                        "override_micro_usd": override,
+                        "default_micro_usd": default, "ratio": ratio,
+                        "level": _cap_level(ratio),
+                        "badge": _cap_level(ratio) >= 50}
+
+            usage = db.execute(select(
+                USAGE.c.kind, func.count().label("jobs"),
+                func.sum(USAGE.c.spent).label("spent_micro_usd"),
+                func.sum(USAGE.c.held).label("held_micro_usd"))
+                .where(USAGE.c.month == month).group_by(USAGE.c.kind)).mappings()
+            statuses = db.execute(select(JOBS.c.status, func.count())
+                                  .group_by(JOBS.c.status))
+            # Audit rows stay id-only in the payload too (no email,
+            # portfolio, symbol or token material); the admin screen
+            # resolves ids against the member/invite lists it has.
+            audit = [dict(row) for row in db.execute(select(
+                    AUDIT_LOG.c.created_at, AUDIT_LOG.c.actor_id,
+                    AUDIT_LOG.c.target_id, AUDIT_LOG.c.event,
+                    AUDIT_LOG.c.detail)
+                    .order_by(AUDIT_LOG.c.created_at.desc(),
+                              AUDIT_LOG.c.id.desc()).limit(100)).mappings()]
+            return {
+                "admin_id": admin["id"],
+                "members": members,
+                "recent_members": [
+                    {key: row[key] for key in (
+                        "id", "email", "role", "created_at", "trusted",
+                        "blocked")} for row in recent],
+                "invites": [{
+                    "id": row["id"], "email": row["email"],
+                    "expires_at": row["expires_at"],
+                    "accepted_by": row["accepted_by"],
+                    "accepted_email": email_by_id.get(row["accepted_by"]),
+                    "accepted_at": row["accepted_at"],
+                    "issued_by": row["issued_by"],
+                    "issued_by_email": email_by_id.get(row["issued_by"]),
+                    "issued_at": row["issued_at"],
+                    "revoked": row["revoked"],
+                } for row in invites],
+                "global_caps": {
+                    "day": cap_payload(
+                        global_day_used,
+                        global_limits["global_day_micro_usd"],
+                        control["global_day_micro_usd"],
+                        config.global_daily_micro_usd),
+                    "month": cap_payload(
+                        global_month_used,
+                        global_limits["global_month_micro_usd"],
+                        control["global_month_micro_usd"],
+                        config.global_monthly_micro_usd),
+                },
+                "usage": [dict(row) for row in usage],
+                "ai_enabled": queue.allowance(db, None)["enabled"],
+                "provider": config.provider, "audit": audit,
+                "queue": {status: count for status, count in statuses},
+            }
 
     @app.post(PREFIX + "/admin/invites", status_code=201)
     def invite_member(body: InviteInput, request: Request, principal: Identity = Depends(identity)):
@@ -467,7 +711,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                         or address in config.admin_emails
                         or db.scalar(select(ACCOUNTS.c.id).where(ACCOUNTS.c.email == address))):
                     raise Rejected(422, "invitation_invalid")
-                issued = storage.create_invite(db, address)
+                issued = storage.create_invite(db, address, admin["id"])
                 storage.audit(db, admin["id"], issued["id"], "invite_issued")
         except Rejected:
             for key in keys:
@@ -483,15 +727,112 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             admin = owner(db, request, principal, admin=True)
             storage.revoke_invite(db, str(invite_id), admin["id"])
 
+    @app.post(PREFIX + "/admin/invites/{invite_id}/revoke", status_code=204)
+    def revoke_invite_with_reason(invite_id: UUID, body: AdminAction,
+                                  request: Request,
+                                  principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            storage.revoke_invite(db, str(invite_id), admin["id"],
+                                  body.reason_code)
+
+    @app.post(PREFIX + "/admin/invites/{invite_id}/lineage-action")
+    def lineage_action(invite_id: UUID, body: LineageAction,
+                       request: Request,
+                       principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            target = storage.lineage_action(db, str(invite_id), body.action,
+                                            admin["id"], body.reason_code)
+            return {"action": body.action, "target": target}
+
     @app.put(PREFIX + "/admin/members/{account_id}/deep", status_code=204)
     def deep_access(account_id: UUID, body: Toggle, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
-            owner(db, request, principal, admin=True)
+            admin = owner(db, request, principal, admin=True)
             if not db.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == str(account_id),
-                ACCOUNTS.c.role == "member", ACCOUNTS.c.active).values(deep_allowed=body.enabled)).rowcount:
+                ACCOUNTS.c.role == "member", ACCOUNTS.c.active,
+                ~ACCOUNTS.c.blocked).values(deep_allowed=body.enabled)).rowcount:
                 raise Rejected(404, "not_found")
+            storage.audit(db, admin["id"], str(account_id),
+                          "member_deep_changed",
+                          f"{'enabled' if body.enabled else 'disabled'}:"
+                          f"{body.reason_code or 'unspecified'}")
             if not body.enabled:
                 storage.cancel_jobs(db, (JOBS.c.owner_id == str(account_id)) & (JOBS.c.kind == "deep"), "permission_revoked")
+
+    @app.put(PREFIX + "/admin/members/{account_id}/trusted", status_code=204)
+    def trusted_member(account_id: UUID, body: Toggle, request: Request,
+                       principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            storage.set_trusted(db, str(account_id), body.enabled,
+                                admin["id"], body.reason_code)
+
+    @app.post(PREFIX + "/admin/members/{account_id}/force-logout", status_code=204)
+    def force_logout_member(account_id: UUID, body: AdminAction,
+                            request: Request,
+                            principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            storage.force_logout_member(db, str(account_id), admin["id"],
+                                        body.reason_code)
+
+    @app.post(PREFIX + "/admin/members/{account_id}/block", status_code=204)
+    def block_member(account_id: UUID, body: AdminAction, request: Request,
+                     principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            storage.block_member(db, str(account_id), admin["id"],
+                                 body.reason_code)
+
+    @app.post(PREFIX + "/admin/members/{account_id}/unblock", status_code=204)
+    def unblock_member(account_id: UUID, body: AdminAction, request: Request,
+                       principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            storage.unblock_member(db, str(account_id), admin["id"],
+                                   body.reason_code)
+
+    @app.put(PREFIX + "/admin/members/{account_id}/quota", status_code=204)
+    def member_quota(account_id: UUID, body: QuotaInput, request: Request,
+                     principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            storage.set_member_quota(
+                db, str(account_id),
+                body.model_dump(exclude={"reason_code"}),
+                admin["id"], body.reason_code)
+
+    @app.post(PREFIX + "/admin/bulk/preview")
+    def bulk_preview(body: BulkPreview, request: Request,
+                     principal: Identity = Depends(identity)):
+        with storage.transaction(read_only=True) as db:
+            owner(db, request, principal, admin=True)
+            targets = storage.bulk_targets(db, body.action)
+            return {"action": body.action, "count": len(targets),
+                    "targets": targets}
+
+    @app.post(PREFIX + "/admin/bulk")
+    def bulk_action(body: BulkAction, request: Request,
+                    principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            # Targets are recomputed here under the write gate; the
+            # preview list the client saw is never trusted.
+            targets = storage.bulk_action(db, body.action, admin["id"],
+                                          body.reason_code)
+            return {"action": body.action, "count": len(targets),
+                    "targets": targets}
+
+    @app.put(PREFIX + "/admin/global-caps", status_code=204)
+    def global_caps(body: GlobalCapsInput, request: Request,
+                    principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            admin = owner(db, request, principal, admin=True)
+            storage.set_global_caps(db, body.day_micro_usd,
+                                    body.month_micro_usd, admin["id"],
+                                    body.reason_code)
 
     @app.delete(PREFIX + "/admin/members/{account_id}", status_code=204)
     def revoke_member(account_id: UUID, request: Request, principal: Identity = Depends(identity)):

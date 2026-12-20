@@ -140,7 +140,16 @@ class HostedTests(unittest.TestCase):
         report = self.report(alice)
         self.enable()
         job = self.enqueue(alice, report).json()
+        # Stage 1.5: revoking a used code no longer touches the
+        # account that joined through it; the lineage action is the
+        # separate, deliberate step.
         self.assertEqual(self.admin.request("DELETE", f"/admin/invites/{invitation['id']}").status_code, 204)
+        self.assertEqual(alice.get("/reports").status_code, 200)
+        lineage = self.admin.post(
+            f"/admin/invites/{invitation['id']}/lineage-action",
+            {"action": "block", "confirm": True,
+             "reason_code": "suspected_sharing"})
+        self.assertEqual(lineage.status_code, 200, lineage.text)
         self.assertEqual(alice.get("/reports").status_code, 401)
         self.assertEqual(alice.post("/session", {}).status_code, 403)
         self.assertIsNone(self.queue.claim())
@@ -166,10 +175,16 @@ class HostedTests(unittest.TestCase):
         self.assertEqual(self.admin.get(paths[0]).status_code, 404)
         self.assertEqual(bob.get("/admin").status_code, 403)
         admin = self.admin.get("/admin").json()
-        self.assertEqual(len(admin["members"]), 2)
+        # Stage 1.5 lists every account, owner included and marked.
+        self.assertEqual(len(admin["members"]), 3)
         self.assertFalse(admin["ai_enabled"])
         self.assertNotIn("reports", admin)
-        self.assertTrue(all(set(row) == {"id", "email", "active", "deep_allowed"} for row in admin["members"]))
+        self.assertTrue(all(
+            {"id", "email", "active", "deep_allowed", "role", "blocked",
+             "trusted", "created_at", "last_login_at", "invite", "usage",
+             "quota"} <= set(row) for row in admin["members"]))
+        self.assertEqual(
+            [row["role"] for row in admin["members"]].count("admin"), 1)
         self.assertEqual(alice.request("GET", "/reports", claims={"aud": "other"}).status_code, 401)
         self.assertEqual(alice.request("GET", "/reports", claims={"path": PREFIX + "/portfolio"}).status_code, 401)
         self.assertEqual(alice.request("GET", "/reports", claims={"iat": epoch()-40, "exp": epoch()-20}).status_code, 401)
@@ -636,7 +651,7 @@ class Stage1Tests(unittest.TestCase):
         with self.store.transaction(read_only=True) as db:
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
-        self.assertEqual(versions, [1, 2])
+        self.assertEqual(versions, [1, 2, 3])
         self.store.initialize()  # second run: no-op, still ready
         # Simulate a pre-stage-1 deployment: drop stage-1 tables and
         # their version row, then migrate again in place.
@@ -650,7 +665,7 @@ class Stage1Tests(unittest.TestCase):
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
             self.assertEqual(db.scalar(select(func.count()).select_from(AUDIT_LOG)), 0)
-        self.assertEqual(versions, [1, 2])
+        self.assertEqual(versions, [1, 2, 3])
 
     def test_data_rights_entry_after_session_expiry_without_consent(self):
         alice = self.member("alice")
@@ -796,3 +811,449 @@ class Stage1Tests(unittest.TestCase):
                                     {"confirm": True}).status_code, 200)
         self.assertEqual(audit_count("report_export"), 1)
         self.assertEqual(audit_count("account_export"), 1)
+
+
+class Stage15Tests(unittest.TestCase):
+    """Invite-distribution stage 1.5: admin remote user management."""
+
+    def setUp(self):
+        HostedTests.setUp(self)
+        for helper in ("invite", "member", "report", "enable", "enqueue"):
+            setattr(self, helper, getattr(HostedTests, helper).__get__(self))
+
+    def account_id(self, visitor):
+        return visitor.get("/session").json()["account_id"]
+
+    def admin_state(self):
+        response = self.admin.get("/admin")
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def member_row(self, email):
+        return next(row for row in self.admin_state()["members"]
+                    if row["email"] == email)
+
+    def test_bulk_force_logout_keeps_trusted_and_owner_sessions(self):
+        alice, bob, carol = (self.member("alice"), self.member("bob"),
+                             self.member("carol"))
+        alice_id = self.account_id(alice)
+        self.assertEqual(self.admin.request(
+            "PUT", f"/admin/members/{alice_id}/trusted",
+            {"enabled": True, "reason_code": "owner_request"}).status_code, 204)
+        preview = self.admin.post("/admin/bulk/preview",
+                                  {"action": "force_logout"})
+        self.assertEqual(preview.status_code, 200, preview.text)
+        preview = preview.json()
+        self.assertEqual(preview["count"], 2)
+        self.assertEqual({row["email"] for row in preview["targets"]},
+                         {"bob@example.test", "carol@example.test"})
+        result = self.admin.post("/admin/bulk", {
+            "action": "force_logout", "confirm": True,
+            "reason_code": "suspected_sharing",
+            "expected_target_ids": [row["id"] for row in preview["targets"]]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["count"], 2)
+        # Trusted member and owner keep working sessions; the rest
+        # are cut but may sign in again (logout is not a block).
+        self.assertEqual(alice.get("/reports").status_code, 200)
+        self.assertEqual(self.admin.get("/admin").status_code, 200)
+        self.assertEqual(bob.get("/reports").status_code, 401)
+        self.assertEqual(carol.get("/reports").status_code, 401)
+        self.assertEqual(bob.post("/session", {}).status_code, 204)
+        self.assertEqual(bob.get("/reports").status_code, 200)
+
+    def test_bulk_recalculates_after_trusted_change_since_preview(self):
+        alice, bob = self.member("alice"), self.member("bob")
+        preview = self.admin.post("/admin/bulk/preview",
+                                  {"action": "block"}).json()
+        self.assertEqual({row["email"] for row in preview["targets"]},
+                         {"alice@example.test", "bob@example.test"})
+        # Protect alice after the preview; execution must recompute
+        # server-side and spare her despite the stale preview list.
+        self.assertEqual(self.admin.request(
+            "PUT", f"/admin/members/{self.account_id(alice)}/trusted",
+            {"enabled": True}).status_code, 204)
+        result = self.admin.post("/admin/bulk", {
+            "action": "block", "confirm": True,
+            "reason_code": "cost_control",
+            "expected_target_ids": [row["id"] for row in preview["targets"]]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual([row["email"] for row in result.json()["targets"]],
+                         ["bob@example.test"])
+        self.assertEqual(alice.get("/reports").status_code, 200)
+        self.assertEqual(bob.get("/reports").status_code, 401)
+        self.assertEqual(bob.post("/session", {}).status_code, 403)
+
+    def test_block_prevents_relogin_and_jobs_until_unblocked(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+        self.enable()
+        job = self.enqueue(alice, report).json()
+        alice_id = self.account_id(alice)
+        self.assertEqual(self.admin.post(
+            f"/admin/members/{alice_id}/block",
+            {"reason_code": "policy_violation"}).status_code, 204)
+        self.assertEqual(alice.get("/reports").status_code, 401)
+        # Re-login is refused, with or without a fresh-looking code,
+        # and no job can be created or dispatched.
+        self.assertEqual(alice.post("/session", {}).status_code, 403)
+        # The gate still answers for a blocked account, but only to
+        # offer the data-rights entry: no general sign-in.
+        profile = alice.get("/session").json()
+        self.assertEqual(profile["state"], "login")
+        self.assertTrue(profile["blocked"])
+        self.assertTrue(profile["account_exists"])
+        self.assertEqual(self.enqueue(alice, report).status_code, 401)
+        self.assertIsNone(self.queue.claim())
+        with self.store.transaction(read_only=True) as db:
+            self.assertEqual(db.scalar(select(JOBS.c.status).where(
+                JOBS.c.id == job["id"])), "cancelled")
+        row = self.member_row("alice@example.test")
+        self.assertTrue(row["blocked"])
+        self.assertFalse(row["active"])
+        # Unblocking restores sign-in and job creation.
+        self.assertEqual(self.admin.post(
+            f"/admin/members/{alice_id}/unblock", {}).status_code, 204)
+        self.assertEqual(alice.post("/session", {}).status_code, 204)
+        self.assertEqual(alice.get("/reports").status_code, 200)
+        self.assertEqual(self.enqueue(alice, report).status_code, 202)
+
+    def test_individual_force_logout_cancels_jobs_but_allows_relogin(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+        self.enable()
+        job = self.enqueue(alice, report).json()
+        self.assertEqual(self.admin.post(
+            f"/admin/members/{self.account_id(alice)}/force-logout",
+            {"reason_code": "security"}).status_code, 204)
+        self.assertEqual(alice.get("/reports").status_code, 401)
+        self.assertIsNone(self.queue.claim())
+        with self.store.transaction(read_only=True) as db:
+            self.assertEqual(db.scalar(select(JOBS.c.status).where(
+                JOBS.c.id == job["id"])), "cancelled")
+        self.assertEqual(alice.post("/session", {}).status_code, 204)
+        self.assertEqual(alice.get("/reports").status_code, 200)
+
+    def test_regular_user_cannot_call_admin_api_and_no_role_grant(self):
+        alice, bob = self.member("alice"), self.member("bob")
+        alice_id, bob_id = self.account_id(alice), self.account_id(bob)
+        calls = [
+            ("GET", "/admin", None),
+            ("POST", "/admin/invites", {"email": "x@example.test"}),
+            ("PUT", f"/admin/members/{bob_id}/trusted", {"enabled": True}),
+            ("POST", f"/admin/members/{bob_id}/force-logout", {}),
+            ("POST", f"/admin/members/{bob_id}/block", {}),
+            ("POST", f"/admin/members/{bob_id}/unblock", {}),
+            ("PUT", f"/admin/members/{bob_id}/quota", {"quota_day_jobs": 0}),
+            ("PUT", f"/admin/members/{bob_id}/deep", {"enabled": True}),
+            ("DELETE", f"/admin/members/{bob_id}", None),
+            ("POST", "/admin/bulk/preview", {"action": "block"}),
+            ("POST", "/admin/bulk", {"action": "block", "confirm": True}),
+            ("PUT", "/admin/global-caps", {"day_micro_usd": 0}),
+            ("PUT", "/admin/ai", {"enabled": False}),
+        ]
+        for method, path, body in calls:
+            response = alice.request(method, path, body)
+            self.assertEqual(response.status_code, 403, (method, path))
+        # No admin-grant endpoint exists for anyone, owner included.
+        for method, path in (("PUT", f"/admin/members/{alice_id}/role"),
+                             ("POST", f"/admin/members/{alice_id}/admin")):
+            self.assertIn(self.admin.request(
+                method, path, {"role": "admin"}).status_code, (404, 405))
+        self.assertEqual(self.member_row("alice@example.test")["role"],
+                         "member")
+        # The owner cannot be targeted by member actions either.
+        owner_id = self.admin_state()["admin_id"]
+        self.assertEqual(self.admin.post(
+            f"/admin/members/{owner_id}/block", {}).status_code, 404)
+        self.assertEqual(self.admin.post(
+            f"/admin/members/{owner_id}/force-logout", {}).status_code, 404)
+
+    def test_lineage_usage_quota_and_recent_signups_are_visible(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+        self.enable()
+        job = self.enqueue(alice, report).json()
+        claimed = self.queue.claim()
+        self.assertEqual(claimed[0], job["id"])
+        self.queue.begin_call(job["id"], claimed[1], 10, 5, 100)
+        self.queue.record_call(job["id"], claimed[1], 10, 5, 100)
+        self.queue.finish(job["id"], claimed[1], "completed",
+                          {"status": "completed"})
+        state = self.admin_state()
+        row = next(r for r in state["members"]
+                   if r["email"] == "alice@example.test")
+        self.assertIsNotNone(row["created_at"])
+        self.assertIsNotNone(row["last_login_at"])
+        self.assertEqual(row["invite"]["issued_by_email"],
+                         "owner@example.test")
+        self.assertIsNotNone(row["invite"]["issued_at"])
+        self.assertIsNotNone(row["invite"]["accepted_at"])
+        for period in ("today", "month", "total"):
+            usage = row["usage"][period]
+            self.assertEqual(usage["reports"], 1, period)
+            self.assertEqual(usage["jobs"], 1, period)
+            self.assertEqual(usage["tokens"], 15, period)
+            self.assertEqual(usage["spent_micro_usd"], 100, period)
+        self.assertEqual(row["quota"]["remaining"]["month_jobs"],
+                         row["quota"]["effective"]["month_jobs"] - 1)
+        invite = next(r for r in state["invites"]
+                      if r["email"] == "alice@example.test")
+        self.assertEqual(invite["accepted_email"], "alice@example.test")
+        self.assertEqual(invite["issued_by_email"], "owner@example.test")
+        self.assertEqual(state["recent_members"][0]["email"],
+                         "alice@example.test")
+        self.assertIn("global_caps", state)
+        self.assertEqual(state["global_caps"]["day"]["level"], 0)
+
+    def test_per_account_quota_and_global_cap_stop_new_ai_work(self):
+        alice, bob = self.member("alice"), self.member("bob")
+        report_a, report_b = self.report(alice), self.report(bob)
+        self.enable()
+        alice_id = self.account_id(alice)
+        # Zero job quota: enqueue is refused immediately.
+        self.assertEqual(self.admin.request(
+            "PUT", f"/admin/members/{alice_id}/quota",
+            {"quota_day_jobs": 0, "reason_code": "cost_control"}
+        ).status_code, 204)
+        refused = self.enqueue(alice, report_a)
+        self.assertEqual(refused.status_code, 429)
+        self.assertEqual(refused.json()["error"], "quota_exhausted")
+        # Token quota below one summary ceiling also refuses.
+        self.assertEqual(self.admin.request(
+            "PUT", f"/admin/members/{alice_id}/quota",
+            {"quota_month_tokens": 100}).status_code, 204)
+        self.assertEqual(self.enqueue(alice, report_a).status_code, 429)
+        # Reset restores the settings defaults.
+        self.assertEqual(self.admin.request(
+            "PUT", f"/admin/members/{alice_id}/quota", {}).status_code, 204)
+        self.assertEqual(self.enqueue(alice, report_a).status_code, 202)
+        # Global cap of 0 stops everyone, and the badge level is 100.
+        self.assertEqual(self.admin.request(
+            "PUT", "/admin/global-caps",
+            {"day_micro_usd": 0, "month_micro_usd": None,
+             "reason_code": "cost_control"}).status_code, 204)
+        self.assertEqual(self.enqueue(bob, report_b).status_code, 429)
+        caps = self.admin_state()["global_caps"]
+        self.assertEqual(caps["day"]["cap_micro_usd"], 0)
+        self.assertEqual(caps["day"]["level"], 100)
+        self.assertTrue(caps["day"]["badge"])
+        # 50/80 thresholds surface from ledger usage vs the cap.
+        self.assertEqual(self.admin.request(
+            "PUT", "/admin/global-caps",
+            {"day_micro_usd": 4_000, "month_micro_usd": None}
+        ).status_code, 204)
+        claimed = self.queue.claim()
+        self.assertIsNotNone(claimed)  # holds 2_000 of the 4_000 cap
+        caps = self.admin_state()["global_caps"]
+        self.assertEqual(caps["day"]["used_micro_usd"], 2_000)
+        self.assertEqual(caps["day"]["level"], 50)
+        self.assertEqual(self.admin.request(
+            "PUT", "/admin/global-caps",
+            {"day_micro_usd": 2_500, "month_micro_usd": None}
+        ).status_code, 204)
+        self.assertEqual(self.admin_state()["global_caps"]["day"]["level"], 80)
+
+    def test_admin_actions_are_audited_with_reason_codes_only(self):
+        alice, bob = self.member("alice"), self.member("bob")
+        alice_id, bob_id = self.account_id(alice), self.account_id(bob)
+        self.admin.request("PUT", f"/admin/members/{alice_id}/trusted",
+                           {"enabled": True, "reason_code": "owner_request"})
+        self.admin.request("PUT", f"/admin/members/{bob_id}/quota",
+                           {"quota_day_jobs": 1,
+                            "reason_code": "cost_control"})
+        self.admin.request("PUT", "/admin/global-caps",
+                           {"day_micro_usd": 123_456,
+                            "reason_code": "cost_control"})
+        self.admin.post("/admin/bulk", {"action": "force_logout",
+                                        "confirm": True,
+                                        "reason_code": "security"})
+        self.admin.post(f"/admin/members/{bob_id}/block",
+                        {"reason_code": "suspected_sharing"})
+        self.admin.post(f"/admin/members/{bob_id}/unblock", {})
+        audit = self.admin_state()["audit"]
+        events = {(row["event"], row["detail"]) for row in audit}
+        for expected in (("member_trusted", "trusted:owner_request"),
+                         ("member_quota_changed", "set:cost_control"),
+                         ("global_cap_changed", "set:cost_control"),
+                         ("bulk_action", "force_logout:security"),
+                         ("member_force_logout", "bulk_logout:security"),
+                         ("member_blocked", "blocked:suspected_sharing"),
+                         ("member_unblocked", "unblocked:unspecified")):
+            self.assertIn(expected, events)
+        blob = str(audit)
+        for private in ("FAMALPHA", "alice@example.test", "bob@example.test"):
+            self.assertNotIn(private, blob)
+        # Free-text reasons are rejected at the API boundary.
+        refused = self.admin.post(f"/admin/members/{bob_id}/block",
+                                  {"reason_code": "FAMALPHA memo"})
+        self.assertEqual(refused.status_code, 422)
+
+    def test_migration_3_backfills_legacy_rows_idempotently(self):
+        alice = self.member("alice")
+        alice_id = self.account_id(alice)
+        from hosted.store import ACCOUNTS
+        with self.store.engine.begin() as db:
+            # Simulate a pre-1.5 revoked member and unknown fields.
+            db.execute(update(ACCOUNTS).where(ACCOUNTS.c.id == alice_id)
+                       .values(active=False, blocked=False,
+                               created_at=None))
+            db.execute(update(INVITES).values(issued_at=None))
+            db.execute(delete(SCHEMA_MIGRATIONS).where(
+                SCHEMA_MIGRATIONS.c.version == 3))
+        self.store.initialize()
+        self.store.initialize()  # idempotent
+        row = self.member_row("alice@example.test")
+        self.assertTrue(row["blocked"])
+        self.assertIsNotNone(row["created_at"])  # from consent time
+        self.assertIsNotNone(row["invite"]["issued_at"])
+        with self.store.transaction(read_only=True) as db:
+            versions = sorted(db.execute(
+                select(SCHEMA_MIGRATIONS.c.version)).scalars())
+        self.assertEqual(versions, [1, 2, 3])
+
+
+    def test_admin_lineage_survives_over_200_invites(self):
+        invitation = self.invite("alice")
+        alice = Visitor(self.app, "alice")
+        self.assertEqual(alice.post("/session", {
+            "code": invitation["code"],
+            "consent_version": TERMS_VERSION}).status_code, 204)
+        # 204 newer pending invites push alice's accepted invite out
+        # of the 200-row display list (205 invites in total).
+        with self.store.transaction() as db:
+            for index in range(204):
+                db.execute(insert(INVITES).values(
+                    id=str(uuid4()),
+                    token_digest=digest(f"synthetic-pending-{index}"),
+                    email=f"pending{index}@example.test",
+                    expires_at=epoch() + 3600, revoked=False,
+                    accepted_by=None, issued_by=None,
+                    issued_at=epoch() + 1000 + index, accepted_at=None))
+        state = self.admin_state()
+        self.assertEqual(len(state["invites"]), 200)
+        self.assertNotIn(invitation["id"],
+                         [row["id"] for row in state["invites"]])
+        row = next(r for r in state["members"]
+                   if r["email"] == "alice@example.test")
+        # Lineage is not truncated with the display list...
+        self.assertEqual(row["invite"]["id"], invitation["id"])
+        self.assertEqual(row["invite"]["issued_by_email"],
+                         "owner@example.test")
+        # ...so the lineage action keyed by that invite still works.
+        action = self.admin.post(
+            f"/admin/invites/{row['invite']['id']}/lineage-action",
+            {"action": "force_logout", "confirm": True,
+             "reason_code": "security"})
+        self.assertEqual(action.status_code, 200, action.text)
+        self.assertEqual(alice.get("/reports").status_code, 401)
+
+    def test_blocked_account_data_rights_only(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+        self.enable()
+        self.enqueue(alice, report)
+        alice_id = self.account_id(alice)
+        # Blocked and owing re-consent at once: the stage-1 consent
+        # exemption and the block must compose, not cancel out.
+        with self.store.transaction() as db:
+            db.execute(update(CONSENTS).where(
+                CONSENTS.c.account_id == alice_id
+            ).values(terms_version="previous-version"))
+        self.assertEqual(self.admin.post(
+            f"/admin/members/{alice_id}/block",
+            {"reason_code": "policy_violation"}).status_code, 204)
+        profile = alice.get("/session").json()
+        self.assertEqual(profile["state"], "login")
+        self.assertTrue(profile["blocked"])
+        self.assertTrue(profile["account_exists"])
+        self.assertTrue(profile["consent_required"])
+        # General re-login stays blocked, consent or not.
+        self.assertEqual(alice.post("/session", {}).status_code, 403)
+        self.assertEqual(alice.post("/session", {
+            "consent_version": TERMS_VERSION}).status_code, 403)
+        # The data-rights-only session opens export/delete/logout.
+        self.assertEqual(alice.post(
+            "/session", {"data_rights": True}).status_code, 204)
+        profile = alice.get("/session").json()
+        self.assertEqual(profile["state"], "data_rights")
+        self.assertEqual(profile["account_id"], alice_id)
+        for path in ("/reports", "/portfolio", "/jobs", "/admin"):
+            self.assertEqual(alice.get(path).status_code, 401, path)
+        # Not even consent recording: that would be a way back in.
+        self.assertEqual(alice.post(
+            "/consent", {"version": TERMS_VERSION}).status_code, 401)
+        self.assertEqual(self.enqueue(alice, report).status_code, 401)
+        self.assertIsNone(self.queue.claim())
+        exported = alice.post("/account/export", {"confirm": True})
+        self.assertEqual(exported.status_code, 200)
+        self.assertEqual([row["id"] for row in exported.json()["reports"]],
+                         [report["id"]])
+        self.assertEqual(alice.request("DELETE", "/session").status_code, 204)
+        self.assertEqual(alice.get("/session").json()["state"], "login")
+        # Deletion is reachable the same way, without unblocking.
+        self.assertEqual(alice.post(
+            "/session", {"data_rights": True}).status_code, 204)
+        self.assertEqual(alice.request("DELETE", "/account").status_code, 204)
+        profile = alice.get("/session").json()
+        self.assertEqual(profile["state"], "invitation")
+        self.assertFalse(profile["account_exists"])
+        self.assertFalse(profile["blocked"])
+        self.assertEqual(alice.post(
+            "/session", {"data_rights": True}).status_code, 403)
+
+    def test_enqueue_reserves_queued_quota_and_global_cap(self):
+        alice, bob, carol = (self.member("alice"), self.member("bob"),
+                             self.member("carol"))
+        report_a, report_b, report_c = (self.report(alice), self.report(bob),
+                                        self.report(carol))
+        self.enable(alice)
+        alice_id, carol_id = self.account_id(alice), self.account_id(carol)
+        # Account job quota: the queued job reserves the only slot,
+        # so a second enqueue is refused before any usage exists.
+        self.assertEqual(self.admin.request(
+            "PUT", f"/admin/members/{alice_id}/quota",
+            {"quota_day_jobs": 1}).status_code, 204)
+        job_a = self.enqueue(alice, report_a)
+        self.assertEqual(job_a.status_code, 202, job_a.text)
+        refused = self.enqueue(alice, report_a, "deep")
+        self.assertEqual(refused.status_code, 429)
+        self.assertEqual(refused.json()["error"], "quota_exhausted")
+        # Cancelling the queued job frees the reservation.
+        self.assertEqual(alice.request(
+            "DELETE", f"/jobs/{job_a.json()['id']}").status_code, 204)
+        job_a = self.enqueue(alice, report_a)
+        self.assertEqual(job_a.status_code, 202, job_a.text)
+        self.assertEqual(alice.request(
+            "DELETE", f"/jobs/{job_a.json()['id']}").status_code, 204)
+        # Global cap: bob's queued summary reserves the whole day
+        # cap, so carol is refused at enqueue, not only at claim.
+        self.assertEqual(self.admin.request(
+            "PUT", "/admin/global-caps",
+            {"day_micro_usd": 2_000, "month_micro_usd": None}).status_code, 204)
+        job_b = self.enqueue(bob, report_b)
+        self.assertEqual(job_b.status_code, 202, job_b.text)
+        self.assertEqual(self.enqueue(carol, report_c).status_code, 429)
+        # Claim re-check still passes for the reserved job, and the
+        # running hold keeps refusing carol.
+        claimed = self.queue.claim()
+        self.assertEqual(claimed[0], job_b.json()["id"])
+        self.assertEqual(self.enqueue(carol, report_c).status_code, 429)
+        self.queue.finish(job_b.json()["id"], claimed[1], "completed",
+                          {"status": "completed"})
+        self.assertEqual(self.admin.request(
+            "PUT", "/admin/global-caps", {}).status_code, 204)
+        # Account token quota: one summary ceiling exactly, reserved
+        # by the queued job against a second report's summary.
+        self.assertEqual(self.admin.request(
+            "PUT", f"/admin/members/{carol_id}/quota",
+            {"quota_day_tokens": 2_560}).status_code, 204)
+        self.assertEqual(self.enqueue(carol, report_c).status_code, 202)
+        saved = carol.request("PUT", "/portfolio", {
+            "expected_revision": report_c["revision"],
+            "data": {**SYNTH, "positions": [SYNTH["positions"][0]]}})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        report_c2 = carol.post("/reports", {"revision": saved.json()["revision"]})
+        self.assertEqual(report_c2.status_code, 201, report_c2.text)
+        self.assertEqual(
+            self.enqueue(carol, report_c2.json()).status_code, 429)
