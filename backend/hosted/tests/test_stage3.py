@@ -446,9 +446,9 @@ class PriceTests(Stage3Case):
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
             calls.append(url)
-            if (urlparse(url).hostname or "").endswith("yahoo.com"):
+            if (urlparse(url).hostname or "") in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
                 raise NetworkError(403)
-            if (urlparse(url).hostname or "").endswith("naver.com"):
+            if (urlparse(url).hostname or "") in ("m.stock.naver.com", "api.stock.naver.com"):
                 rows = []
                 day = last_completed_session("America/New_York")
                 while len(rows) < 80:
@@ -498,7 +498,7 @@ class PriceTests(Stage3Case):
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
             calls.append(url)
-            if (urlparse(url).hostname or "").endswith("yahoo.com"):
+            if (urlparse(url).hostname or "") in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
                 raise NetworkError(403)
             rows = []
             day = last_completed_session("America/New_York")
@@ -838,7 +838,7 @@ class DeepIntegrationTests(Stage3Case):
 
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
-            if (urlparse(url).hostname or "").endswith("yahoo.com"):
+            if (urlparse(url).hostname or "") in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
                 calls.append(url)
                 return yahoo_payload()
             return sec(url, headers=headers, attempts=attempts,
@@ -1150,7 +1150,7 @@ class Stage3FixTests(Stage3Case):
                     "CORPCODE.xml",
                     "<result><list><corp_code>00000001</corp_code>"
                     "<stock_code>005930</stock_code></list></result>")
-            if (urlparse(url).hostname or "").endswith(("yahoo.com", "naver.com")):
+            if (urlparse(url).hostname or "") in ("query1.finance.yahoo.com", "query2.finance.yahoo.com", "m.stock.naver.com", "api.stock.naver.com"):
                 raise NetworkError(403)
             raise NetworkError(0, category="timeout")
 
