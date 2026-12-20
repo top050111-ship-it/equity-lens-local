@@ -416,7 +416,11 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
             return result
         except HTTPError as exc:
             retry_after = _retry_after_seconds(exc.headers)
-            if exc.code == 429:
+            if exc.code == 429 or (exc.code == 403 and retry_after is not None):
+                # A 403 carrying Retry-After is the provider asking
+                # for a rest (e.g. SEC/DART throttling): record it in
+                # the gate like a 429, or the next caller re-hits the
+                # provider inside the window it asked for.
                 provider_gate.note_rate_limited(provider, retry_after)
             elif exc.code in (500, 502, 503, 504) and retry_after is not None:
                 # A 5xx carrying any Retry-After — long or short —

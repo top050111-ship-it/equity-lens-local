@@ -199,7 +199,14 @@ def review_draft(model,draft,payload):
     report=Report(summary='',findings=[f for _,f in pairs],conflicts=[],watchlist=[],limitations=[])
     checked,audit=review_report(model,'portfolio',report,payload)
     signatures={(f.subject,f.claim) for f in checked.findings}
-    kept=[i.model_dump() for i,f in pairs if (f.subject,f.claim) in signatures]
+    kept=[];seen_signatures=set()
+    for i,f in pairs:
+        signature=(f.subject,f.claim)
+        # Duplicate insights share one signature; adopt the first
+        # reviewed copy only, never both.
+        if signature in signatures and signature not in seen_signatures:
+            seen_signatures.add(signature)
+            kept.append(i.model_dump())
     return kept,numeric_audit+audit,checked
 
 

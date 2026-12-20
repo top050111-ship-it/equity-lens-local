@@ -650,6 +650,12 @@ class Queue:
             connection.execute(delete(SESSIONS).where(SESSIONS.c.expires_at <= now))
             connection.execute(delete(INVITES).where(INVITES.c.expires_at < now - 7 * 86400,
                                                      INVITES.c.accepted_by.is_(None)))
-            connection.execute(delete(JOBS).where(JOBS.c.finished_at < now - 90 * 86400))
+            # A job with an uncertain usage charge is never deleted
+            # by cleanup: reconcile_unknown needs the job row, and
+            # the uncertain ledger row itself is kept below.
+            connection.execute(delete(JOBS).where(
+                JOBS.c.finished_at < now - 90 * 86400,
+                ~JOBS.c.id.in_(select(USAGE.c.job_id).where(
+                    USAGE.c.uncertain))))
             cutoff, _ = periods(now - 400 * 86400)
             connection.execute(delete(USAGE).where(USAGE.c.day < cutoff, ~USAGE.c.uncertain))

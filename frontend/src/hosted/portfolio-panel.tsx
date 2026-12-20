@@ -80,7 +80,13 @@ export function PortfolioPanel({saved, draft, setDraft, dirty, preview, setPrevi
         {preview.portfolio.positions.map(row => <tr key={row.symbol}><td>{row.symbol}</td><td>{row.market}</td><td>{row.currency}</td>
           <td>{preview.portfolio.basis === "priced" ? `${row.quantity} × ${row.price}` : (row.value_krw ?? row.weight_pct)}</td></tr>)}
       </tbody></table></div>
-      <div className="actions"><button type="button" onClick={() => {setDraft(preview.portfolio); setPreview(null);}}>미리보기 적용</button>
+      <div className="actions"><button type="button" onClick={() => {
+        // Applying replaces the whole draft; unsaved edits would be
+        // lost silently, so confirm first when dirty.
+        if (dirty && !window.confirm(
+          "저장되지 않은 편집 내용이 있습니다. 미리보기를 적용하면 현재 편집 내용이 파일 내용으로 교체됩니다. 계속할까요?")) return;
+        setDraft(preview.portfolio); setPreview(null);
+      }}>미리보기 적용</button>
         <button type="button" className="secondary" onClick={() => setPreview(null)}>취소</button></div>
       <p className="muted">편집 화면에서 저장을 눌러야 보유 내역이 바뀝니다.</p>
     </section>}

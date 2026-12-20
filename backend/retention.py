@@ -292,14 +292,17 @@ def strip_diagnostics(report):
     """Copy of a report without unverified diagnostic material.
 
     Removes every ``diagnostics`` block (model-call logs, runtime
-    fingerprint) and every ``diagnostic_draft`` (unverified model
-    output) at any depth, not only at the top level. Verified findings,
+    fingerprint), every ``diagnostic_draft`` / ``unverified_output``
+    (unverified model output) and every ``model_calls`` log (e.g.
+    ``research_v2.model_calls``) at any depth, not only at the top
+    level. Verified findings,
     sources and partial/complete labelling are untouched.
     """
     def clean(value):
         if isinstance(value, dict):
             return {key: clean(item) for key, item in value.items()
-                    if key not in ('diagnostic_draft', 'diagnostics')}
+                    if key not in ('diagnostic_draft', 'diagnostics',
+                                   'model_calls', 'unverified_output')}
         if isinstance(value, list):
             return [clean(item) for item in value]
         return value

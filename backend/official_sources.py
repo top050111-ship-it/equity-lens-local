@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 import hashlib
 from html.parser import HTMLParser
 import io
@@ -652,7 +653,9 @@ class DART:
         return result.pop()
 
     def listing(self, corp, regular=False):
-        today = datetime.now(timezone.utc).date()
+        # DART dates are Korean filing dates: the end date is today
+        # in Asia/Seoul, not UTC (which lags a day each KST morning).
+        today = datetime.now(ZoneInfo('Asia/Seoul')).date()
         params = {
             "corp_code": corp,
             "bgn_de": (today - timedelta(days=800 if regular else 120)).strftime("%Y%m%d"),

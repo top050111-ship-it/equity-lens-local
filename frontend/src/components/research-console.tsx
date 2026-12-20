@@ -221,6 +221,7 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
    </section>
   </div>
   <div className="research-grid"><section className="panel report-panel" id="report-panel"><div className="panel-heading"><div><h2>리서치 보고서</h2><p>{r?formattedAt(r.created_at):"첫 번째 분석을 기다리고 있습니다"}</p></div><Button variant="outline" size="sm" disabled={!r} onClick={saveReport}><Download size={15}/>저장</Button></div>
+   {r&&<p className="px-4 pt-3 text-xs leading-5 text-slate-500">이 보고서는 정보 제공과 개인 리서치 기록을 위한 것이며, 투자 자문이나 특정 종목의 매수·매도 추천이 아닙니다.</p>}
    {r&&<div className="px-4 pt-4"><SectionDiagnosticsPanel report={r}/></div>}
    <Tabs value={role} onValueChange={v=>setRole(v as Role)}><TabsList variant="line" className="report-tabs">{agentRoles.map(key=><TabsTrigger key={key} value={key}>{labels[key].number} {labels[key].tab}</TabsTrigger>)}</TabsList>{researchRoles.map(key=><TabsContent key={key} value={key} className="report-content">{r?<><div className="summary-box"><span className="micro-label">{r[key].status==="failed"?"ANALYSIS UNAVAILABLE":"RESEARCH BRIEF"}{demo&&" · DEMO"}</span><p className="whitespace-pre-line">{r[key].report.summary}</p></div>
     {key==="synthesis"&&r.portfolio_scenarios&&<PortfolioScenariosSection data={r.portfolio_scenarios}/>}

@@ -341,6 +341,33 @@ def report(raw):
             symbol: {k: entry[k] for k in _ph_fields if k in entry}
             for symbol, entry in list(raw['price_history_status'].items())[:100]
             if isinstance(entry, dict)}
+    # A stored complete=True must not survive contradictory section,
+    # missing-item or technical state (older or hand-edited reports):
+    # normalise to partial instead of passing the contradiction on.
+    # Coverage-topic gaps alone stay a checklist, as in
+    # research_runtime.record_section_status.
+    def _sections_incomplete(sections):
+        return isinstance(sections, dict) and any(
+            isinstance(entry, dict) and entry.get('status') not in (None, 'completed')
+            for entry in sections.values())
+    def _missing_incomplete(items):
+        return isinstance(items, list) and any(
+            (isinstance(item, str) and bool(item))
+            or (isinstance(item, dict) and item.get('section') != 'coverage'
+                and bool(item.get('reason')))
+            for item in items)
+    deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else {}
+    if (result.get('preliminary') or result.get('partial_reasons')
+            or _sections_incomplete(result.get('section_status'))
+            or _sections_incomplete(deep.get('section_status'))
+            or _missing_incomplete(raw.get('missing_items'))
+            or _missing_incomplete(deep.get('missing_items'))
+            or any(result[key].get('section_status') not in (None, 'completed')
+                   for key in ('portfolio', 'macro', 'synthesis'))
+            or any(isinstance(entry, dict)
+                   and entry.get('status') not in (None, 'completed')
+                   for entry in result.get('technical_analysis', []))):
+        result['complete'] = False
     return result
 
 

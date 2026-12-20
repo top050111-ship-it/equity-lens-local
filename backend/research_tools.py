@@ -95,6 +95,21 @@ def replay_report(previous, snapshot, symbols=None, model=None):
         result['diagnostics']['budget'] = guard.status()
         result['budget'] = result['diagnostics']['budget']
     record_section_status(result)
+    if selected != all_symbols or prior_subset:
+        # A subset replay is never a complete full-portfolio result,
+        # even when every replayed section completed.
+        reason = '일부 종목만 재분석했습니다. 전체 포트폴리오의 완료 결과가 아닙니다.'
+        result['complete'] = False
+        result['report_status'] = 'partial'
+        if reason not in result.get('partial_reasons', []):
+            result.setdefault('partial_reasons', []).append(reason)
+        item = {'section': 'replay', 'reason': reason}
+        if item not in result.get('missing_items', []):
+            result.setdefault('missing_items', []).append(item)
+        diagnostics = result.setdefault('diagnostics', {})
+        diagnostics['missing_items'] = result['missing_items']
+        if isinstance(result.get('research_v2'), dict):
+            result['research_v2']['missing_items'] = result['missing_items']
     if isinstance(getattr(active_model,'telemetry',None),list):del active_model.telemetry[:first_call]
     result['warnings'] = list(dict.fromkeys(result.get('warnings', []) + notes))
     result['research_v2']['replay'] = {'source_created_at':previous.get('created_at'),'symbols':sorted(selected),

@@ -218,7 +218,9 @@ def _yahoo_fetch(symbol, news_count=8, *, news_only=False, emit=None):
             price, at = info.get('regularMarketPrice'), news_time(info.get('regularMarketTime'))
             if price is None or decimal(price)<=0 or not info.get('currency') or not at:
                 raise ValueError('no valid chart quote')
-            details = {'regularMarketPrice': price, 'regularMarketPreviousClose': info.get('chartPreviousClose'),
+            # chartPreviousClose is the close before the chart window,
+            # not the previous session's close: keep its own name.
+            details = {'regularMarketPrice': price, 'chartPreviousClose': info.get('chartPreviousClose'),
                        'regularMarketVolume': info.get('regularMarketVolume'), 'currency': info['currency']}
             results.append(evidence('Yahoo Finance', f'{symbol} 시세',
                 'https://finance.yahoo.com/quote/' + quote(symbol, safe='') + '/',
