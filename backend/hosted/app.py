@@ -16,19 +16,27 @@ from pydantic import Field
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
-from .identity import Identity, digest, verify_assertion
+from .identity import Identity, digest, verify_any
+from .observability import AlertDispatcher, evaluate_alerts, log_event
 from .jobs import Queue, periods, show_job, usage_in
 from .market import market_for
 from .portfolio import Portfolio, StrictModel, basic_report, render_report
 from .settings import DEEP_SYMBOLS, POLICIES, SESSION_TTL, Settings, email_address
-from .store import (ACCOUNTS, AUDIT_LOG, CONTROL, INVITES, JOBS, PORTFOLIOS, REPORTS,
-                    USAGE, AttemptLimiter, Rejected, SlidingWindowLimiter, Store,
-                    epoch, new_id)
-from .terms import BACKUP_RETENTION_DAYS, TERMS_VERSION, terms_payload
+from .store import (ACCOUNTS, AUDIT_LOG, BYOK_KEYS, CONTROL, INVITES, JOBS,
+                    PORTFOLIOS, REPORTS, SESSIONS, USAGE, AttemptLimiter,
+                    Rejected, SlidingWindowLimiter, Store, epoch, new_id)
+from .terms import (BACKUP_RETENTION_DAYS, consent_version,
+                    terms_payload)
 
 PREFIX = "/api/hosted"
 MAX_BODY = 65_536
 MAX_REPORTS = 100
+# Import ceiling for an account-export file, mirrored in
+# frontend/src/hosted/portfolio-input.ts (ACCOUNT_EXPORT_MAX_BYTES).
+# A full export past this size cannot be re-imported, so the export
+# says so (export_meta + response headers) and the portfolio-only
+# restore file below stays importable at any report count.
+ACCOUNT_EXPORT_IMPORT_LIMIT_BYTES = 12_000_000
 
 
 class LimitedBody:
@@ -98,6 +106,20 @@ class StartJob(StrictModel):
     kind: Literal["summary", "deep"]
     report_id: UUID
     intent: UUID
+    # Stage 4 BYOK: "byok" funds the job with the owner's own key
+    # and ledger bucket. Default stays operator-funded.
+    funding: Literal["operator", "byok"] = "operator"
+
+
+class ByokInput(StrictModel):
+    # Provider API key, write-only: accepted over the authenticated
+    # session, encrypted at rest, never returned by any endpoint.
+    api_key: str = Field(min_length=20, max_length=512,
+                         pattern=r"^[A-Za-z0-9_\-\.]+$")
+
+
+class RevokeOthers(StrictModel):
+    confirm: Literal[True]
 
 
 class Toggle(StrictModel):
@@ -157,10 +179,70 @@ def public_report(row):
     return {key: row[key] for key in ("id", "revision", "created_at", "snapshot", "basic", "summary", "deep")}
 
 
-def attachment(filename, value, media_type="application/json"):
+def device_label(user_agent: str | None) -> str:
+    """Coarse browser/OS family for the session list.
+
+    Only the family names are stored, never the raw User-Agent
+    string (a fingerprinting vector the owner does not need).
+    """
+    agent = (user_agent or "")[:512]
+    browser = ("Edge" if "Edg/" in agent else "Chrome" if "Chrome/" in agent
+               else "Firefox" if "Firefox/" in agent
+               else "Safari" if "Safari/" in agent else "브라우저")
+    system = ("iPhone" if "iPhone" in agent else "iPad" if "iPad" in agent
+              else "Android" if "Android" in agent
+              else "macOS" if "Mac OS" in agent or "Macintosh" in agent
+              else "Windows" if "Windows" in agent
+              else "Linux" if "Linux" in agent else "기기")
+    return f"{browser} · {system}"
+
+
+def attachment(filename, value, media_type="application/json", headers=None):
     content = json.dumps(value, ensure_ascii=False, allow_nan=False) if media_type == "application/json" else value
     return Response(content, media_type=media_type,
-                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                             **(headers or {})})
+
+
+def _export_payload(payload):
+    """Stamp size/restorability honestly; return (payload, headers).
+
+    The full export is never truncated -- it is the owner's data
+    copy. But past the import ceiling it cannot be re-imported, so
+    that fact travels inside the file (export_meta) and in response
+    headers the UI can warn from, instead of being discovered at
+    restore time. The portfolio-only restore file is the round-trip
+    guarantee at any report count.
+    """
+    payload["export_meta"] = {
+        "bytes": 0,
+        "import_limit_bytes": ACCOUNT_EXPORT_IMPORT_LIMIT_BYTES,
+        "restorable": True,
+        "warning": None,
+    }
+    size = len(json.dumps(payload, ensure_ascii=False,
+                          allow_nan=False).encode("utf-8"))
+    # Writing the real byte count can change the digit length; one
+    # more pass settles it (the count is then exact or off by the
+    # digit-width difference, never understated past the limit check
+    # below, which uses the final serialization).
+    payload["export_meta"]["bytes"] = size
+    size = len(json.dumps(payload, ensure_ascii=False,
+                          allow_nan=False).encode("utf-8"))
+    payload["export_meta"]["bytes"] = size
+    restorable = size <= ACCOUNT_EXPORT_IMPORT_LIMIT_BYTES
+    payload["export_meta"]["restorable"] = restorable
+    if not restorable:
+        payload["export_meta"]["warning"] = (
+            "이 파일은 가져오기 상한(12MB)을 넘어 그대로 다시 가져올 수 "
+            "없습니다. 포트폴리오 복원에는 '포트폴리오 복원 파일'을 "
+            "따로 내려받으세요. 보고서 원본은 이 파일에 그대로 들어 "
+            "있습니다.")
+        size = len(json.dumps(payload, ensure_ascii=False,
+                              allow_nan=False).encode("utf-8"))
+        payload["export_meta"]["bytes"] = size
+    return payload, {"X-Export-Bytes": str(size),
+                     "X-Export-Restorable": "true" if restorable else "false"}
 
 
 # Export / basic-report caps (per hour): account key first, IP-hash key
@@ -172,13 +254,47 @@ RATE_WINDOW = 3600
 
 def create_app(settings: Settings | None = None, store: Store | None = None,
                attempt_limiter: AttemptLimiter | None = None,
-               rate_limiter: SlidingWindowLimiter | None = None):
-    config = settings or Settings.from_env()
+               rate_limiter: SlidingWindowLimiter | None = None,
+               oidc_fetcher=None, alert_transport=None):
+    config = settings or (store.settings if store is not None
+                          else Settings.from_env())
+    # Directly constructed Settings must not bypass the stage 3/4
+    # gate consistency checks that from_env enforces.
+    config.validate_gates()
+    if store is not None and store.settings != config:
+        # One Settings object governs a process. A store built
+        # from different settings would silently diverge: terms
+        # and gates read config while writes encrypt (or not)
+        # under the store's keyring, quotas and admin emails.
+        # Redeploying with new settings means a new Store over
+        # the same database, never a mismatched pair. (Directly
+        # constructed production+mock etc. stays a from_env-only
+        # exclusion, as validate_gates documents.)
+        raise ValueError("store settings do not match app settings")
     storage = store or Store(config)
+    if config.encryption_configured:
+        try:
+            with storage.transaction(read_only=True) as db:
+                inventory = storage.encryption_inventory(db)
+        except Exception:
+            inventory = {}  # schema not ready yet; terms/admin
+            # still surface the transition once it is.
+        if inventory.get("plaintext"):
+            log_event("encryption_plaintext_remaining", "warning",
+                      count=inventory["plaintext"])
+        undecryptable = (inventory.get("invalid", 0)
+                         + inventory.get("unknown_key", 0))
+        if undecryptable:
+            log_event("encryption_invalid_rows", "error",
+                      count=undecryptable)
     limiter = attempt_limiter or AttemptLimiter(config.attempt_delay_cap_seconds)
     rate = rate_limiter or SlidingWindowLimiter()
     queue = Queue(storage, config)
     market = market_for(config, storage)
+    # Alert dispatch is off unless a webhook is configured; the
+    # transport is injectable so tests never leave the process.
+    alerts = AlertDispatcher(config.alert_webhook_url,
+                             transport=alert_transport)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LimitedBody)
     app.state.storage = storage
@@ -187,13 +303,22 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     @app.middleware("http")
     async def boundary(request, call_next):
         origin = request.headers.get("origin")
-        if request.method not in {"GET", "HEAD", "OPTIONS"} and origin and origin != config.issuer:
+        allowed_origins = {config.issuer}
+        if config.oidc_configured and config.oidc_origin:
+            allowed_origins.add(config.oidc_origin)
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and origin and origin not in allowed_origins:
             response = JSONResponse({"error": "origin_denied"}, 403)
         else:
             try:
                 response = await call_next(request)
             except SQLAlchemyError:
                 response = JSONResponse({"error": "service_unavailable"}, 503)
+        if response.status_code >= 500:
+            # Structured, allowlisted fields only (no path ids,
+            # emails or bodies): see hosted.observability.
+            log_event("http_error", "error",
+                      http_status=response.status_code,
+                      reason=request.method)
         response.headers.update({"Cache-Control": "no-store, private", "Referrer-Policy": "no-referrer",
                                  "X-Content-Type-Options": "nosniff"})
         return response
@@ -218,7 +343,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         try:
             if request.url.query:
                 raise ValueError("query strings are not supported")
-            return verify_assertion(request.headers.get("authorization"), request.method, request.url.path, config)
+            return verify_any(request.headers.get("authorization"),
+                              request.method, request.url.path, config,
+                              oidc_fetcher=oidc_fetcher)
         except (jwt.InvalidTokenError, ValueError, TypeError, AttributeError):
             raise Rejected(401, "sign_in_required") from None
 
@@ -251,25 +378,41 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
 
     @app.get(PREFIX + "/terms")
     def terms(principal: Identity = Depends(identity)):
-        return terms_payload()
+        # Any platform identity may read the terms (invitees must
+        # consent before joining), so the payload carries the
+        # state wording and its consent token but no global
+        # plaintext-row count -- that is admin inventory detail.
+        if config.encryption_configured:
+            with storage.transaction(read_only=True) as db:
+                state = storage.encryption_state(db)
+        else:
+            state = "off"
+        return terms_payload(config.encryption_configured, state=state)
 
     @app.post(PREFIX + "/consent", status_code=204)
     def consent(body: ConsentInput, request: Request, principal: Identity = Depends(identity)):
-        if body.version != TERMS_VERSION:
-            raise Rejected(403, "consent_required")
         with storage.transaction() as db:
             member = owner(db, request, principal, consent_exempt=True)
+            if body.version != consent_version(
+                    storage.encryption_state(db)):
+                raise Rejected(403, "consent_required")
             storage.record_consent(db, member["id"])
 
     @app.get(PREFIX + "/session")
     def profile(request: Request, principal: Identity = Depends(identity)):
         with storage.transaction(read_only=True) as db:
+            # terms_version is the current encryption state's
+            # consent token: after a state flip an existing
+            # account lands on the consent screen (or the login
+            # gate's consent_required) instead of authenticated.
+            enc_state = storage.encryption_state(db)
+            token = consent_version(enc_state)
             member = storage.account(db, principal)
             try:
                 member = owner(db, request, principal, data_rights=True)
             except Rejected:
                 state = "login" if member or principal.email in config.admin_emails else "invitation"
-                return {"state": state, "terms_version": TERMS_VERSION,
+                return {"state": state, "terms_version": token,
                         # Lets the gate offer the data-rights entry
                         # only when an account (and its data) exists,
                         # including a blocked account: general sign-in
@@ -278,26 +421,38 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                         "blocked": member is not None and (
                             not member["active"] or member["blocked"]),
                         "consent_required": member is None
-                        or not storage.consented(db, member["id"])}
+                        or not storage.consented(db, member["id"], enc_state)}
             if not member["active"] or member["blocked"]:
                 # Data-rights-only session on a blocked account: the
                 # gate renders export/delete/logout and nothing else,
                 # whatever the consent state.
-                return {"state": "data_rights", "terms_version": TERMS_VERSION,
+                return {"state": "data_rights", "terms_version": token,
                         "email": member["email"], "account_id": member["id"],
                         "backup_retention_days": BACKUP_RETENTION_DAYS}
-            if not storage.consented(db, member["id"]):
+            if not storage.consented(db, member["id"], enc_state):
                 # The consent screen also carries export/delete/
                 # logout, so it needs the same identifiers the
                 # account tab uses (own account id, backup notice).
-                return {"state": "consent", "terms_version": TERMS_VERSION,
+                return {"state": "consent", "terms_version": token,
                         "email": member["email"], "account_id": member["id"],
                         "backup_retention_days": BACKUP_RETENTION_DAYS}
             allowance = queue.allowance(db, member["id"])
+            byok_allowance = queue.allowance(db, member["id"], "byok")
             return {"state": "authenticated", "account_id": member["id"], "role": member["role"],
                     "email": member["email"], "synthetic": market.synthetic, "deep_allowed": member["deep_allowed"],
-                    "terms_version": TERMS_VERSION, "backup_retention_days": BACKUP_RETENTION_DAYS,
-                    "ai_enabled": allowance["enabled"],
+                    "terms_version": token, "backup_retention_days": BACKUP_RETENTION_DAYS,
+                    # ai_enabled: any funding lane open. In a
+                    # BYOK-only deployment operator_ai_enabled is
+                    # False and only the BYOK lane can start.
+                    "ai_enabled": allowance["enabled"]
+                    or byok_allowance["enabled"],
+                    "operator_ai_enabled": allowance["enabled"],
+                    "byok_ai_enabled": byok_allowance["enabled"],
+                    "byok_enabled": config.byok_enabled,
+                    "byok_present": storage.byok_status(
+                        db, member["id"]) is not None,
+                    "encryption_enabled": config.encryption_configured,
+                    "oidc_enabled": config.oidc_configured,
                     # Deep availability is distinct from the account
                     # permission: on the real provider the operator
                     # deep gate must also be on (stage 3).
@@ -309,7 +464,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                                         "deep_calls": POLICIES["deep"].calls}}
 
     @app.post(PREFIX + "/session", status_code=204)
-    async def sign_in(body: SessionInput, response: Response, principal: Identity = Depends(identity)):
+    async def sign_in(body: SessionInput, request: Request, response: Response, principal: Identity = Depends(identity)):
         # Progressive delay on failed invite/session attempts: the
         # wait is slept through (never a lockout), success resets it.
         # The delay is awaited on the event loop after atomically
@@ -321,9 +476,11 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
 
         def attempt():
             with storage.transaction() as db:
-                return storage.start_session(db, principal, body.code,
-                                             body.consent_version,
-                                             data_rights=body.data_rights)
+                return storage.start_session(
+                    db, principal, body.code, body.consent_version,
+                    data_rights=body.data_rights,
+                    device_label=device_label(
+                        request.headers.get("user-agent")))
 
         try:
             sid = await run_in_threadpool(attempt)
@@ -347,13 +504,78 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 storage.logout(db, cookie(request))
         response.delete_cookie(config.cookie_name, path="/", secure=config.environment != "local", httponly=True)
 
+    # --- Stage 4 session self-service ------------------------------
+    @app.get(PREFIX + "/sessions")
+    def list_sessions(request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction(read_only=True) as db:
+            member = owner(db, request, principal, data_rights=True)
+            return {"sessions": storage.list_sessions(
+                db, member["id"], cookie(request))}
+
+    @app.delete(PREFIX + "/sessions/{public_id}", status_code=204)
+    def revoke_session(public_id: UUID, request: Request,
+                       response: Response,
+                       principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal, data_rights=True)
+            was_current = storage.revoke_own_session(
+                db, member["id"], str(public_id), cookie(request))
+        if was_current:
+            response.delete_cookie(
+                config.cookie_name, path="/",
+                secure=config.environment != "local", httponly=True)
+
+    @app.post(PREFIX + "/sessions/revoke-others")
+    def revoke_other_sessions(body: RevokeOthers, request: Request,
+                              principal: Identity = Depends(identity)):
+        with storage.transaction() as db:
+            member = owner(db, request, principal, data_rights=True)
+            count = storage.revoke_other_sessions(
+                db, member["id"], cookie(request))
+            return {"revoked": count}
+
+    # --- Stage 4 BYOK ----------------------------------------------
+    def _byok_gate():
+        if not config.byok_enabled:
+            raise Rejected(403, "byok_unavailable")
+
+    @app.get(PREFIX + "/byok")
+    def byok_status(request: Request, principal: Identity = Depends(identity)):
+        with storage.transaction(read_only=True) as db:
+            member = owner(db, request, principal)
+            return {"enabled": config.byok_enabled,
+                    "key": storage.byok_status(db, member["id"])}
+
+    @app.put(PREFIX + "/byok")
+    def byok_set(body: ByokInput, request: Request,
+                 principal: Identity = Depends(identity)):
+        _byok_gate()
+        with storage.transaction() as db:
+            member = owner(db, request, principal)
+            rate_check("byok", principal, member["id"], EXPORT_LIMITS)
+            status = storage.set_byok_key(
+                db, member["id"], config.provider, body.api_key)
+            return {"enabled": True, "key": status}
+
+    @app.delete(PREFIX + "/byok", status_code=204)
+    def byok_delete(request: Request, principal: Identity = Depends(identity)):
+        # Deletion stays available even if BYOK was switched off:
+        # turning the feature off must not strand stored keys.
+        with storage.transaction() as db:
+            member = owner(db, request, principal, data_rights=True)
+            storage.delete_byok_key(db, member["id"])
+
     @app.get(PREFIX + "/portfolio")
     def read_portfolio(request: Request, principal: Identity = Depends(identity)):
         with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
             row = db.execute(select(PORTFOLIOS.c.revision, PORTFOLIOS.c.data).where(
                 PORTFOLIOS.c.owner_id == member["id"])).mappings().one_or_none()
-            return dict(row) if row else None
+            if row is None:
+                return None
+            return {"revision": row["revision"],
+                    "data": storage.decode_field(
+                        member["id"], "portfolio", row["data"])}
 
     @app.put(PREFIX + "/portfolio")
     def save_portfolio(body: SavePortfolio, request: Request, principal: Identity = Depends(identity)):
@@ -378,12 +600,13 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             existing = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"],
                                   REPORTS.c.revision == revision)).mappings().one_or_none()
             if existing:
-                return public_report(existing)
+                return storage.decode_report(existing)
             row = db.execute(select(PORTFOLIOS.c.data).where(PORTFOLIOS.c.owner_id == member["id"],
                                                                PORTFOLIOS.c.revision == revision)).scalar_one_or_none()
             if row is None:
                 raise Rejected(409, "portfolio_changed")
-        snapshot = Portfolio.model_validate(row).freeze()
+        snapshot = Portfolio.model_validate(
+            storage.decode_field(member["id"], "portfolio", row)).freeze()
         at = datetime.now(timezone.utc).isoformat()
         basic = basic_report(snapshot, market, at)
         with storage.transaction() as db:
@@ -391,13 +614,20 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             existing = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"],
                                   REPORTS.c.revision == revision)).mappings().one_or_none()
             if existing:
-                return public_report(existing)
+                return storage.decode_report(existing)
             if db.scalar(select(func.count()).select_from(REPORTS).where(REPORTS.c.owner_id == member["id"])) >= MAX_REPORTS:
                 raise Rejected(409, "report_limit")
             rate_check("report", principal, member["id"], REPORT_LIMITS)
             packet = dict(id=new_id(), owner_id=member["id"], created_at=epoch(), revision=revision, snapshot=snapshot,
                           basic=basic, summary=None, deep=None)
-            db.execute(insert(REPORTS).values(**packet))
+            stored = {**packet,
+                      "snapshot": storage.encode_field(
+                          member["id"], "snapshot", snapshot,
+                          row_id=packet["id"]),
+                      "basic": storage.encode_field(
+                          member["id"], "basic", basic,
+                          row_id=packet["id"])}
+            db.execute(insert(REPORTS).values(**stored))
             return public_report(packet)
 
     @app.get(PREFIX + "/reports")
@@ -406,14 +636,23 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             member = owner(db, request, principal)
             rows = db.execute(select(REPORTS.c.id, REPORTS.c.created_at, REPORTS.c.basic).where(
                 REPORTS.c.owner_id == member["id"]).order_by(REPORTS.c.created_at.desc(), REPORTS.c.id)).mappings()
-            return [{"id": row["id"], "created_at": row["created_at"], "as_of": row["basic"]["as_of"],
-                     "position_count": row["basic"]["position_count"]} for row in rows]
+            items = []
+            for row in rows:
+                basic = storage.decode_field(member["id"], "basic",
+                                             row["basic"],
+                                             row_id=row["id"])
+                items.append({"id": row["id"],
+                              "created_at": row["created_at"],
+                              "as_of": basic["as_of"],
+                              "position_count": basic["position_count"]})
+            return items
 
     @app.get(PREFIX + "/reports/{report_id}")
     def read_report(report_id: UUID, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
-            return public_report(storage.owned(db, REPORTS, member["id"], str(report_id)))
+            return storage.decode_report(
+                storage.owned(db, REPORTS, member["id"], str(report_id)))
 
     @app.post(PREFIX + "/reports/{report_id}/export/{fmt}")
     def download_report(report_id: UUID, fmt: Literal["md", "json"], body: ExportConfirm,
@@ -424,7 +663,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         # is known to succeed, re-checked under the write gate.
         with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
-            report = public_report(storage.owned(db, REPORTS, member["id"], str(report_id)))
+            report = storage.decode_report(
+                storage.owned(db, REPORTS, member["id"], str(report_id)))
         filename = f"equity-lens-{report_id}.{fmt}"
         response = (attachment(filename, render_report(report), "text/markdown")
                     if fmt == "md" else attachment(filename, report))
@@ -447,8 +687,11 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def start_job(body: StartJob, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
             member = owner(db, request, principal)
-            report = storage.owned(db, REPORTS, member["id"], str(body.report_id))
-            return queue.enqueue(db, member, digest(cookie(request)), report, body.kind, str(body.intent))
+            report = storage.decode_report(storage.owned(
+                db, REPORTS, member["id"], str(body.report_id)))
+            return queue.enqueue(db, member, digest(cookie(request)),
+                                 report, body.kind, str(body.intent),
+                                 funding=body.funding)
 
     @app.get(PREFIX + "/jobs")
     def list_jobs(request: Request, principal: Identity = Depends(identity)):
@@ -479,18 +722,64 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal, data_rights=True)
             owned_reports = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"])).mappings()
-            reports = [public_report(row) for row in owned_reports]
+            reports = [storage.decode_report(row) for row in owned_reports]
             owned_jobs = db.execute(select(JOBS).where(JOBS.c.owner_id == member["id"])).mappings()
             jobs = [show_job(row) for row in owned_jobs]
             portfolio = db.execute(select(PORTFOLIOS.c.revision, PORTFOLIOS.c.data).where(
                 PORTFOLIOS.c.owner_id == member["id"])).mappings().one_or_none()
-            payload = {"portfolio": dict(portfolio) if portfolio else None,
-                       "reports": reports, "jobs": jobs}
-        response = attachment("equity-lens-account.json", payload)
+            # Export is the owner's own plaintext copy; the BYOK
+            # key itself is never exported, and neither is its
+            # fingerprint (a correlation handle the restore path
+            # does not need): presence and timestamps only.
+            byok = storage.byok_status(db, member["id"])
+            payload = {
+                "portfolio": ({"revision": portfolio["revision"],
+                               "data": storage.decode_field(
+                                   member["id"], "portfolio",
+                                   portfolio["data"])}
+                              if portfolio else None),
+                "reports": reports, "jobs": jobs,
+                "byok": ({"provider": byok["provider"],
+                          "key_registered": True,
+                          "created_at": byok["created_at"],
+                          "updated_at": byok["updated_at"]}
+                         if byok else None)}
+        payload, headers = _export_payload(payload)
+        response = attachment("equity-lens-account.json", payload,
+                              headers=headers)
         with storage.transaction() as db:
             member = owner(db, request, principal, data_rights=True)
             rate_check("export", principal, member["id"], EXPORT_LIMITS)
             storage.audit(db, member["id"], member["id"], "account_export")
+        return response
+
+    @app.post(PREFIX + "/account/export/portfolio")
+    def export_portfolio_restore(body: ExportConfirm, request: Request,
+                                 principal: Identity = Depends(identity)):
+        # Portfolio-only restore file: same export shape the import
+        # reads, without report bodies, so it stays far under the
+        # import ceiling however many reports accumulate. This is
+        # the round-trip guarantee the full export cannot make past
+        # 12MB. Same confirm, rate limit and audit as full export.
+        with storage.transaction(read_only=True) as db:
+            member = owner(db, request, principal, data_rights=True)
+            portfolio = db.execute(select(PORTFOLIOS.c.revision, PORTFOLIOS.c.data).where(
+                PORTFOLIOS.c.owner_id == member["id"])).mappings().one_or_none()
+            payload = {
+                "portfolio": ({"revision": portfolio["revision"],
+                               "data": storage.decode_field(
+                                   member["id"], "portfolio",
+                                   portfolio["data"])}
+                              if portfolio else None),
+                "reports": [], "jobs": [], "restore_only": True}
+        payload, headers = _export_payload(payload)
+        response = attachment("equity-lens-portfolio-restore.json",
+                              payload, headers=headers)
+        with storage.transaction() as db:
+            member = owner(db, request, principal, data_rights=True)
+            rate_check("export", principal, member["id"], EXPORT_LIMITS)
+            storage.audit(db, member["id"], member["id"],
+                          "account_export", "portfolio_restore")
         return response
 
     @app.delete(PREFIX + "/account", status_code=204)
@@ -507,6 +796,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         if cap is None:
             return None
         if cap == 0:
+            # Zero cap is a full stop: badge level 100 in the
+            # admin screen. Alerting is separate -- evaluate_alerts
+            # only fires once usage exists against the zero cap.
             return 1.0
         return used / cap
 
@@ -551,8 +843,13 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                                           "held_micro_usd": 0}
                                    for name in ("today", "month", "total")}
                        for row in accounts}
+            byok_buckets = {row["id"]: {"jobs": 0, "tokens": 0,
+                                        "spent_micro_usd": 0,
+                                        "held_micro_usd": 0}
+                            for row in accounts}
             usage_rows = db.execute(
                 select(USAGE.c.owner_id, USAGE.c.day, USAGE.c.month,
+                       USAGE.c.funding,
                        func.count().label("jobs"),
                        func.coalesce(func.sum(USAGE.c.spent), 0).label("spent"),
                        func.coalesce(func.sum(USAGE.c.held), 0).label("held"),
@@ -560,10 +857,21 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                            JOBS.c.input_tokens + JOBS.c.output_tokens
                            + USAGE.c.held_tokens), 0).label("tokens"))
                 .join(JOBS, JOBS.c.id == USAGE.c.job_id)
-                .group_by(USAGE.c.owner_id, USAGE.c.day, USAGE.c.month)
+                .group_by(USAGE.c.owner_id, USAGE.c.day, USAGE.c.month,
+                          USAGE.c.funding)
             ).mappings()
             for row in usage_rows:
                 if row["owner_id"] not in buckets:
+                    continue
+                if (row["funding"] or "operator") == "byok":
+                    # Separate bucket: BYOK spend never mixes into
+                    # the operator usage/quota figures above.
+                    bucket = byok_buckets[row["owner_id"]]
+                    if row["month"] == month:
+                        bucket["jobs"] += row["jobs"]
+                        bucket["tokens"] += int(row["tokens"])
+                        bucket["spent_micro_usd"] += int(row["spent"])
+                        bucket["held_micro_usd"] += int(row["held"])
                     continue
                 names = ["total"]
                 if row["month"] == month:
@@ -612,6 +920,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                         "revoked": invite["revoked"],
                     },
                     "usage": usage,
+                    "byok_usage": byok_buckets[row["id"]],
+                    "byok_present": storage.byok_status(
+                        db, row["id"]) is not None,
                     "quota": {
                         "effective": limits,
                         "overrides": {field: row[field] for field in (
@@ -652,10 +963,12 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                         "badge": _cap_level(ratio) >= 50}
 
             usage = db.execute(select(
-                USAGE.c.kind, func.count().label("jobs"),
+                USAGE.c.kind, USAGE.c.funding,
+                func.count().label("jobs"),
                 func.sum(USAGE.c.spent).label("spent_micro_usd"),
                 func.sum(USAGE.c.held).label("held_micro_usd"))
-                .where(USAGE.c.month == month).group_by(USAGE.c.kind)).mappings()
+                .where(USAGE.c.month == month)
+                .group_by(USAGE.c.kind, USAGE.c.funding)).mappings()
             statuses = db.execute(select(JOBS.c.status, func.count())
                                   .group_by(JOBS.c.status))
             # Audit rows stay id-only in the payload too (no email,
@@ -667,6 +980,97 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                     AUDIT_LOG.c.detail)
                     .order_by(AUDIT_LOG.c.created_at.desc(),
                               AUDIT_LOG.c.id.desc()).limit(100)).mappings()]
+            # Stage 4 observability: counts/ratios only, no
+            # account content. Alerts are computed here for display;
+            # external dispatch happens in the worker (and only
+            # when a webhook is configured).
+            now = epoch()
+            caps = {
+                "day": cap_payload(
+                    global_day_used, global_limits["global_day_micro_usd"],
+                    control["global_day_micro_usd"],
+                    config.global_daily_micro_usd),
+                "month": cap_payload(
+                    global_month_used,
+                    global_limits["global_month_micro_usd"],
+                    control["global_month_micro_usd"],
+                    config.global_monthly_micro_usd),
+            }
+            uncertain_rows = db.execute(select(
+                USAGE.c.funding, func.count(),
+                func.coalesce(func.sum(USAGE.c.held), 0))
+                .where(USAGE.c.uncertain)
+                .group_by(USAGE.c.funding)).all()
+            uncertain_by_funding = {
+                funding: {"count": 0, "held_micro_usd": 0}
+                for funding in ("operator", "byok")}
+            for funding, count, held in uncertain_rows:
+                bucket = uncertain_by_funding.get(
+                    funding or "operator",
+                    uncertain_by_funding["operator"])
+                bucket["count"] += count
+                bucket["held_micro_usd"] += int(held)
+            uncertain_row = (
+                sum(b["count"] for b in uncertain_by_funding.values()),
+                sum(b["held_micro_usd"]
+                    for b in uncertain_by_funding.values()))
+            finished_24h = db.execute(select(
+                JOBS.c.status, func.count()).where(
+                JOBS.c.finished_at >= now - 86400,
+                JOBS.c.status.in_(("completed", "partial", "failed",
+                                   "cancelled")))
+                .group_by(JOBS.c.status)).all()
+            finished_counts = {status: count
+                               for status, count in finished_24h}
+            # Cancelled is not a failure and stays out of the
+            # denominator; partial counts as finished (degraded).
+            finished_total = sum(finished_counts.get(name, 0)
+                                 for name in ("completed", "partial",
+                                              "failed"))
+            failures = finished_counts.get("failed", 0)
+            oldest_queued = db.scalar(select(func.min(JOBS.c.created_at))
+                                      .where(JOBS.c.status == "queued"))
+            worker_seen = control["worker_last_seen_at"]
+            observability = {
+                "worker": {
+                    "last_seen_at": worker_seen,
+                    "age_seconds": (None if worker_seen is None
+                                    else max(0, now - worker_seen)),
+                    "never_seen": worker_seen is None,
+                    "stale": bool(worker_seen is not None
+                                  and now - worker_seen > 180),
+                },
+                "queue_depth": db.scalar(select(func.count()).select_from(
+                    JOBS).where(JOBS.c.status == "queued")) or 0,
+                "oldest_queued_age_seconds": (
+                    None if oldest_queued is None
+                    else max(0, now - oldest_queued)),
+                "jobs_24h": {
+                    "finished": finished_total, "failures": failures,
+                    "partial": finished_counts.get("partial", 0),
+                    "cancelled": finished_counts.get("cancelled", 0),
+                    "failure_rate": (None if not finished_total
+                                     else failures / finished_total),
+                    "degraded_rate": (
+                        None if not finished_total else
+                        (failures + finished_counts.get("partial", 0))
+                        / finished_total),
+                    "by_status": finished_counts,
+                },
+                "uncertain": {"count": uncertain_row[0],
+                              "held_micro_usd": int(uncertain_row[1]),
+                              "by_funding": uncertain_by_funding},
+                "encryption": {
+                    "configured": config.encryption_configured,
+                    "active_key": config.encryption_active_key or None,
+                    "inventory": storage.encryption_inventory(db),
+                },
+                "byok_enabled": config.byok_enabled,
+                "oidc_enabled": config.oidc_configured,
+                "alert_webhook_configured": alerts.enabled,
+            }
+            observability["alerts"] = evaluate_alerts({
+                "global_caps": caps, **observability})
             return {
                 "admin_id": admin["id"],
                 "members": members,
@@ -685,22 +1089,19 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                     "issued_at": row["issued_at"],
                     "revoked": row["revoked"],
                 } for row in invites],
-                "global_caps": {
-                    "day": cap_payload(
-                        global_day_used,
-                        global_limits["global_day_micro_usd"],
-                        control["global_day_micro_usd"],
-                        config.global_daily_micro_usd),
-                    "month": cap_payload(
-                        global_month_used,
-                        global_limits["global_month_micro_usd"],
-                        control["global_month_micro_usd"],
-                        config.global_monthly_micro_usd),
-                },
+                "global_caps": caps,
+                "observability": observability,
                 "usage": [dict(row) for row in usage],
-                "ai_enabled": queue.allowance(db, None)["enabled"],
+                "ai_enabled": queue.allowance(db, None)["enabled"]
+                or queue.allowance(db, None, "byok")["enabled"],
+                "operator_ai_enabled":
+                    queue.allowance(db, None)["enabled"],
+                "byok_ai_enabled":
+                    queue.allowance(db, None, "byok")["enabled"],
                 "provider": config.provider,
                 "provider_configured": config.provider_configured,
+                "byok_configured": config.byok_configured,
+                "ai_configured": config.ai_configured,
                 "provider_model": config.provider_model or None,
                 "deep_provider_enabled": config.deep_provider_enabled,
                 "data_sources": {
@@ -858,13 +1259,37 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             admin = owner(db, request, principal, admin=True)
             storage.revoke_member(db, str(account_id), admin["id"])
 
+    @app.post(PREFIX + "/admin/alerts/dispatch")
+    def dispatch_alerts(request: Request,
+                        principal: Identity = Depends(identity)):
+        # Manual dispatch of currently-active alerts. With no
+        # webhook configured this sends nothing externally and
+        # reports suppressed counts (the safe default).
+        with storage.transaction(read_only=True) as db:
+            owner(db, request, principal, admin=True)
+            status = admin_status(request, principal)
+        active = status["observability"]["alerts"]
+        result = alerts.dispatch(active)
+        try:
+            with storage.transaction() as db:
+                storage.audit(db, status["admin_id"], None,
+                              "alerts_dispatched", "manual")
+        except Exception:
+            # The dispatch already happened; an audit-write
+            # failure must not invite a duplicate re-send.
+            log_event("alert_dispatch_failed", "warning",
+                      reason="audit_write_failed")
+        return {"active": active, **result,
+                "webhook_configured": alerts.enabled}
+
     @app.put(PREFIX + "/admin/ai", status_code=204)
     def switch_ai(body: Toggle, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
             admin = owner(db, request, principal, admin=True)
-            if body.enabled and not config.provider_configured:
+            if body.enabled and not config.ai_configured:
                 # Owner switch is only the second half of the gate:
-                # without a configured provider it cannot enable AI.
+                # without a configured funding lane (operator key
+                # or BYOK) it cannot enable AI. BYOK-only counts.
                 raise Rejected(403, "analysis_unavailable")
             db.execute(update(CONTROL).values(ai_enabled=body.enabled))
             storage.audit(db, admin["id"], None, "ai_switch",

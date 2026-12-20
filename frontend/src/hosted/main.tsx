@@ -5,6 +5,7 @@ import { Admin, type InviteDraft } from "./admin";
 import { api, ApiError, describe, downloadExport, validJobList, validReportList,
   validSavedPortfolio, validSavedReport, validSession } from "./client";
 import { TermsBox, useTerms } from "./terms";
+import { AccountPanels } from "./account";
 import { Connections } from "./connections";
 import { PortfolioPanel } from "./portfolio-panel";
 import { emptyPortfolio, samePortfolio, type ParsedPortfolioFile, type Portfolio, type SavedPortfolio } from "./portfolio-input";
@@ -65,10 +66,18 @@ function DataRights({accountId, backupRetentionDays, onLogout, blocked = false}:
             onClick={() => setConfirm("export")}>계정 데이터 내보내기</button>
         : <><span role="alert">포트폴리오와 보고서 전체가 파일로 내려받아집니다. 안전한 곳에 보관하세요.</span>
           <button type="button" disabled={busy} onClick={() => void run(async () => {
-            await downloadExport("/account/export", "equity-lens-account.json");
-            setConfirm(""); setNotice("계정 데이터를 내보냈습니다.");
+            const result = await downloadExport("/account/export", "equity-lens-account.json");
+            setConfirm("");
+            setNotice(result.restorable === false
+              ? "계정 데이터를 내보냈지만 12MB를 넘어 이 파일은 그대로 다시 가져올 수 없습니다. 포트폴리오 복원 파일을 따로 내려받으세요."
+              : "계정 데이터를 내보냈습니다.");
           })}>내보내기 확인</button>
           <button type="button" className="secondary" onClick={() => setConfirm("")}>취소</button></>}
+      <button type="button" className="secondary" disabled={busy}
+        onClick={() => void run(async () => {
+          await downloadExport("/account/export/portfolio", "equity-lens-portfolio-restore.json");
+          setNotice("포트폴리오 복원 파일을 내려받았습니다. 보고서 본문은 포함되지 않으며, 이 파일은 언제든 다시 가져올 수 있습니다.");
+        })}>포트폴리오 복원 파일</button>
       {confirm !== "delete" && <button type="button" className="secondary" disabled={busy}
         onClick={() => setConfirm("delete")}>계정 삭제</button>}
       <button type="button" className="secondary" disabled={busy} onClick={onLogout}>
@@ -195,6 +204,12 @@ function Workspace({profile, refreshProfile, onLogout}: {
   // unmounts a panel and must not lose unsaved edits, an import
   // preview, or a freshly issued invite code. `baseline` is the last
   // saved (or initial empty) portfolio the draft is compared against.
+  // Scope, deliberately: the draft survives tab switches in memory
+  // only. It is NOT preserved across a page refresh -- persisting an
+  // unsaved portfolio (quantities/prices) to browser storage would
+  // leave sensitive data on a shared device past logout, and the
+  // spec requires the beforeunload warning below, not refresh
+  // recovery. The dirty banner says exactly that.
   const [draft, setDraft] = useState<Portfolio | null>(null);
   const [baseline, setBaseline] = useState<Portfolio | null>(null);
   const [preview, setPreview] = useState<ParsedPortfolioFile | null>(null);
@@ -297,10 +312,11 @@ function Workspace({profile, refreshProfile, onLogout}: {
     if (!id) {setSelected(null); return;}
     void run(async () => setSelected(await api<SavedReport>(`/reports/${id}`, "GET", undefined, validSavedReport)));
   }
-  function start(kind: Job["kind"]) {
+  function start(kind: Job["kind"], funding: "operator" | "byok" = "operator") {
     if (!selected) return;
     void run(async () => {
-      await api<Job>("/jobs", "POST", {kind, report_id: selected.id, intent: crypto.randomUUID()});
+      await api<Job>("/jobs", "POST", {kind, report_id: selected.id,
+        intent: crypto.randomUUID(), funding});
       setJobs(await api<Job[]>("/jobs", "GET", undefined, validJobList));
     });
   }
@@ -346,10 +362,17 @@ function Workspace({profile, refreshProfile, onLogout}: {
               ? <button className="secondary" onClick={() => setExportConfirm(true)}>계정 데이터 내보내기</button>
               : <><span role="alert">포트폴리오와 보고서 전체가 파일로 내려받아집니다. 안전한 곳에 보관하세요.</span>
                 <button disabled={busy} onClick={() => void run(async () => {
-                  await downloadExport("/account/export", "equity-lens-account.json");
-                  setExportConfirm(false); setNotice("계정 데이터를 내보냈습니다.");
+                  const result = await downloadExport("/account/export", "equity-lens-account.json");
+                  setExportConfirm(false);
+                  setNotice(result.restorable === false
+                    ? "계정 데이터를 내보냈지만 12MB를 넘어 이 파일은 그대로 다시 가져올 수 없습니다. 포트폴리오 복원 파일을 따로 내려받으세요."
+                    : "계정 데이터를 내보냈습니다.");
                 })}>내보내기 확인</button>
                 <button className="secondary" onClick={() => setExportConfirm(false)}>취소</button></>}
+              <button className="secondary" disabled={busy} onClick={() => void run(async () => {
+                await downloadExport("/account/export/portfolio", "equity-lens-portfolio-restore.json");
+                setNotice("포트폴리오 복원 파일을 내려받았습니다. 보고서 본문은 포함되지 않으며, 이 파일은 언제든 다시 가져올 수 있습니다.");
+              })}>포트폴리오 복원 파일</button>
               {!confirm && <button className="secondary" onClick={() => setConfirm(true)}>계정 삭제</button>}</div>
             {confirm && <div className="notice"><p>이 계정의 서버 저장물과 현재 기기의 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.
               라이브 데이터는 즉시 삭제되지만, 삭제 이전 백업에는 최대 {profile.backup_retention_days}일 동안 사본이 남을 수 있습니다.</p>
@@ -362,6 +385,9 @@ function Workspace({profile, refreshProfile, onLogout}: {
               })}>계정과 저장물 삭제 확인</button><button className="secondary" onClick={() => setConfirm(false)}>취소</button></div>
             </div>}
           </section>
+          <AccountPanels byokEnabled={profile.byok_enabled}
+            encryptionEnabled={profile.encryption_enabled}
+            onLogout={onLogout}/>
         </>}
       </main>
     </div>

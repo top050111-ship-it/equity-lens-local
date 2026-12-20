@@ -437,6 +437,10 @@ STOP_WORK_REASONS = {
     "tokenizer_unavailable": ("토크나이저를 사용할 수 없어 모델 호출이 "
                               "거부되어 부분 완료했습니다 "
                               "[tokenizer_unavailable]."),
+    "data_unavailable": ("저장 데이터를 복호화할 수 없어 호출이 "
+                         "시작되지 않았습니다 [data_unavailable]."),
+    "byok_key_required": ("등록된 개인 API 키가 없어 호출이 "
+                          "시작되지 않았습니다 [byok_key_required]."),
     "provider_not_configured": ("모델 제공자가 설정되지 않아 호출이 "
                                 "거부되어 부분 완료했습니다 "
                                 "[provider_not_configured]."),
@@ -702,7 +706,17 @@ def execute(queue, job_id, lease, provider_factory=SyntheticProvider,
         mode, snapshot, base = queue.payload(job_id, lease)
         lease_until = getattr(queue, "lease_until", None)
         deadline = lease_until(job_id, lease) if lease_until else None
-        provider = provider_factory(mode)
+        funding_key = getattr(queue, "funding_key", None)
+        funding, byok_key = funding_key(job_id, lease) \
+            if funding_key else ("operator", None)
+        # Factories that understand funding opt in explicitly via
+        # ``accepts_funding`` (worker: BYOK key selection); legacy
+        # one-argument factories and the synthetic provider keep
+        # working unchanged. Arity sniffing would misread test
+        # factories with defaulted parameters as funding-aware.
+        provider = provider_factory(mode, funding, byok_key) \
+            if getattr(provider_factory, "accepts_funding", False) \
+            else provider_factory(mode)
         if getattr(provider, "summary_only", False) and mode != "summary":
             raise StopWork("summary_only_provider")
         call = VerifiedCall(queue, job_id, lease, mode, provider,

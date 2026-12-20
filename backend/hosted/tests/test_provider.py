@@ -22,7 +22,7 @@ from hosted.jobs import JOBS, USAGE, Queue, StopWork
 from hosted.provider import BillingUncertain, OpenAIProvider
 from hosted.settings import POLICIES, Settings
 from hosted.store import CONTROL, Store
-from hosted.terms import TERMS_VERSION
+from hosted.terms import TERMS_VERSION, consent_version
 
 from .test_hosted import ISSUER, KEY, SYNTH, Visitor
 
@@ -350,7 +350,7 @@ class ProviderIntegrationTests(unittest.TestCase):
         self.app = create_app(self.settings, self.store)
         self.admin = Visitor(self.app, "owner")
         self.assertEqual(self.admin.post(
-            "/session", {"consent_version": TERMS_VERSION}).status_code, 204)
+            "/session", {"consent_version": consent_version("off")}).status_code, 204)
 
     def member(self, name):
         invite = self.admin.post(
@@ -358,7 +358,7 @@ class ProviderIntegrationTests(unittest.TestCase):
         member = Visitor(self.app, name)
         self.assertEqual(member.post("/session", {
             "code": invite["code"],
-            "consent_version": TERMS_VERSION}).status_code, 204)
+            "consent_version": consent_version("off")}).status_code, 204)
         saved = member.request("PUT", "/portfolio",
                                {"expected_revision": None, "data": SYNTH})
         report = member.post("/reports",
@@ -584,7 +584,7 @@ class ProviderIntegrationTests(unittest.TestCase):
         app = create_app(self.settings, self.store)
         admin = Visitor(app, "owner")
         self.assertEqual(admin.post(
-            "/session", {"consent_version": TERMS_VERSION}).status_code, 204)
+            "/session", {"consent_version": consent_version("off")}).status_code, 204)
         refused = admin.request("PUT", "/admin/ai", {"enabled": True})
         self.assertEqual(refused.status_code, 403)
         state = admin.get("/admin").json()

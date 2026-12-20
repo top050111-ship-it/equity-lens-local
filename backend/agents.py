@@ -1076,7 +1076,7 @@ _STOP_WORK_CODES = frozenset({
     'tokenizer_unavailable', 'provider_not_configured',
     'unsupported_role', 'summary_only_provider', 'billing_unknown',
     'usage_unconfirmed', 'provider_budget_breach',
-    'analysis_unavailable', 'lease_lost',
+    'analysis_unavailable', 'lease_lost', 'byok_key_required', 'data_unavailable',
 })
 
 

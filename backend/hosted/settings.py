@@ -6,6 +6,8 @@ import os
 import re
 from urllib.parse import parse_qs, urlsplit
 
+from common import assert_public_http_url
+
 EMAIL = re.compile(r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,63}$")
 SESSION_TTL = 8 * 3600
 INVITE_TTL = 24 * 3600
@@ -116,6 +118,46 @@ class Settings:
     dart_daily_limit: int = DART_DAILY_LIMIT_DEFAULT
     price_enabled: bool = False
     price_providers: frozenset[str] = frozenset()
+    # Stage 4 gates, every one default-closed or safe-by-default.
+    # Encryption: configuring keys turns it ON for new writes (no
+    # separate enable flag to forget); no keys keeps the legacy
+    # plaintext behaviour the terms describe. require_encryption
+    # makes a missing keyring a startup failure instead.
+    encryption_keys: str = field(default="", repr=False)
+    encryption_active_key: str = ""
+    require_encryption: bool = False
+    # BYOK: users may fund AI jobs with their own provider key.
+    # Off by default; requires encryption (keys are never stored
+    # in plaintext) and never mixes with the operator ledger.
+    byok_enabled: bool = False
+    # OIDC alternative to Sites header trust. Off by default; when
+    # on, RS256 ID tokens from exactly this issuer/audience are
+    # accepted alongside (not instead of) gateway assertions.
+    oidc_enabled: bool = False
+    oidc_issuer: str = ""
+    oidc_audience: str = ""
+    oidc_jwks_url: str = ""
+    oidc_origin: str = ""
+    # Alert webhook: empty (default) means alerts never leave the
+    # process; they are computed for the admin screen/log only.
+    alert_webhook_url: str = field(default="", repr=False)
+
+    @property
+    def keyring(self):
+        from .crypto import Keyring, parse_keyring
+        if not self.encryption_keys:
+            return Keyring()
+        return Keyring(parse_keyring(self.encryption_keys),
+                       self.encryption_active_key)
+
+    @property
+    def encryption_configured(self) -> bool:
+        return bool(self.encryption_keys and self.encryption_active_key)
+
+    @property
+    def oidc_configured(self) -> bool:
+        return bool(self.oidc_enabled and self.oidc_issuer
+                    and self.oidc_audience and self.oidc_jwks_url)
 
     @property
     def sec_configured(self) -> bool:
@@ -128,6 +170,102 @@ class Settings:
     @property
     def price_configured(self) -> bool:
         return self.price_enabled and bool(self.price_providers)
+
+    @property
+    def byok_configured(self) -> bool:
+        """BYOK half of the AI gate: no operator key required.
+
+        A BYOK-only deployment ("사용자 부담만 허용") is a valid
+        configuration: provider kind/model/endpoint are pinned as
+        for the operator path and encryption is mandatory, but the
+        operator key may be absent. Operator-funded jobs then stay
+        closed because provider_configured remains False.
+        """
+        if not (self.byok_enabled and self.encryption_configured):
+            return False
+        if self.provider == "mock":
+            return True
+        return (self.provider == "openai"
+                and self.provider_model in PROVIDER_MODELS["openai"]
+                and self.provider_base_url in PROVIDER_BASE_URLS)
+
+    @property
+    def ai_configured(self) -> bool:
+        """Either funding source can run (owner switch still gates)."""
+        return self.provider_configured or self.byok_configured
+
+    def validate_gates(self) -> None:
+        """Reject half-configured stage 3/4 gates, however built.
+
+        Settings.from_env already fails closed, but a directly
+        constructed Settings (tests, embeddings, a future launcher)
+        must not bypass the same gates: create_app calls this.
+        Deliberately NOT checked here: environment/provider-shape
+        rules (local synthetic vs production, PostgreSQL/TLS,
+        issuer origin) stay with from_env, and an openai provider
+        without any key or BYOK stays constructible so the admin
+        screen can show "not configured" and refuse the AI switch
+        instead of crashing at startup.
+        """
+        if self.provider not in {"disabled", "mock", "openai"}:
+            raise ValueError("invalid hosted provider")
+        if self.provider == "openai" and (
+                self.provider_model
+                and self.provider_model not in PROVIDER_MODELS["openai"]
+                or self.provider_base_url not in PROVIDER_BASE_URLS):
+            raise ValueError("real provider is not fully configured")
+        if self.deep_provider_enabled and self.provider != "openai":
+            raise ValueError(
+                "deep provider gate requires the real provider")
+        if self.sec_enabled and not self.sec_contact:
+            raise ValueError("SEC contact is not configured")
+        if self.dart_enabled and (not self.dart_api_key or any(
+                char.isspace() for char in self.dart_api_key)):
+            raise ValueError("DART operator key is not configured")
+        if self.price_enabled and (
+                not self.price_providers
+                or not self.price_providers <= PRICE_PROVIDERS):
+            raise ValueError("price providers are not configured")
+        if self.encryption_keys:
+            from .crypto import parse_keyring
+            if self.encryption_active_key not in parse_keyring(
+                    self.encryption_keys):
+                raise ValueError("active encryption key is not configured")
+        elif self.encryption_active_key or self.require_encryption:
+            raise ValueError("encryption is required but no keys are set")
+        if self.byok_enabled:
+            if not self.encryption_keys:
+                raise ValueError("BYOK requires encryption keys")
+            if self.provider not in ("openai", "mock"):
+                raise ValueError("BYOK requires a configured provider kind")
+            if self.provider == "openai" and (
+                    self.provider_model not in PROVIDER_MODELS["openai"]
+                    or self.provider_base_url not in PROVIDER_BASE_URLS):
+                raise ValueError("BYOK provider is not fully configured")
+        if self.oidc_enabled:
+            for value in (self.oidc_issuer, self.oidc_jwks_url):
+                url = urlsplit(value)
+                if (url.scheme != "https" or not url.hostname
+                        or url.username or url.password):
+                    raise ValueError("OIDC endpoints must be HTTPS URLs")
+                # A configured endpoint must not point at loopback /
+                # private / link-local space (SSRF into the hosting
+                # network); literal spellings are checked here and
+                # again at fetch time, redirects are never followed.
+                assert_public_http_url(value)
+            if not self.oidc_audience or len(self.oidc_audience) > 200:
+                raise ValueError("OIDC audience is not configured")
+            if self.oidc_origin:
+                url = urlsplit(self.oidc_origin)
+                if (url.scheme != "https" or not url.hostname or url.path
+                        or url.query or url.fragment):
+                    raise ValueError("OIDC origin must be an HTTPS origin")
+        if self.alert_webhook_url:
+            url = urlsplit(self.alert_webhook_url)
+            if (url.scheme != "https" or not url.hostname
+                    or url.username or url.password):
+                raise ValueError("alert webhook must be an HTTPS URL")
+            assert_public_http_url(self.alert_webhook_url)
 
     @property
     def provider_configured(self) -> bool:
@@ -173,26 +311,6 @@ class Settings:
             raise ValueError("local synthetic mode cannot use a real provider")
         if environment == "production" and provider == "mock":
             raise ValueError("production AI has no approved provider")
-        # Stage 2 double gate, first half: a real provider is only
-        # configured with the approved model, an operator key from
-        # platform secrets, and a documented endpoint. The owner AI
-        # switch (service_control.ai_enabled) is the second half and
-        # starts off; configuring the provider never enables AI.
-        provider_model = os.getenv("EQUITY_HOSTED_PROVIDER_MODEL", "")
-        provider_key = os.getenv("EQUITY_HOSTED_PROVIDER_API_KEY", "")
-        provider_base_url = os.getenv(
-            "EQUITY_HOSTED_PROVIDER_BASE_URL", "https://api.openai.com")
-        if provider == "openai" and (
-                provider_model not in PROVIDER_MODELS["openai"]
-                or not provider_key
-                or provider_base_url not in PROVIDER_BASE_URLS):
-            raise ValueError("real provider is not fully configured")
-        if provider != "openai":
-            # A stray key must not quietly arm a later provider flip
-            # in the same process; it is dropped, not stored.
-            provider_model = provider_key = ""
-            provider_base_url = "https://api.openai.com"
-
         def flag(name):
             value = os.getenv("EQUITY_HOSTED_" + name, "").strip().lower()
             if value in ("", "0", "false", "no"):
@@ -200,6 +318,30 @@ class Settings:
             if value in ("1", "true", "yes"):
                 return True
             raise ValueError("invalid hosted flag " + name)
+
+        # Stage 2 double gate, first half: a real provider is only
+        # configured with the approved model, an operator key from
+        # platform secrets, and a documented endpoint. The owner AI
+        # switch (service_control.ai_enabled) is the second half and
+        # starts off; configuring the provider never enables AI.
+        # BYOK-only is the one exception to the operator key: with
+        # BYOK enabled (and encryption, checked below) the operator
+        # key may be absent and operator-funded jobs stay closed.
+        byok_requested = flag("BYOK_ENABLED")
+        provider_model = os.getenv("EQUITY_HOSTED_PROVIDER_MODEL", "")
+        provider_key = os.getenv("EQUITY_HOSTED_PROVIDER_API_KEY", "")
+        provider_base_url = os.getenv(
+            "EQUITY_HOSTED_PROVIDER_BASE_URL", "https://api.openai.com")
+        if provider == "openai" and (
+                provider_model not in PROVIDER_MODELS["openai"]
+                or not provider_key and not byok_requested
+                or provider_base_url not in PROVIDER_BASE_URLS):
+            raise ValueError("real provider is not fully configured")
+        if provider != "openai":
+            # A stray key must not quietly arm a later provider flip
+            # in the same process; it is dropped, not stored.
+            provider_model = provider_key = ""
+            provider_base_url = "https://api.openai.com"
 
         # Stage 3 gates, each explicit and default-closed. Local
         # synthetic mode may not reach real data sources either:
@@ -243,6 +385,54 @@ class Settings:
         else:
             price_providers = frozenset()
 
+        # Stage 4 configuration. Fail closed on half-configured
+        # gates: a typo must surface at startup, not silently
+        # disable encryption/BYOK/OIDC or point alerts elsewhere.
+        from .crypto import parse_keyring
+        encryption_keys = os.getenv("EQUITY_HOSTED_ENCRYPTION_KEYS", "").strip()
+        encryption_active = os.getenv(
+            "EQUITY_HOSTED_ENCRYPTION_ACTIVE_KEY", "").strip()
+        require_encryption = flag("REQUIRE_ENCRYPTION")
+        if encryption_keys:
+            keyring = parse_keyring(encryption_keys)
+            if encryption_active not in keyring:
+                raise ValueError("active encryption key is not configured")
+        elif encryption_active or require_encryption:
+            raise ValueError("encryption is required but no keys are set")
+        byok_enabled = byok_requested
+        if byok_enabled and not encryption_keys:
+            # User keys at rest without encryption is not an option.
+            raise ValueError("BYOK requires encryption keys")
+        if byok_enabled and provider == "disabled":
+            raise ValueError("BYOK requires a configured provider kind")
+        oidc_enabled = flag("OIDC_ENABLED")
+        oidc_issuer = os.getenv("EQUITY_HOSTED_OIDC_ISSUER", "").strip()
+        oidc_audience = os.getenv("EQUITY_HOSTED_OIDC_AUDIENCE", "").strip()
+        oidc_jwks = os.getenv("EQUITY_HOSTED_OIDC_JWKS_URL", "").strip()
+        oidc_origin = os.getenv("EQUITY_HOSTED_OIDC_ORIGIN", "").strip()
+        if oidc_enabled:
+            for value in (oidc_issuer, oidc_jwks):
+                url = urlsplit(value)
+                if (url.scheme != "https" or not url.hostname
+                        or url.username or url.password):
+                    raise ValueError("OIDC endpoints must be HTTPS URLs")
+            if not oidc_audience or len(oidc_audience) > 200:
+                raise ValueError("OIDC audience is not configured")
+            if oidc_origin:
+                url = urlsplit(oidc_origin)
+                if (url.scheme != "https" or not url.hostname or url.path
+                        or url.query or url.fragment):
+                    raise ValueError("OIDC origin must be an HTTPS origin")
+        else:
+            oidc_issuer = oidc_audience = oidc_jwks = oidc_origin = ""
+        alert_webhook = os.getenv(
+            "EQUITY_HOSTED_ALERT_WEBHOOK_URL", "").strip()
+        if alert_webhook:
+            url = urlsplit(alert_webhook)
+            if (url.scheme != "https" or not url.hostname
+                    or url.username or url.password):
+                raise ValueError("alert webhook must be an HTTPS URL")
+
         def limit(name, default, maximum=100_000_000):
             value = int(os.getenv("EQUITY_HOSTED_" + name, str(default)))
             if not 1 <= value <= maximum:
@@ -251,7 +441,7 @@ class Settings:
 
         admins = frozenset(email_address(value) for value in
                            os.getenv("EQUITY_HOSTED_ADMINS", "").split(",") if value.strip())
-        return cls(environment, database_url, issuer, secret, admins, provider,
+        settings = cls(environment, database_url, issuer, secret, admins, provider,
                    limit("ACCOUNT_DAY_JOBS", 4, 100), limit("ACCOUNT_MONTH_JOBS", 30, 500),
                    limit("ACCOUNT_DAY_MICRO_USD", 450_000), limit("ACCOUNT_MONTH_MICRO_USD", 2_500_000),
                    limit("GLOBAL_DAY_MICRO_USD", 2_000_000), limit("GLOBAL_MONTH_MICRO_USD", 10_000_000),
@@ -268,4 +458,14 @@ class Settings:
                    dart_daily_limit=limit(
                        "DART_DAILY_LIMIT", DART_DAILY_LIMIT_DEFAULT, 20_000),
                    price_enabled=price_enabled,
-                   price_providers=price_providers)
+                   price_providers=price_providers,
+                   encryption_keys=encryption_keys,
+                   encryption_active_key=encryption_active,
+                   require_encryption=require_encryption,
+                   byok_enabled=byok_enabled,
+                   oidc_enabled=oidc_enabled, oidc_issuer=oidc_issuer,
+                   oidc_audience=oidc_audience, oidc_jwks_url=oidc_jwks,
+                   oidc_origin=oidc_origin,
+                   alert_webhook_url=alert_webhook)
+        settings.validate_gates()
+        return settings

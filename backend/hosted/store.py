@@ -26,7 +26,8 @@ from sqlalchemy import (
 
 from .identity import Identity, digest
 from .settings import INVITE_TTL, SESSION_TTL, Settings
-from .terms import TERMS_VERSION
+from .terms import (ENCRYPTION_STATES, consent_covers,
+                    consent_version as consent_version_token)
 
 metadata = MetaData()
 CONTROL = Table("service_control", metadata,
@@ -36,7 +37,10 @@ CONTROL = Table("service_control", metadata,
     # an operator override (including 0 = stop new AI work) is a row
     # update, never a redeploy.
     Column("global_day_micro_usd", BigInteger),
-    Column("global_month_micro_usd", BigInteger))
+    Column("global_month_micro_usd", BigInteger),
+    # Stage 4 worker heartbeat (observability): last claim-loop
+    # tick, NULL until a worker has run. No account data.
+    Column("worker_last_seen_at", BigInteger))
 PUBLIC_RATE = Table("public_rate", metadata,
     Column("provider", String(24), primary_key=True), Column("next_ms", BigInteger, nullable=False))
 # Stage 3 shared public-data cache. Rows hold only the public
@@ -91,7 +95,16 @@ SESSIONS = Table("sessions", metadata,
     # Monotonic creation order (assigned under the write gate): two
     # sign-ins in the same second share expires_at, so expiry alone
     # cannot say which session is oldest when the cap revokes.
-    Column("created_seq", BigInteger, nullable=False, server_default="0"))
+    Column("created_seq", BigInteger, nullable=False, server_default="0"),
+    # Stage 4 session self-service. public_id is the only session
+    # identifier ever shown to the owner (the digest stays server
+    # side). device_label is a coarse browser/OS family derived
+    # server-side, never the raw User-Agent; ip_hash is the gateway
+    # HMAC, never a raw IP. created_at is NULL for pre-stage-4 rows.
+    Column("public_id", String(36), unique=True),
+    Column("created_at", BigInteger),
+    Column("device_label", String(64)),
+    Column("ip_hash", String(64)))
 PORTFOLIOS = Table("portfolios", metadata,
     Column("owner_id", ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
     Column("revision", String(36), nullable=False), Column("data", JSON(none_as_null=True), nullable=False))
@@ -111,6 +124,10 @@ JOBS = Table("jobs", metadata,
     Column("created_at", BigInteger, nullable=False), Column("finished_at", BigInteger),
     Column("lease", String(36)), Column("lease_until", BigInteger),
     Column("calls", Integer, nullable=False), Column("in_flight", Boolean, nullable=False),
+    # Stage 4 BYOK funding: "operator" (default, operator key and
+    # ledger) or "byok" (the owner's own key; separate ledger
+    # bucket, never counted against operator caps).
+    Column("funding", String(8), nullable=False, server_default="operator"),
     Column("input_tokens", Integer, nullable=False), Column("output_tokens", Integer, nullable=False),
     UniqueConstraint("owner_id", "intent"))
 USAGE = Table("usage", metadata,
@@ -122,12 +139,26 @@ USAGE = Table("usage", metadata,
     # Token reservation mirroring held/spent: the job's token ceiling
     # is held at claim time and released as actuals land, so a
     # per-account token quota cannot be raced by parallel claims.
-    Column("held_tokens", BigInteger, nullable=False, server_default="0"))
+    Column("held_tokens", BigInteger, nullable=False, server_default="0"),
+    Column("funding", String(8), nullable=False, server_default="operator"))
 Index("ix_reports_owner_created", REPORTS.c.owner_id, REPORTS.c.created_at)
 CONSENTS = Table("consents", metadata,
     Column("account_id", ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
     Column("terms_version", String(40), primary_key=True),
     Column("accepted_at", BigInteger, nullable=False))
+# Stage 4 BYOK keys: ciphertext only (AES-GCM via hosted.crypto,
+# AAD-bound to the owner). The plaintext key exists only in memory
+# during a job the owner funded; it is never returned by any API.
+# fingerprint is a short hash prefix so the owner can tell which
+# key is stored without the key (or its tail) being shown.
+BYOK_KEYS = Table("byok_keys", metadata,
+    Column("owner_id", ForeignKey("accounts.id", ondelete="CASCADE"),
+           primary_key=True),
+    Column("provider", String(16), nullable=False),
+    Column("ciphertext", String(1024), nullable=False),
+    Column("fingerprint", String(16), nullable=False),
+    Column("created_at", BigInteger, nullable=False),
+    Column("updated_at", BigInteger, nullable=False))
 # Audit rows carry ids and an event name only: never portfolio, symbol,
 # email or token material. No FK, so an account_deleted row survives the
 # account it describes (as a bare id).
@@ -148,6 +179,11 @@ AUDIT_EVENTS = frozenset({
     "member_trusted", "member_force_logout", "member_blocked",
     "member_unblocked", "member_quota_changed", "global_cap_changed",
     "member_deep_changed", "bulk_action",
+    # Stage 4 self-service / BYOK. Details stay allowlisted codes;
+    # a BYOK key or its fingerprint never enters the audit log.
+    "session_revoked", "sessions_revoked_others",
+    "byok_key_set", "byok_key_deleted",
+    "alerts_dispatched",
 })
 # Admin action reasons are allowlisted codes, never free text, so a
 # reason can never smuggle portfolio/symbol/token material into the
@@ -169,8 +205,16 @@ def _reasoned(*prefixes):
 
 _AUDIT_DETAILS = {
     "report_export": frozenset({"md", "json"}),
+    # Full account export keeps detail None; the portfolio-only
+    # restore file is distinguished so the audit trail shows which
+    # file left the server.
+    "account_export": frozenset({None, "portfolio_restore"}),
     "ai_switch": frozenset({"enabled", "disabled"}),
-    "consent_recorded": frozenset({TERMS_VERSION}),
+    # Detail is the state-specific consent token, so the audit
+    # log preserves which encryption wording was consented to
+    # even after a later re-consent replaces the consent row.
+    "consent_recorded": frozenset(
+        consent_version_token(state) for state in ENCRYPTION_STATES),
     "invite_revoked": _reasoned("revoked"),
     "member_revoked": _reasoned("revoked"),
     "member_trusted": _reasoned("trusted", "untrusted"),
@@ -181,6 +225,11 @@ _AUDIT_DETAILS = {
     "global_cap_changed": _reasoned("set", "reset"),
     "member_deep_changed": _reasoned("enabled", "disabled"),
     "bulk_action": _reasoned("force_logout", "block"),
+    "session_revoked": frozenset({"self", "current"}),
+    "sessions_revoked_others": frozenset({"others"}),
+    "byok_key_set": frozenset({"set", "replaced"}),
+    "byok_key_deleted": frozenset({"deleted"}),
+    "alerts_dispatched": frozenset({"manual"}),
 }
 # actor/target are internal row ids only (accounts, invites, reports):
 # canonical UUID shape or None, never an email, symbol or free text.
@@ -424,10 +473,65 @@ class Store:
                 connection.execute("PRAGMA foreign_keys=ON")
                 connection.execute("PRAGMA busy_timeout=20000")
 
+        # Stage 4 keyring (empty = legacy plaintext, see crypto.py).
+        self.keyring = settings.keyring
+
+    # -- encrypted JSON fields (stage 4) ---------------------------
+    # Every read/write of portfolio/report content goes through
+    # these two helpers so no call site can forget a field. A
+    # decryption failure (lost/rotated-out key, tampered row)
+    # fails closed as 503 data_unavailable: the row is preserved
+    # for key recovery, never returned as garbage or partial data.
+    @staticmethod
+    def _aad_field(field, row_id):
+        # Row binding: report fields bind the report id into the
+        # GCM associated data, so a ciphertext copied into another
+        # report row (same owner, same field) will not decrypt.
+        return f"{field}:{row_id}" if row_id else field
+
+    def encode_field(self, owner_id, field, value, row_id=None):
+        return self.keyring.encrypt_json(
+            owner_id, self._aad_field(field, row_id), value)
+
+    def decode_field(self, owner_id, field, value, row_id=None):
+        from .crypto import DecryptionError
+        try:
+            return self.keyring.decrypt_json(
+                owner_id, self._aad_field(field, row_id), value)
+        except DecryptionError:
+            if not row_id:
+                raise Rejected(503, "data_unavailable") from None
+            # Pre-row-binding rows (owner+field AAD only) stay
+            # readable until reencrypt rewrites them row-bound.
+            # A row-bound ciphertext copied to another row fails
+            # both attempts, so the binding still holds for every
+            # row written by current code.
+            try:
+                return self.keyring.decrypt_json(owner_id, field, value)
+            except DecryptionError:
+                raise Rejected(503, "data_unavailable") from None
+
+    def decode_report(self, row):
+        """Plaintext report dict from a stored row (owner-scoped)."""
+        return {
+            "id": row["id"], "revision": row["revision"],
+            "created_at": row["created_at"],
+            "snapshot": self.decode_field(
+                row["owner_id"], "snapshot", row["snapshot"],
+                row_id=row["id"]),
+            "basic": self.decode_field(
+                row["owner_id"], "basic", row["basic"], row_id=row["id"]),
+            "summary": self.decode_field(
+                row["owner_id"], "summary", row["summary"],
+                row_id=row["id"]),
+            "deep": self.decode_field(
+                row["owner_id"], "deep", row["deep"], row_id=row["id"]),
+        }
+
     # Sequential schema migrations. Each step is idempotent DDL so a
     # pre-migration deployment (tables exist, no version rows) upgrades
     # in place; applied versions are recorded in schema_migrations.
-    MIGRATIONS = (1, 2, 3, 4)
+    MIGRATIONS = (1, 2, 3, 4, 5)
     BASELINE_TABLES = (CONTROL, PUBLIC_RATE, ACCOUNTS, INVITES, SESSIONS,
                        PORTFOLIOS, REPORTS, JOBS, USAGE)
 
@@ -513,6 +617,39 @@ class Store:
         PUBLIC_CACHE.create(connection, checkfirst=True)
         PUBLIC_USAGE.create(connection, checkfirst=True)
 
+    _STAGE4_COLUMNS = {
+        "service_control": (("worker_last_seen_at", "BIGINT"),),
+        "sessions": (("public_id", "VARCHAR(36)"),
+                     ("created_at", "BIGINT"),
+                     ("device_label", "VARCHAR(64)"),
+                     ("ip_hash", "VARCHAR(64)")),
+        "jobs": (("funding", "VARCHAR(8) NOT NULL DEFAULT 'operator'"),),
+        "usage": (("funding", "VARCHAR(8) NOT NULL DEFAULT 'operator'"),),
+    }
+
+    def _migrate_5(self, connection):
+        # Stage 4: session self-service fields, BYOK funding/keys,
+        # worker heartbeat. Additive only; existing rows keep their
+        # data (funding defaults to operator, session public ids
+        # are backfilled). Encrypted JSON fields need no schema
+        # change (wrapper objects in the same columns), so rolling
+        # back this migration is a code rollback plus, only if
+        # encryption was enabled, the documented decrypt-all step.
+        for table, columns in self._STAGE4_COLUMNS.items():
+            existing = {column["name"] for column in
+                        inspect(connection).get_columns(table)}
+            for name, ddl in columns:
+                if name not in existing:
+                    connection.execute(text(
+                        f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
+        BYOK_KEYS.create(connection, checkfirst=True)
+        missing = connection.execute(select(SESSIONS.c.digest).where(
+            SESSIONS.c.public_id.is_(None))).scalars().all()
+        for session_digest in missing:
+            connection.execute(update(SESSIONS).where(
+                SESSIONS.c.digest == session_digest)
+                .values(public_id=new_id()))
+
     def initialize(self):
         """Initialize/migrate the schema as a deployment step, outside API requests."""
         with self.engine.begin() as connection:
@@ -585,20 +722,67 @@ class Store:
             id=new_id(), created_at=epoch(), actor_id=actor_id,
             target_id=target_id, event=event, detail=detail))
 
-    @staticmethod
-    def consented(connection, account_id):
-        return connection.scalar(select(CONSENTS.c.accepted_at).where(
-            CONSENTS.c.account_id == account_id,
-            CONSENTS.c.terms_version == TERMS_VERSION)) is not None
+    def encryption_state(self, connection):
+        """Current terms encryption state: off/transition/on.
+
+        Keys configured but any stored field still plaintext,
+        malformed or on a key this process does not hold means
+        the deployment is only in transition, however the keys
+        are configured. Early-exits on the first such field;
+        the on state necessarily scans every field. That scan
+        runs on consent checks, which is acceptable at invite
+        scale and keeps the wording honest without a cache that
+        could disagree with the terms a client just fetched.
+        """
+        if not self.keyring.enabled:
+            return "off"
+        for _, _, _, _, row in self._field_rows(connection):
+            if row["value"] is not None and \
+                    self.keyring.classify(row["value"])[0] != "encrypted":
+                return "transition"
+        for row in connection.execute(select(BYOK_KEYS)).mappings():
+            if self.keyring.classify(row["ciphertext"])[0] != "encrypted":
+                return "transition"
+        return "on"
+
+    def consented(self, connection, account_id, state=None):
+        """Consent covers the *current* encryption wording.
+
+        A record from another state (plaintext wording before
+        encryption was enabled, encrypted wording before a
+        rollback) does not carry over; see terms.consent_covers
+        for the transition -> on exception. Data-rights routes
+        never consult this, so re-consent cannot lock an owner
+        out of export/delete.
+        """
+        if state is None:
+            state = self.encryption_state(connection)
+        recorded = connection.execute(select(CONSENTS.c.terms_version)
+                                      .where(
+            CONSENTS.c.account_id == account_id)).scalars()
+        return any(consent_covers(version, state)
+                   for version in recorded)
 
     def record_consent(self, connection, account_id):
-        if self.consented(connection, account_id):
+        state = self.encryption_state(connection)
+        if self.consented(connection, account_id, state):
             return False
+        token = consent_version_token(state)
+        # Replace any other-state record for this terms version:
+        # only the latest consented wording counts, so flipping
+        # encryption back later asks again instead of reviving
+        # an old consent. The audit log keeps each consent event
+        # (with its state token) as the history.
+        connection.execute(delete(CONSENTS).where(
+            CONSENTS.c.account_id == account_id,
+            CONSENTS.c.terms_version.in_(
+                [consent_version_token(state)
+                 for state in ENCRYPTION_STATES])))
         connection.execute(insert(CONSENTS).values(
-            account_id=account_id, terms_version=TERMS_VERSION,
+            account_id=account_id, terms_version=token,
             accepted_at=epoch()))
         self.audit(connection, account_id, account_id,
-                   "consent_recorded", TERMS_VERSION)
+                   "consent_recorded", token)
         return True
 
     def account(self, connection, identity: Identity):
@@ -610,11 +794,18 @@ class Store:
                 consent_exempt: bool = False, data_rights: bool = False):
         # data_rights is the narrowest exemption: it additionally
         # tolerates a blocked/inactive account, but only the routes
-        # that pass it (profile, logout, account export/delete) ever
-        # answer. Consent recording and every general/admin route
-        # still require an active, unblocked account, so a blocked
-        # data-rights session cannot consent its way back in, run
-        # jobs, or reach any general feature.
+        # that pass it ever answer. That scope is exactly: profile
+        # state (GET /session), logout (DELETE /session), session
+        # self-service (list/revoke/revoke-others), BYOK key
+        # deletion (DELETE /byok), account export (full and
+        # portfolio-restore) and account deletion. It is documented
+        # for operators in SECURITY.md / the runbook; adding a route
+        # here widens what a blocked or unconsented session can do
+        # and must update that documentation. Consent recording and
+        # every general/admin route still require an active,
+        # unblocked account, so a blocked data-rights session cannot
+        # consent its way back in, run jobs, or reach any general
+        # feature.
         if not sid or len(sid) != 43:
             raise Rejected(401, "session_required")
         query = select(ACCOUNTS).join(
@@ -636,7 +827,8 @@ class Store:
 
     def start_session(self, connection, identity: Identity, code: str | None,
                       consent_version: str | None = None,
-                      data_rights: bool = False) -> str:
+                      data_rights: bool = False,
+                      device_label: str | None = None) -> str:
         account = self.account(connection, identity)
         if data_rights and (code is not None or account is None):
             # Data-rights entry (export/delete without re-consenting)
@@ -680,7 +872,11 @@ class Store:
         # export/delete answer (for a blocked account, not even
         # consent recording); every general route still refuses.
         if not data_rights and not self.consented(connection, account["id"]):
-            if consent_version != TERMS_VERSION:
+            # Exact current-state token: a consent echoed from
+            # terms fetched before an encryption state flip is
+            # refused, so consent always matches seen wording.
+            if consent_version != consent_version_token(
+                    self.encryption_state(connection)):
                 raise Rejected(403, "consent_required")
             self.record_consent(connection, account["id"])
         if invite:
@@ -715,7 +911,11 @@ class Store:
         sequence = (connection.scalar(select(func.max(SESSIONS.c.created_seq))) or 0) + 1
         connection.execute(insert(SESSIONS).values(
             digest=digest(sid), owner_id=account["id"],
-            expires_at=epoch() + SESSION_TTL, revoked=False, created_seq=sequence))
+            expires_at=epoch() + SESSION_TTL, revoked=False,
+            created_seq=sequence, public_id=new_id(),
+            created_at=epoch(),
+            device_label=(device_label or None),
+            ip_hash=identity.ip_hash))
         return sid
 
     def create_invite(self, connection, address: str, issued_by: str | None = None):
@@ -733,10 +933,16 @@ class Store:
         return {"id": invite_id, "code": token, "expires_at": expires}
 
     def cancel_jobs(self, connection, condition, reason):
-        connection.execute(update(JOBS).where(condition, JOBS.c.status == "queued").values(
-            status="cancelled", reason=reason, finished_at=epoch(), cancel_requested=True))
-        connection.execute(update(JOBS).where(condition, JOBS.c.status == "running").values(
-            cancel_requested=True, reason=reason))
+        """Cancel queued jobs; flag running ones. Returns counts."""
+        queued = connection.execute(update(JOBS).where(
+            condition, JOBS.c.status == "queued").values(
+            status="cancelled", reason=reason, finished_at=epoch(),
+            cancel_requested=True)).rowcount
+        running = connection.execute(update(JOBS).where(
+            condition, JOBS.c.status == "running").values(
+            cancel_requested=True, reason=reason)).rowcount
+        return {"cancelled": queued or 0,
+                "cancel_requested": running or 0}
 
     def logout(self, connection, sid: str):
         session = digest(sid)
@@ -927,12 +1133,271 @@ class Store:
         if current != expected_revision:
             raise Rejected(409, "portfolio_changed")
         revision = new_id()
+        stored = self.encode_field(owner_id, "portfolio", data)
         if current is None:
-            connection.execute(insert(PORTFOLIOS).values(owner_id=owner_id, revision=revision, data=data))
+            connection.execute(insert(PORTFOLIOS).values(owner_id=owner_id, revision=revision, data=stored))
         else:
             connection.execute(update(PORTFOLIOS).where(PORTFOLIOS.c.owner_id == owner_id)
-                               .values(revision=revision, data=data))
+                               .values(revision=revision, data=stored))
         return {"revision": revision, "data": data}
+
+    # --- Stage 4 session self-service ------------------------------
+    def list_sessions(self, connection, owner_id, current_sid):
+        """Own live sessions only; digests never leave the server."""
+        rows = connection.execute(select(SESSIONS).where(
+            SESSIONS.c.owner_id == owner_id, ~SESSIONS.c.revoked,
+            SESSIONS.c.expires_at > epoch()).order_by(
+            SESSIONS.c.created_seq.desc())).mappings().all()
+        current = digest(current_sid) if current_sid else None
+        return [{
+            "id": row["public_id"], "current": row["digest"] == current,
+            "created_at": row["created_at"],
+            "expires_at": row["expires_at"],
+            "device_label": row["device_label"] or "알 수 없는 기기",
+            # Short prefix of the gateway IP HMAC: enough for the
+            # owner to tell networks apart, not an address.
+            "network": (row["ip_hash"][:8] if row["ip_hash"] else None),
+        } for row in rows if row["public_id"]]
+
+    def revoke_own_session(self, connection, owner_id, public_id,
+                           current_sid):
+        """Revoke one of the owner's sessions (404 for anyone else's)."""
+        row = connection.execute(select(SESSIONS).where(
+            SESSIONS.c.public_id == public_id,
+            SESSIONS.c.owner_id == owner_id, ~SESSIONS.c.revoked)
+        ).mappings().one_or_none()
+        if row is None:
+            raise Rejected(404, "not_found")
+        connection.execute(update(SESSIONS).where(
+            SESSIONS.c.digest == row["digest"]).values(revoked=True))
+        self.cancel_jobs(connection,
+                         JOBS.c.session_digest == row["digest"],
+                         "session_revoked")
+        is_current = bool(current_sid) and row["digest"] == digest(current_sid)
+        self.audit(connection, owner_id, owner_id, "session_revoked",
+                   "current" if is_current else "self")
+        return is_current
+
+    def revoke_other_sessions(self, connection, owner_id, current_sid):
+        """Revoke every own session except the current one."""
+        current = digest(current_sid) if current_sid else ""
+        rows = connection.execute(select(SESSIONS.c.digest).where(
+            SESSIONS.c.owner_id == owner_id, ~SESSIONS.c.revoked,
+            SESSIONS.c.expires_at > epoch(),
+            SESSIONS.c.digest != current)).scalars().all()
+        for session_digest in rows:
+            connection.execute(update(SESSIONS).where(
+                SESSIONS.c.digest == session_digest).values(revoked=True))
+            self.cancel_jobs(connection,
+                             JOBS.c.session_digest == session_digest,
+                             "session_revoked")
+        self.audit(connection, owner_id, owner_id,
+                   "sessions_revoked_others", "others")
+        return len(rows)
+
+    # --- Stage 4 BYOK keys -----------------------------------------
+    def byok_status(self, connection, owner_id):
+        row = connection.execute(select(BYOK_KEYS).where(
+            BYOK_KEYS.c.owner_id == owner_id)).mappings().one_or_none()
+        if row is None:
+            return None
+        return {"provider": row["provider"],
+                "fingerprint": row["fingerprint"],
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"]}
+
+    def set_byok_key(self, connection, owner_id, provider, api_key):
+        if not self.keyring.enabled:
+            raise Rejected(503, "data_unavailable")
+        from hashlib import sha256 as _sha256
+        existing = self.byok_status(connection, owner_id)
+        values = {
+            "provider": provider,
+            "ciphertext": self.keyring.encrypt_text(
+                owner_id, "byok_key", api_key),
+            # Owner-salted fingerprint: the same key registered by
+            # two accounts shows different fingerprints, and the
+            # stored value is not a bare hash of the key that a
+            # leaked row could be rainbow-checked against alone.
+            # (Rows written before this keep their old fingerprint
+            # until the key is re-registered.)
+            "fingerprint": _sha256(
+                f"{owner_id}:{api_key}".encode()).hexdigest()[:8],
+            "updated_at": epoch(),
+        }
+        if existing is None:
+            connection.execute(insert(BYOK_KEYS).values(
+                owner_id=owner_id, created_at=epoch(), **values))
+        else:
+            connection.execute(update(BYOK_KEYS).where(
+                BYOK_KEYS.c.owner_id == owner_id).values(**values))
+        self.audit(connection, owner_id, owner_id, "byok_key_set",
+                   "replaced" if existing else "set")
+        return self.byok_status(connection, owner_id)
+
+    def delete_byok_key(self, connection, owner_id):
+        removed = connection.execute(delete(BYOK_KEYS).where(
+            BYOK_KEYS.c.owner_id == owner_id)).rowcount
+        # Queued BYOK jobs must not survive deletion (a later
+        # re-registered key would otherwise resurrect work the
+        # owner believed stopped, billed to the new key); running
+        # jobs get a cancel request. Runs even when no key row
+        # existed, to clear orphaned queued BYOK rows.
+        self.cancel_jobs(
+            connection,
+            (JOBS.c.owner_id == owner_id) & (JOBS.c.funding == "byok"),
+            "byok_key_deleted")
+        if removed:
+            self.audit(connection, owner_id, owner_id,
+                       "byok_key_deleted", "deleted")
+        return bool(removed)
+
+    def byok_key(self, connection, owner_id):
+        """Plaintext key for one funded job, or None. Memory only."""
+        from .crypto import DecryptionError
+        row = connection.execute(select(BYOK_KEYS.c.ciphertext).where(
+            BYOK_KEYS.c.owner_id == owner_id)).scalar_one_or_none()
+        if row is None:
+            return None
+        try:
+            return self.keyring.decrypt_text(owner_id, "byok_key", row)
+        except DecryptionError:
+            raise Rejected(503, "data_unavailable") from None
+
+    # --- Stage 4 encryption migration / rollback -------------------
+    _ENCRYPTED_FIELDS = (("portfolios", "data", "portfolio"),
+                         ("reports", "snapshot", "snapshot"),
+                         ("reports", "basic", "basic"),
+                         ("reports", "summary", "summary"),
+                         ("reports", "deep", "deep"))
+
+    def _field_rows(self, connection):
+        tables = {"portfolios": PORTFOLIOS, "reports": REPORTS}
+        for table_name, column, field in self._ENCRYPTED_FIELDS:
+            table = tables[table_name]
+            key = table.c.owner_id if table_name == "portfolios" \
+                else table.c.id
+            for row in connection.execute(select(
+                    key.label("row_key"), table.c.owner_id,
+                    table.c[column].label("value"))).mappings():
+                yield table, key, column, field, row
+
+    def encryption_inventory(self, connection):
+        """Counts only: plaintext vs per-key encrypted fields.
+
+        BYOK key rows are included (top-level totals and a
+        byok_keys breakdown): a plaintext BYOK row -- which the
+        write path never produces -- would count as plaintext
+        here instead of hiding outside the inventory. Shape is
+        validated (crypto.Keyring.classify), not just sniffed:
+        a wrapper naming a key this process does not hold counts
+        as unknown_key and a malformed wrapper (bad nonce,
+        truncated/non-canonical ciphertext) as invalid, never as
+        encrypted. Both feed the admin alert, so undecryptable
+        rows surface instead of hiding behind a key-id count.
+        """
+        counts = {"plaintext": 0, "encrypted": {}, "null": 0,
+                  "unknown_key": 0, "invalid": 0,
+                  "byok_keys": {"total": 0, "plaintext": 0,
+                                "encrypted": {}, "unknown_key": 0,
+                                "invalid": 0}}
+
+        def tally(value, bucket=None):
+            if value is None:
+                counts["null"] += 1
+                return
+            status, key_id = self.keyring.classify(value)
+            if status == "encrypted":
+                counts["encrypted"][key_id] = \
+                    counts["encrypted"].get(key_id, 0) + 1
+                if bucket is not None:
+                    bucket["encrypted"][key_id] = \
+                        bucket["encrypted"].get(key_id, 0) + 1
+            else:
+                counts[status] += 1
+                if bucket is not None:
+                    bucket[status] += 1
+
+        for _, _, _, _, row in self._field_rows(connection):
+            tally(row["value"])
+        for row in connection.execute(select(BYOK_KEYS)).mappings():
+            counts["byok_keys"]["total"] += 1
+            tally(row["ciphertext"], counts["byok_keys"])
+        return counts
+
+    def reencrypt_all(self, connection):
+        """Convert plaintext/retired-key fields to the active key.
+
+        Idempotent and resumable: rows already on the active key
+        with row-bound AAD are skipped, so an interrupted run is
+        finished by running it again. Report fields written
+        before row binding (owner+field AAD) are rewritten
+        row-bound even on the active key. Decryption failure
+        aborts the transaction, so a missing retired key can
+        never half-convert the database.
+        """
+        if not self.keyring.enabled:
+            raise Rejected(503, "data_unavailable")
+        converted = 0
+        for table, key, column, field, row in list(
+                self._field_rows(connection)):
+            row_id = row["row_key"] if table is REPORTS else None
+            if not self.keyring.needs_reencrypt(row["value"]):
+                if not row_id or row["value"] is None:
+                    continue
+                try:
+                    self.keyring.decrypt_json(
+                        row["owner_id"],
+                        self._aad_field(field, row_id), row["value"])
+                    continue  # already row-bound on the active key
+                except Exception:
+                    pass  # legacy AAD: rewrite below
+            plain = self.decode_field(row["owner_id"], field,
+                                      row["value"], row_id=row_id)
+            connection.execute(update(table).where(
+                key == row["row_key"]).values(
+                {column: self.encode_field(row["owner_id"], field,
+                                           plain, row_id=row_id)}))
+            converted += 1
+        # BYOK ciphertexts rotate with the same keyring.
+        for row in connection.execute(select(BYOK_KEYS)).mappings().all():
+            if self.keyring.key_id_of(row["ciphertext"]) == \
+                    self.keyring.active_id:
+                continue
+            plain = self.byok_key(connection, row["owner_id"])
+            connection.execute(update(BYOK_KEYS).where(
+                BYOK_KEYS.c.owner_id == row["owner_id"]).values(
+                ciphertext=self.keyring.encrypt_text(
+                    row["owner_id"], "byok_key", plain),
+                updated_at=epoch()))
+            converted += 1
+        return converted
+
+    def decrypt_all(self, connection):
+        """Rollback: return content fields to plaintext.
+
+        BYOK keys are deleted, never decrypted to plaintext rows:
+        rolling back encryption must not leave user keys in clear.
+        The operator command requires an explicit confirmation
+        flag; see the runbook before using this.
+        """
+        converted = 0
+        for table, key, column, field, row in list(
+                self._field_rows(connection)):
+            if not self.keyring.key_id_of(row["value"]):
+                continue
+            plain = self.decode_field(
+                row["owner_id"], field, row["value"],
+                row_id=row["row_key"] if table is REPORTS else None)
+            connection.execute(update(table).where(
+                key == row["row_key"]).values({column: plain}))
+            converted += 1
+        removed = connection.execute(delete(BYOK_KEYS)).rowcount
+        return {"decrypted": converted, "byok_keys_deleted": removed}
+
+    def worker_heartbeat(self, connection):
+        connection.execute(update(CONTROL).where(CONTROL.c.id == 1)
+                           .values(worker_last_seen_at=epoch()))
 
     @staticmethod
     def owned(connection, table, owner_id, resource_id):

@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from common import NetworkError
 from market_sessions import (NEW_YORK, SEOUL, current_session, last_completed_session,
-                             truncate_incomplete)
+                             session_close_epoch, truncate_incomplete)
 from price_history_sources import (NASDAQ, NAVER_KR, NAVER_US, PROVIDER_TIMEZONES,
                                    alternate_sources, fetch_alternate, read_import)
 
@@ -32,6 +32,13 @@ MAX_ATTEMPTS = 3
 BACKOFF_BASE_SECONDS = 1.0
 BACKOFF_FACTOR = 2.0
 CACHE_TTL_SECONDS = 86400  # 1 day; also invalidated when a new session completes
+# A series whose last bar is older than the last completed session is
+# "lagging": the provider may not have published the final bar yet (or
+# the bound day was a holiday / the stock was halted -- indistinguishable
+# without a calendar). It is never recorded as complete through the
+# bound and never cached for the full TTL; this short TTL bounds both
+# the wait for the final close and holiday refetch frequency.
+LAGGING_CACHE_TTL_SECONDS = 900
 FALLBACK_CACHE_DAYS = 7
 # A freshly fetched series whose last completed session is older than
 # this is stale (delisted/halted/wrong listing), not a current series:
@@ -240,6 +247,18 @@ def trusted_exchange_timezone(zone, provider, yahoo_symbol: str, market=None) ->
     return zone if zone == expected else expected
 
 
+def complete_through_for(dates, bound: str) -> str:
+    """Honest completeness claim for a fetched series.
+
+    ``bound`` is the last completed session. When the provider has not
+    published that session's bar yet, the series is only known complete
+    through its last bar; claiming the bound would let the cache serve
+    the previous session for the full TTL and never guarantee a refetch
+    of the final close.
+    """
+    return dates[-1] if dates and dates[-1] < bound else bound
+
+
 def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
                 ttl: int, now_epoch: float, *, require_current: bool = True,
                 market=None):
@@ -257,6 +276,15 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
     ``exchange_timezone``) is a miss on both reads, so a poisoned or
     pre-fix record cannot serve a still-open session's partial bar --
     not even as the stale fallback.
+
+    A lagging record (last bar older than the bound: final bar not yet
+    published, holiday, or halt) is current only briefly and only when
+    it was fetched after the bound session completed; a record fetched
+    before that close must refetch immediately after it. This also
+    covers pre-fix records that claimed ``complete_through`` = bound
+    while missing the bound bar. The stale-fallback read
+    (``require_current=False``) is exempt from the short TTL: there an
+    older series is exactly what is wanted, with its age named.
     """
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
@@ -295,8 +323,16 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
         bound = last_completed_session(zone_name, now_epoch).isoformat()
         if complete_through > bound or dates[-1] > bound:
             return None  # claims a session that has not completed: never serve it
-        if require_current and bound > complete_through and dates[-1] < bound:
-            return None  # a session completed since the fetch; refetch its final close
+        if require_current and dates[-1] < bound:
+            # Lagging series. Serve it only as a short-lived negative
+            # cache: fetched after the bound session completed (so the
+            # provider really had not published it / it was a holiday)
+            # and younger than the lagging TTL. Otherwise a session
+            # completed since the fetch; refetch its final close.
+            if float(fetched_at) < session_close_epoch(zone_name, bound):
+                return None
+            if age >= min(ttl, LAGGING_CACHE_TTL_SECONDS):
+                return None
         adjusted = record.get("adjusted_closes")
         if (not isinstance(adjusted, list) or len(adjusted) != len(closes)
                 or any(c is not None and not _positive_number(c) for c in adjusted)):
@@ -503,7 +539,9 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
                     raise ValueError(f"오래된 가격 이력: 마지막 세션 {parsed['dates'][-1]}이(가) "
                                      f"{STALE_SERIES_DAYS}일보다 오래돼 현재 시리즈로 채택하지 않습니다.")
                 parsed["partial_session_excluded"] = partial
-                parsed["complete_through"] = last_completed_session(zone_name, now_epoch).isoformat()
+                parsed["complete_through"] = complete_through_for(
+                    parsed["dates"],
+                    last_completed_session(zone_name, now_epoch).isoformat())
             except ValueError as exc:
                 error = exc
             else:
@@ -519,8 +557,9 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
                 _check_identity(parsed, symbol, yahoo_sym, market)
                 if not _recent(parsed, today, STALE_SERIES_DAYS):
                     raise ValueError('최근 거래일 자료 없음 (오래된 시리즈)')
-                parsed["complete_through"] = last_completed_session(
-                    PROVIDER_TIMEZONES[provider], now_epoch).isoformat()
+                parsed["complete_through"] = complete_through_for(
+                    parsed["dates"], last_completed_session(
+                        PROVIDER_TIMEZONES[provider], now_epoch).isoformat())
             except NetworkError as exc:
                 detail += f' · {provider}: ' + (f'HTTP {exc.status}' if exc.status else exc.category or '연결 실패')
             except ValueError as exc:
@@ -540,7 +579,9 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
                     zone_name = _inferred_timezone(yahoo_sym, market)
                     parsed = read_import(file, last_completed_session(zone_name, now_epoch),
                                          current_session(zone_name, now_epoch))
-                    parsed["complete_through"] = last_completed_session(zone_name, now_epoch).isoformat()
+                    parsed["complete_through"] = complete_through_for(
+                        parsed["dates"],
+                        last_completed_session(zone_name, now_epoch).isoformat())
                     _check_identity(parsed, symbol, yahoo_sym, market)
                     if not _recent(parsed, today, STALE_SERIES_DAYS):
                         raise ValueError(f'최근 {STALE_SERIES_DAYS}일 내 거래일 자료가 없습니다.')

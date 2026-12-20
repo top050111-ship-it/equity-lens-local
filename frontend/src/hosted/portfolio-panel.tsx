@@ -125,7 +125,7 @@ export function PortfolioPanel({saved, draft, setDraft, dirty, preview, setPrevi
     <section className="card">
       <h2>기본 보고서</h2>
       <p>저장한 내역에서 원화 평가액, 비중과 집중도를 계산합니다. 검증된 공통 이력이 있으면 수익률 시나리오를 표시합니다.</p>
-      {dirty && <p role="alert" className="alert">저장되지 않은 변경이 있습니다. 보고서는 저장한 내역으로만 생성됩니다.</p>}
+      {dirty && <p role="alert" className="alert">저장되지 않은 변경이 있습니다. 탭을 오가는 동안은 유지되지만, 새로고침하거나 페이지를 떠나면 사라집니다. 보고서는 저장한 내역으로만 생성됩니다.</p>}
       <div className="actions">
         <button disabled={(!saved && !dirty) || busy} onClick={requestGenerate}>기본 보고서 생성·저장</button>
         {saved && !confirmDelete && <button className="secondary" disabled={busy} onClick={() => setConfirmDelete(true)}>포트폴리오 삭제</button>}

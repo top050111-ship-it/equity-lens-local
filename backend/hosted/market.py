@@ -98,12 +98,14 @@ from broker import yahoo_symbol as _yahoo_symbol_for
 from financials import (compute_metrics, deduplicate_records,
                         financial_evidence, financial_summaries)
 from market_sessions import (NEW_YORK, SEOUL, last_completed_session,
-                             truncate_incomplete)
+                             session_close_epoch, truncate_incomplete)
 from official_sources import DART, FUNDS, SEC, recent_records, safe_error
 from price_history import (CACHE_TTL_SECONDS, DEFAULT_CHART_RANGE,
-                           STALE_SERIES_DAYS, TOTAL_RETURN_CHART_RANGE,
+                           LAGGING_CACHE_TTL_SECONDS, STALE_SERIES_DAYS,
+                           TOTAL_RETURN_CHART_RANGE,
                            _check_identity, _history, _missing, _recent,
-                           chart_url, expected_exchange_timezone,
+                           chart_url, complete_through_for,
+                           expected_exchange_timezone,
                            parse_yahoo_chart, trusted_exchange_timezone)
 from price_history_sources import (BROWSER_HEADERS, NASDAQ, NASDAQ_HEADERS,
                                    NAVER_KR, NAVER_US, NAVER_US_HEADERS,
@@ -384,9 +386,18 @@ class RealMarket(MarketData):
             # Never surface a mismatched reported zone as the
             # exchange zone; the bound above already ignored it.
             parsed["exchange_timezone"] = zone
-            if (bound > parsed["complete_through"]
-                    and parsed["dates"][-1] < bound):
-                return None  # a session completed since; refetch final
+            if parsed["dates"][-1] < bound:
+                # Lagging series (final bar unpublished, holiday, or
+                # halt): current only as a short-lived negative cache
+                # fetched after the bound session completed. A record
+                # fetched before that close -- or an old record that
+                # claimed complete_through=bound without the bar --
+                # must refetch the final close, never serve the
+                # previous session for the full TTL.
+                if (fetched_at < session_close_epoch(zone, bound)
+                        or now_epoch - fetched_at
+                        >= LAGGING_CACHE_TTL_SECONDS):
+                    return None
             today = datetime.fromtimestamp(
                 now_epoch, timezone.utc).date()
             if not _recent(parsed, today, STALE_SERIES_DAYS):
@@ -397,16 +408,27 @@ class RealMarket(MarketData):
         return parsed
 
     def _store_series(self, provider, symbol, yahoo_symbol,
-                      chart_range, source_url, parsed):
+                      chart_range, source_url, parsed, now_epoch=None):
         stored = {key: parsed.get(key) for key in (
             "dates", "closes", "volumes", "adjusted_closes", "currency",
             "instrument_type", "exchange_timezone", "complete_through",
             "partial_session_excluded", "meta_symbol")}
+        # Lagging series get the short TTL at write time too, so the
+        # shared cache itself expires them; _cached_series re-checks
+        # the same bound on read for records written before this.
+        ttl = CACHE_TTL_SECONDS
+        if now_epoch is not None and parsed.get("dates"):
+            zone = self._trusted_zone(
+                parsed.get("exchange_timezone"), provider,
+                yahoo_symbol)
+            bound = last_completed_session(zone, now_epoch).isoformat()
+            if parsed["dates"][-1] < bound:
+                ttl = LAGGING_CACHE_TTL_SECONDS
         self.cache.write(
             self._price_key(provider, symbol, yahoo_symbol, chart_range),
             provider, source_url,
             json.dumps(stored, ensure_ascii=False).encode(),
-            CACHE_TTL_SECONDS)
+            ttl)
 
     def _fetch_yahoo(self, symbol, yahoo_symbol, chart_range, now_epoch,
                      market=None, deadline=None):
@@ -424,8 +446,9 @@ class RealMarket(MarketData):
         parsed["exchange_timezone"] = zone
         parsed, partial = truncate_incomplete(parsed, zone, now_epoch)
         parsed["partial_session_excluded"] = partial
-        parsed["complete_through"] = last_completed_session(
-            zone, now_epoch).isoformat()
+        parsed["complete_through"] = complete_through_for(
+            parsed["dates"],
+            last_completed_session(zone, now_epoch).isoformat())
         return parsed, chart_url(yahoo_symbol, chart_range)
 
     def _fetch_alternate(self, provider, symbol, yahoo_symbol, market,
@@ -483,8 +506,9 @@ class RealMarket(MarketData):
         series.setdefault("adjusted_closes", None)
         series.setdefault("instrument_type", None)
         series.setdefault("exchange_timezone", zone)
-        series["complete_through"] = last_completed_session(
-            zone, now_epoch).isoformat()
+        series["complete_through"] = complete_through_for(
+            series["dates"],
+            last_completed_session(zone, now_epoch).isoformat())
         return series, url
 
     def daily(self, symbol, *, yahoo_symbol, at=None, market=None,
@@ -564,7 +588,8 @@ class RealMarket(MarketData):
                 failures.append(f"{provider}: {str(exc)[:160]}")
                 continue
             self._store_series(provider, symbol, yahoo_symbol,
-                               chart_range, source_url, parsed)
+                               chart_range, source_url, parsed,
+                               now_epoch=now_epoch)
             note = ("; ".join(failures) + " · 대체 출처에서 수집했습니다."
                     if failures else None)
             return _history(symbol, yahoo_symbol, parsed, provider,

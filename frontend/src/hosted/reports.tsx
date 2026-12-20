@@ -1,9 +1,9 @@
 import { Download, Trash2 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { type PortfolioScenarios } from "@/lib/data";
 import { describe, downloadExport, reasonLabel, timestamp, won } from "./client";
 
-export type Job = {id: string; report_id: string; kind: "summary" | "deep"; status: string; reason: string | null; cancel_requested: boolean};
+export type Job = {id: string; report_id: string; kind: "summary" | "deep"; status: string; reason: string | null; cancel_requested: boolean; funding?: string};
 export type ReportItem = {id: string; created_at: number; as_of: string; position_count: number};
 type Finding = {subject: string; claim: string; evidence_ids: string[];
   counterpoint?: string; revisit_when?: string; confidence?: string};
@@ -34,7 +34,11 @@ export const DISCLAIMER = "이 보고서와 분석은 정보 제공과 개인 �
 export type Capability = {
   account_id: string; role: "admin" | "member"; email: string; synthetic: boolean; deep_allowed: boolean; deep_enabled?: boolean;
   terms_version: string; backup_retention_days: number;
-  ai_enabled: boolean; quota: {day_jobs: number; month_jobs: number};
+  ai_enabled: boolean; operator_ai_enabled?: boolean;
+  byok_ai_enabled?: boolean;
+  byok_enabled?: boolean; byok_present?: boolean;
+  encryption_enabled?: boolean; oidc_enabled?: boolean;
+  quota: {day_jobs: number; month_jobs: number};
   analysis_limits: {deep_symbols: number; summary_calls: number; deep_calls: number};
 };
 
@@ -134,12 +138,20 @@ function Deep({value}: {value: NonNullable<SavedReport["deep"]>}) {
 
 export function Reports({items, selected, jobs, profile, select, start, cancel, remove}: {
   items: ReportItem[]; selected: SavedReport | null; jobs: Job[]; profile: Capability;
-  select(id: string): void; start(kind: "summary" | "deep"): void; cancel(id: string): void; remove(): void;
+  select(id: string): void;
+  start(kind: "summary" | "deep", funding?: "operator" | "byok"): void;
+  cancel(id: string): void; remove(): void;
 }) {
   const [deleting, setDeleting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [funding, setFunding] = useState<"operator" | "byok">("operator");
+  // BYOK-only deployment: operator lane is closed, default to BYOK.
+  const operatorOpen = profile.operator_ai_enabled ?? profile.ai_enabled;
+  useEffect(() => {
+    if (!operatorOpen && profile.byok_present) setFunding("byok");
+  }, [operatorOpen, profile.byok_present]);
   const busyRef = useRef(false);
   // Local duplicate-submit guard for start/cancel/delete clicks;
   // the workspace run() guard is the second line of defence. The ref
@@ -150,7 +162,10 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
     busyRef.current = true; setBusy(true);
     action(); window.setTimeout(() => {busyRef.current = false; setBusy(false);}, 1500); };
   const selectedJobs = jobs.filter(job => job.report_id === selected?.id);
-  const canStart = profile.ai_enabled && profile.quota.day_jobs > 0 && profile.quota.month_jobs > 0;
+  const laneOpen = funding === "byok"
+    ? (profile.byok_ai_enabled ?? profile.ai_enabled) && profile.byok_present
+    : operatorOpen;
+  const canStart = Boolean(laneOpen) && profile.quota.day_jobs > 0 && profile.quota.month_jobs > 0;
   if (!selected) return <>
     <div className="heading"><div><h1>저장한 보고서</h1><p>기준일이 고정된 내 리서치 기록입니다.</p></div></div>
     <p className="disclaimer">{DISCLAIMER}</p>
@@ -199,18 +214,27 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
     <Scenarios data={base.scenario}/>
     <section className="card"><h2>AI 분석 옵션</h2>
       <p>{profile.ai_enabled ? `남은 요청 오늘 ${profile.quota.day_jobs}회 · 이달 ${profile.quota.month_jobs}회` : "현재 AI 분석이 꺼져 있습니다."}</p>
+      {profile.byok_enabled && profile.byok_present && <div className="actions" role="group" aria-label="비용 부담">
+        <button type="button" className={funding === "operator" ? "" : "secondary"}
+          aria-pressed={funding === "operator"} disabled={!operatorOpen}
+          onClick={() => setFunding("operator")}>운영자 비용{operatorOpen ? "" : " (닫힘)"}</button>
+        <button type="button" className={funding === "byok" ? "" : "secondary"}
+          aria-pressed={funding === "byok"}
+          onClick={() => setFunding("byok")}>내 API 키(BYOK)</button>
+        {funding === "byok" && <span className="muted">이 작업 비용은 등록한 개인 키로 청구됩니다.</span>}
+      </div>}
       <div className="actions">
         <button className="secondary" disabled={busy || !canStart || Boolean(selected.summary) || selectedJobs.some(job => job.kind === "summary" && activeJob(job))}
-          onClick={() => guard(() => start("summary"))}>소형 모델 요약</button>
+          onClick={() => guard(() => start("summary", funding))}>소형 모델 요약</button>
         <button disabled={busy || !canStart || !profile.deep_allowed || profile.deep_enabled === false || selected.deep?.status === "completed" || base.position_count > profile.analysis_limits.deep_symbols
                 || selectedJobs.some(job => job.kind === "deep" && activeJob(job))}
-          onClick={() => guard(() => start("deep"))}>심층 분석 실행</button>
+          onClick={() => guard(() => start("deep", funding))}>심층 분석 실행</button>
       </div>
       <p className="muted">요약 호출 {profile.analysis_limits.summary_calls}회 · 심층 종목 최대 {profile.analysis_limits.deep_symbols}개, 모델 호출 최대 {profile.analysis_limits.deep_calls}회
         {!profile.deep_allowed ? " · 심층 접근 권한 없음"
           : profile.deep_enabled === false ? " · 심층 분석이 아직 열리지 않음" : ""}</p>
       {selectedJobs.length > 0 && <ul className="report-list">{selectedJobs.map(job => <li key={job.id}>
-        <div><strong>{job.kind === "summary" ? "소형 모델 요약" : "심층 분석"} · {job.cancel_requested && activeJob(job) ? "취소 요청됨" : statusLabel[job.status]}</strong>
+        <div><strong>{job.kind === "summary" ? "소형 모델 요약" : "심층 분석"}{job.funding === "byok" ? " · BYOK" : ""} · {job.cancel_requested && activeJob(job) ? "취소 요청됨" : statusLabel[job.status]}</strong>
           {job.reason && <small>{reasonLabel(job.reason)}</small>}</div>
         {activeJob(job) && <button className="secondary" disabled={busy} onClick={() => guard(() => cancel(job.id))}>작업 취소</button>}
       </li>)}</ul>}

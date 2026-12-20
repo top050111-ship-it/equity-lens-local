@@ -30,7 +30,7 @@ from hosted.public_data import (FeedUnavailable, OfficialCacheAdapter,
 from hosted.settings import POLICIES, Settings
 from hosted.store import (PUBLIC_CACHE, PUBLIC_RATE, PUBLIC_USAGE,
                           CONTROL, REPORTS, Store, epoch)
-from hosted.terms import TERMS_VERSION, terms_payload
+from hosted.terms import TERMS_VERSION, consent_version, terms_payload
 from market_sessions import last_completed_session
 from portfolio_scenarios import scenario_report
 from official_sources import OfficialError
@@ -807,7 +807,7 @@ class DeepIntegrationTests(Stage3Case):
         self.app = create_app(self.settings, self.store)
         self.admin = Visitor(self.app, "owner")
         self.assertEqual(self.admin.post(
-            "/session", {"consent_version": TERMS_VERSION}).status_code,
+            "/session", {"consent_version": consent_version("off")}).status_code,
             204)
         self.assertEqual(self.admin.request(
             "PUT", "/admin/ai", {"enabled": True}).status_code, 204)
@@ -818,7 +818,7 @@ class DeepIntegrationTests(Stage3Case):
         member = Visitor(self.app, name)
         self.assertEqual(member.post("/session", {
             "code": invite["code"],
-            "consent_version": TERMS_VERSION}).status_code, 204)
+            "consent_version": consent_version("off")}).status_code, 204)
         if deep:
             account_id = member.get("/session").json()["account_id"]
             self.assertEqual(self.admin.request(
@@ -958,14 +958,18 @@ class DeepIntegrationTests(Stage3Case):
         self.assertEqual(refused.status_code, 403)
         # Permission granted but operator deep gate off: refused.
         dave, report_d = self.member("dave")
-        # Same store, operator deep gate closed: a fresh app over
-        # the same accounts must refuse the deep job.
-        gated = create_app(
-            replace(self.settings, deep_provider_enabled=False),
-            self.store)
+        # Operator deep gate closed on redeploy: a fresh app (and
+        # store) over the same database/accounts must refuse the
+        # deep job. create_app refuses a settings/store mismatch,
+        # so the gated settings get their own Store.
+        gated_settings = replace(self.settings,
+                                 deep_provider_enabled=False)
+        gated_store = Store(gated_settings)
+        self.addCleanup(gated_store.engine.dispose)
+        gated = create_app(gated_settings, gated_store)
         dave = Visitor(gated, "dave")
         self.assertEqual(dave.post(
-            "/session", {"consent_version": TERMS_VERSION}).status_code,
+            "/session", {"consent_version": consent_version("off")}).status_code,
             204)
         refused = dave.post("/jobs", {
             "kind": "deep", "report_id": report_d["id"],
@@ -1222,7 +1226,7 @@ class Stage3FixTests(Stage3Case):
         from hosted.analysis import STOP_WORK_REASONS
         # The allowlist, the human reasons and the codes the
         # queue/provider/analysis can raise are one set of 13.
-        self.assertEqual(len(_STOP_WORK_CODES), 13)
+        self.assertEqual(len(_STOP_WORK_CODES), 15)
         self.assertEqual(set(STOP_WORK_REASONS), set(_STOP_WORK_CODES))
         for code in sorted(_STOP_WORK_CODES):
             self.assertEqual(error_code(StopWork(code)), code)
@@ -1310,7 +1314,7 @@ class TermsTests(unittest.TestCase):
         self.assertIn("심층", joined)
         self.assertNotIn("심층 분석은 현재 실모델로 전송되지", joined)
         self.assertIn("공유 캐시", joined)
-        self.assertEqual(TERMS_VERSION, "2026-12-20-draft-5")
+        self.assertEqual(TERMS_VERSION, "2026-12-20-draft-7")
         self.assertIn("파생된 관찰·논점·경고 문구", joined)
         self.assertIn("요약은 위 비중 %만 전송하고, 심층은 비중도 "
                       "전송하지 않습니다", joined)
@@ -1319,3 +1323,45 @@ class TermsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LaggingHostedSeriesTests(Stage3Case):
+    """Inspection B P2-1, hosted side: unpublished final bar."""
+
+    def test_lagging_series_short_ttl_then_final_close(self):
+        # Monday 2026-12-21 16:05 New York (21:05 UTC): session
+        # completed, provider still returns only Friday's bar.
+        clock = [datetime(2026, 12, 21, 21, 5,
+                          tzinfo=timezone.utc).timestamp()]
+        payloads = [yahoo_payload("ACME", end=date(2026, 12, 18)),
+                    yahoo_payload("ACME", end=date(2026, 12, 21))]
+        calls = []
+
+        def transport(url, headers=None, attempts=1, timeout=20,
+                      raw=False, max_bytes=0):
+            calls.append(url)
+            return payloads[min(len(calls) - 1, 1)]
+
+        market = self.market(transport, now_fn=lambda: clock[0])
+        first = market.daily("ACME", yahoo_symbol="ACME",
+                             market="NASDAQ")
+        self.assertEqual(first["dates"][-1], "2026-12-18")
+        self.assertEqual(first["complete_through"], "2026-12-18")
+        # Pin the shared-cache row to the test clock (write uses the
+        # real clock): fetched at the pinned instant, short expiry.
+        with self.store.transaction() as db:
+            db.execute(update(PUBLIC_CACHE).values(
+                fetched_at=int(clock[0]),
+                expires_at=int(clock[0]) + 900))
+        clock[0] += 300  # inside lagging TTL: negative cache serves
+        again = market.daily("ACME", yahoo_symbol="ACME",
+                             market="NASDAQ")
+        self.assertTrue(again["cached"])
+        self.assertEqual(len(calls), 1)
+        clock[0] += 700  # past it: final close refetched, not 24h
+        later = market.daily("ACME", yahoo_symbol="ACME",
+                             market="NASDAQ")
+        self.assertFalse(later["cached"])
+        self.assertEqual(later["dates"][-1], "2026-12-21")
+        self.assertEqual(later["complete_through"], "2026-12-21")
+        self.assertEqual(len(calls), 2)

@@ -10,6 +10,9 @@ from .store import ACCOUNTS, CONTROL, INVITES, JOBS, REPORTS, SESSIONS, USAGE, R
 
 ACTIVE = ("queued", "running")
 MAX_QUEUE_AGE = 3600
+# After a BYOK budget breach the owner's BYOK lane cools down
+# before a new BYOK job may queue (see enqueue).
+BYOK_BREACH_COOLDOWN = 3600
 # After lease_until no new model call may start (begin_call still
 # enforces the original lease), but a partial packet already built
 # may still be saved for this long so slow collection does not
@@ -39,8 +42,14 @@ def periods(at):
     return day, day[:7]
 
 
-def usage_in(connection, column, period, owner_id=None):
+def usage_in(connection, column, period, owner_id=None,
+             funding="operator"):
+    # Operator ledger by default: BYOK spend is the owner's own
+    # money and must never consume operator quotas/caps (or hide
+    # inside them). Pass funding=None only for explicit totals.
     query = select(func.count(), func.coalesce(func.sum(USAGE.c.held + USAGE.c.spent), 0)).where(column == period)
+    if funding is not None:
+        query = query.where(USAGE.c.funding == funding)
     if owner_id is not None:
         query = query.where(USAGE.c.owner_id == owner_id)
     return connection.execute(query).one()
@@ -59,6 +68,7 @@ def show_job(job):
     return {key: job[key] for key in (
         "id", "report_id", "kind", "status", "reason", "cancel_requested",
         "created_at", "finished_at", "calls", "input_tokens", "output_tokens",
+        "funding",
     )}
 
 
@@ -67,19 +77,36 @@ class Queue:
         self.store = store
         # One Settings object governs a process: the app passes its
         # config explicitly so enqueue gates cannot diverge from
-        # the profile/admin view of the same gates.
+        # the profile/admin view of the same gates. A queue built
+        # over a store with different settings is refused for the
+        # same reason create_app refuses a mismatched pair.
+        if settings is not None and settings != store.settings:
+            raise ValueError("queue settings do not match store settings")
         self.settings = settings if settings is not None \
             else store.settings
 
-    def _ai_enabled(self, connection):
+    def _ai_enabled(self, connection, funding="operator"):
         # AI double gate: a configured provider (approved model +
         # operator key in platform secrets, or the synthetic mock)
         # AND the owner's switch. Either half alone keeps AI off.
-        return (self.settings.provider_configured
-                and bool(connection.scalar(select(CONTROL.c.ai_enabled))))
+        # BYOK swaps the first half for the BYOK gate (the user's
+        # own key is checked per job); the owner switch remains a
+        # kill switch for every funding source.
+        if not connection.scalar(select(CONTROL.c.ai_enabled)):
+            return False
+        if funding == "byok":
+            return self.settings.byok_configured
+        return self.settings.provider_configured
 
     def can_dispatch(self, connection, job, now):
-        if job["cancel_requested"] or not self._ai_enabled(connection):
+        if job["cancel_requested"] or not self._ai_enabled(
+                connection, job.get("funding") or "operator"):
+            return False
+        if (job.get("funding") or "operator") == "byok" \
+                and self.store.byok_status(
+                    connection, job["owner_id"]) is None:
+            # Key deleted after enqueue (or a legacy queued row):
+            # never dispatch, never fall back to the operator key.
             return False
         account = connection.execute(select(ACCOUNTS.c.deep_allowed).join(
             SESSIONS, SESSIONS.c.owner_id == ACCOUNTS.c.id
@@ -100,23 +127,79 @@ class Queue:
         return account is not None and job["report_id"] is not None and (job["kind"] != "deep" or account[0])
 
     @staticmethod
-    def _has_uncertain(connection, owner_id, exclude_job_id=None):
-        """Unsettled uncertain charge anywhere on the account."""
+    def _has_uncertain(connection, owner_id, exclude_job_id=None,
+                       funding="operator"):
+        """Unsettled uncertain charge on the account, per funding.
+
+        An uncertain BYOK charge blocks new BYOK jobs (the user's
+        own money) but not operator-funded work, and vice versa.
+        """
         query = select(USAGE.c.job_id).where(
-            USAGE.c.owner_id == owner_id, USAGE.c.uncertain)
+            USAGE.c.owner_id == owner_id, USAGE.c.uncertain,
+            USAGE.c.funding == funding)
         if exclude_job_id is not None:
             query = query.where(USAGE.c.job_id != exclude_job_id)
         return connection.execute(query.limit(1)).first() is not None
 
-    def enqueue(self, connection, owner, session, report, kind, intent):
+    def enqueue(self, connection, owner, session, report, kind, intent, funding="operator"):
+        """Queue one job; the funding contract, in order:
+
+        1. Intent idempotency: the same intent with different
+           report/kind/funding is 409 intent_conflict; the same
+           intent on a live or finished job returns that job. A
+           *cancelled* job is never returned as if queued: its
+           intent is retired and a fresh job is created below
+           (still subject to every gate), so a retry after
+           cancellation actually runs.
+        2. Active duplicate on the other funding lane: the same
+           report/kind already queued or running there is 409
+           funding_conflict. This is checked before either lane's
+           open/closed gates, so the conflict answer does not
+           depend on whether a lane happens to be open -- and no
+           path here can silently bill the other lane's key.
+        3. Lane gates (key presence, AI switch, deep permission,
+           uncertain ledger, already-saved, BYOK cooldown) apply
+           next; an active duplicate on the same lane is returned
+           only after them, exactly as before, and quota/queue
+           checks apply only to genuinely new work.
+        """
+        if funding not in ("operator", "byok"):
+            raise Rejected(422, "invalid_input")
         existing = connection.execute(select(JOBS).where(
             JOBS.c.owner_id == owner["id"], JOBS.c.intent == intent
         )).mappings().one_or_none()
         if existing is not None:
-            if existing["report_id"] != report["id"] or existing["kind"] != kind:
+            if (existing["report_id"] != report["id"]
+                    or existing["kind"] != kind
+                    or (existing.get("funding") or "operator") != funding):
                 raise Rejected(409, "intent_conflict")
-            return show_job(existing)
-        if (not self._ai_enabled(connection)
+            if existing["status"] != "cancelled":
+                return show_job(existing)
+            # Retire the cancelled row's intent (history row and
+            # any usage stay; only the idempotency key moves) so
+            # the fresh job below can take the intent. If a later
+            # gate refuses, the caller's transaction rolls this
+            # back with everything else.
+            connection.execute(update(JOBS).where(
+                JOBS.c.id == existing["id"]).values(intent=new_id()))
+        active = connection.execute(select(JOBS).where(
+            JOBS.c.owner_id == owner["id"], JOBS.c.status.in_(ACTIVE)
+        )).mappings().all()
+        active_same = None
+        for job in active:
+            if job["report_id"] == report["id"] and job["kind"] == kind:
+                if (job.get("funding") or "operator") != funding:
+                    # Same report/kind already running on the other
+                    # funding source: returning it would silently
+                    # bill the wrong key. Refuse; the caller can
+                    # wait for or cancel the active job.
+                    raise Rejected(409, "funding_conflict")
+                active_same = job
+        if funding == "byok" and self.store.byok_status(
+                connection, owner["id"]) is None:
+            # No silent fallback to the operator key, ever.
+            raise Rejected(403, "byok_key_required")
+        if (not self._ai_enabled(connection, funding)
                 or kind == "deep" and (
                     not owner["deep_allowed"]
                     or self.settings.provider == "openai"
@@ -126,7 +209,7 @@ class Queue:
             raise Rejected(403, "analysis_unavailable")
         if kind == "deep" and len(report["snapshot"]["positions"]) > DEEP_SYMBOLS:
             raise Rejected(422, "deep_symbol_limit")
-        if self._has_uncertain(connection, owner["id"]):
+        if self._has_uncertain(connection, owner["id"], funding=funding):
             # Account-wide, not per report/kind: an unsettled
             # uncertain charge blocks every new AI job until the
             # operator settles it manually, so creating a fresh
@@ -135,12 +218,36 @@ class Queue:
             raise Rejected(409, "billing_unknown")
         if report[kind] and report[kind].get("status") == "completed":
             raise Rejected(409, "analysis_already_saved")
-        active = connection.execute(select(JOBS).where(
-            JOBS.c.owner_id == owner["id"], JOBS.c.status.in_(ACTIVE)
-        )).mappings().all()
-        for job in active:
-            if job["report_id"] == report["id"] and job["kind"] == kind:
-                return show_job(job)
+        if funding == "byok":
+            # A budget breach on the user's own key stops the lane
+            # for a cooldown instead of allowing an immediate
+            # re-queue loop against a mispriced/misconfigured key.
+            # The operator lane is unaffected (and vice versa: an
+            # operator breach disables the AI switch instead).
+            breached_at = connection.scalar(select(
+                func.max(JOBS.c.finished_at)).where(
+                JOBS.c.owner_id == owner["id"],
+                JOBS.c.funding == "byok",
+                JOBS.c.reason == "provider_budget_breach"))
+            if breached_at is not None \
+                    and epoch() - breached_at < BYOK_BREACH_COOLDOWN:
+                raise Rejected(
+                    429, "provider_budget_breach",
+                    retry_after=BYOK_BREACH_COOLDOWN
+                    - (epoch() - breached_at))
+            if any(job["funding"] == "byok"
+                   and job["reason"] == "provider_budget_breach"
+                   for job in active):
+                # Breach confirmed on a still-running job whose
+                # worker crashed before finish(): the marker
+                # record_call left on the row holds the cooldown
+                # even though finished_at is not set yet. The
+                # reap preserves the reason, so the finished_at
+                # window above takes over from there.
+                raise Rejected(429, "provider_budget_breach",
+                               retry_after=BYOK_BREACH_COOLDOWN)
+        if active_same is not None:
+            return show_job(active_same)
         if len(active) >= 3 or connection.scalar(select(func.count()).select_from(JOBS).where(
             JOBS.c.status.in_(ACTIVE))) >= 50:
             raise Rejected(429, "queue_full")
@@ -154,16 +261,20 @@ class Queue:
         # allowance() counts them. The claim path still re-checks
         # under the same gate (caps may shrink after enqueue).
         limits = POLICIES[kind]
-        allowance = self.allowance(connection, owner["id"])
+        allowance = self.allowance(connection, owner["id"], funding)
         queued = connection.execute(select(
-            JOBS.c.owner_id, JOBS.c.kind).where(
+            JOBS.c.owner_id, JOBS.c.kind, JOBS.c.funding).where(
             JOBS.c.status == "queued")).mappings().all()
         own = [row for row in queued if row["owner_id"] == owner["id"]]
-        own_cost = sum(POLICIES[row["kind"]].maximum_micro_usd for row in own)
+        own_funded = [row for row in own
+                      if (row["funding"] or "operator") == funding]
+        own_cost = sum(POLICIES[row["kind"]].maximum_micro_usd
+                       for row in own_funded)
         own_tokens = sum(POLICIES[row["kind"]].input_tokens
                          + POLICIES[row["kind"]].output_tokens for row in own)
         global_cost = sum(POLICIES[row["kind"]].maximum_micro_usd
-                          for row in queued)
+                          for row in queued
+                          if (row["funding"] or "operator") == "operator")
         ceiling = limits.input_tokens + limits.output_tokens
         room = min(allowance["day_micro_usd"] - own_cost,
                    allowance["month_micro_usd"] - own_cost,
@@ -177,7 +288,8 @@ class Queue:
             raise Rejected(429, "quota_exhausted")
         job = dict(id=new_id(), owner_id=owner["id"], report_id=report["id"], session_digest=session,
                    intent=intent, kind=kind, status="queued", cancel_requested=False, created_at=epoch(),
-                   calls=0, in_flight=False, input_tokens=0, output_tokens=0)
+                   calls=0, in_flight=False, input_tokens=0, output_tokens=0,
+                   funding=funding)
         connection.execute(insert(JOBS).values(**job))
         return show_job({**job, "reason": None, "finished_at": None})
 
@@ -220,12 +332,24 @@ class Queue:
                 else control["global_month_micro_usd"]),
         }
 
-    def allowance(self, connection, owner_id):
+    def allowance(self, connection, owner_id, funding="operator"):
         day, month = periods(epoch())
-        dc, du = usage_in(connection, USAGE.c.day, day, owner_id)
-        mc, mu = usage_in(connection, USAGE.c.month, month, owner_id)
+        # Job-count quotas are shared across funding (queue
+        # fairness); money quotas/caps are operator-ledger only.
+        # A BYOK job therefore still needs job/token room but no
+        # operator money room, and its spend lands in its own
+        # ledger bucket.
+        dc, du = usage_in(connection, USAGE.c.day, day, owner_id,
+                          funding=None)
+        mc, mu = usage_in(connection, USAGE.c.month, month, owner_id,
+                          funding=None)
+        _, du = usage_in(connection, USAGE.c.day, day, owner_id)
+        _, mu = usage_in(connection, USAGE.c.month, month, owner_id)
         _, gd = usage_in(connection, USAGE.c.day, day)
         _, gm = usage_in(connection, USAGE.c.month, month)
+        byok = funding == "byok"
+        if byok:
+            du = mu = gd = gm = 0
         limits = self.effective_limits(connection, owner_id)
         if owner_id is None:
             day_tokens = month_tokens = 0
@@ -240,17 +364,23 @@ class Queue:
                 "month_jobs": max(0, limits["month_jobs"] - mc),
                 "day_tokens": token_room(limits["day_tokens"], day_tokens),
                 "month_tokens": token_room(limits["month_tokens"], month_tokens),
-                "day_micro_usd": max(0, limits["day_micro_usd"] - du),
-                "month_micro_usd": max(0, limits["month_micro_usd"] - mu),
-                "global_day_micro_usd": max(0, limits["global_day_micro_usd"] - gd),
-                "global_month_micro_usd": max(
+                # BYOK money room is the user's own budget at the
+                # provider; operator caps (even 0) do not bind it.
+                "day_micro_usd": float("inf") if byok else max(
+                    0, limits["day_micro_usd"] - du),
+                "month_micro_usd": float("inf") if byok else max(
+                    0, limits["month_micro_usd"] - mu),
+                "global_day_micro_usd": float("inf") if byok else max(
+                    0, limits["global_day_micro_usd"] - gd),
+                "global_month_micro_usd": float("inf") if byok else max(
                     0, limits["global_month_micro_usd"] - gm),
-                "room": max(0, min(limits["day_micro_usd"] - du,
+                "room": float("inf") if byok else max(0, min(
+                    limits["day_micro_usd"] - du,
                                    limits["month_micro_usd"] - mu,
                                    limits["global_day_micro_usd"] - gd,
                                    limits["global_month_micro_usd"] - gm)),
                 "limits": limits,
-                "enabled": self._ai_enabled(connection)}
+                "enabled": self._ai_enabled(connection, funding)}
 
     @staticmethod
     def _terminal(connection, job, status, reason, now):
@@ -276,8 +406,15 @@ class Queue:
                 connection.execute(update(JOBS).where(JOBS.c.id == job["id"]).values(
                     status="queued", lease=None, lease_until=None))
             else:
+                # A reason already on the row (the budget-breach
+                # marker record_call leaves) survives the reap:
+                # overwriting it with worker_interrupted would
+                # erase the BYOK cooldown after a worker crash.
                 reason = "billing_unknown" if job["in_flight"] else job["reason"] or "worker_interrupted"
-                self._terminal(connection, job, "cancelled" if job["cancel_requested"] else "failed", reason, now)
+                status = ("cancelled" if job["cancel_requested"]
+                          and reason != "provider_budget_breach"
+                          else "failed")
+                self._terminal(connection, job, status, reason, now)
         connection.execute(update(JOBS).where(JOBS.c.status == "queued", JOBS.c.created_at < now - MAX_QUEUE_AGE)
                            .values(status="cancelled", reason="queue_expired", finished_at=now))
 
@@ -291,7 +428,9 @@ class Queue:
             pending = connection.execute(select(JOBS).where(JOBS.c.status == "queued").order_by(
                 JOBS.c.created_at, JOBS.c.id)).mappings().all()
             for job in pending:
-                if self._has_uncertain(connection, job["owner_id"]):
+                if self._has_uncertain(connection, job["owner_id"],
+                                       funding=job.get("funding")
+                                       or "operator"):
                     # Queued before the uncertain charge landed:
                     # hold (do not cancel) until manual settlement;
                     # the queue-age reaper still bounds the wait.
@@ -300,7 +439,9 @@ class Queue:
                     self._terminal(connection, job, "cancelled", "analysis_unavailable", now)
                     continue
                 limits = POLICIES[job["kind"]]
-                allowance = self.allowance(connection, job["owner_id"])
+                allowance = self.allowance(
+                    connection, job["owner_id"],
+                    job.get("funding") or "operator")
                 token_ceiling = limits.input_tokens + limits.output_tokens
                 if (not allowance["day_jobs"] or not allowance["month_jobs"]
                         or allowance["room"] < limits.maximum_micro_usd
@@ -312,7 +453,8 @@ class Queue:
                 connection.execute(insert(USAGE).values(
                     job_id=job["id"], owner_id=job["owner_id"], kind=job["kind"],
                     day=day, month=month, held=limits.maximum_micro_usd,
-                    spent=0, uncertain=False, held_tokens=token_ceiling))
+                    spent=0, uncertain=False, held_tokens=token_ceiling,
+                    funding=job.get("funding") or "operator"))
                 lease = new_id()
                 connection.execute(update(JOBS).where(JOBS.c.id == job["id"]).values(
                     status="running", lease=lease, lease_until=now + limits.seconds))
@@ -334,7 +476,34 @@ class Queue:
             if job["lease_until"] <= now or not self.can_dispatch(connection, job, now):
                 raise StopWork("analysis_unavailable")
             report = self.store.owned(connection, REPORTS, job["owner_id"], job["report_id"])
-            return job["kind"], report["snapshot"], report["basic"]
+            try:
+                decoded = self.store.decode_report(report)
+            except Rejected:
+                # Lost encryption key: fail the job with the real
+                # cause, never analyse garbage or partial data.
+                raise StopWork("data_unavailable") from None
+            return job["kind"], decoded["snapshot"], decoded["basic"]
+
+    def funding_key(self, job_id, lease):
+        """(funding, plaintext BYOK key or None) for the worker.
+
+        The key is decrypted only here, only for a BYOK-funded job
+        holding a live lease, and only into worker memory. A
+        deleted key fails the job; it never falls back to the
+        operator key.
+        """
+        with self.store.transaction(read_only=True) as connection:
+            job = self._leased(connection, job_id, lease)
+            funding = job.get("funding") or "operator"
+            if funding != "byok":
+                return funding, None
+            try:
+                key = self.store.byok_key(connection, job["owner_id"])
+            except Rejected:
+                raise StopWork("data_unavailable") from None
+            if key is None:
+                raise StopWork("byok_key_required")
+            return funding, key
 
     def lease_until(self, job_id, lease):
         with self.store.transaction(read_only=True) as connection:
@@ -347,7 +516,9 @@ class Queue:
             now = epoch()
             remaining = connection.scalar(select(USAGE.c.held).where(USAGE.c.job_id == job_id))
             if self._has_uncertain(connection, job["owner_id"],
-                                   exclude_job_id=job_id):
+                                   exclude_job_id=job_id,
+                                   funding=job.get("funding")
+                                   or "operator"):
                 # A parallel job on this account went uncertain
                 # after this one started: no new paid call until
                 # manual settlement. Calls already settled on
@@ -382,8 +553,28 @@ class Queue:
             connection.execute(update(JOBS).where(JOBS.c.id == job_id).values(
                 in_flight=False, input_tokens=input_total, output_tokens=output_total))
             if breached:
-                connection.execute(update(CONTROL).values(ai_enabled=False))
-                self.store.cancel_jobs(connection, JOBS.c.id != job_id, "provider_budget_breach")
+                # Marker on the breached job itself, in the same
+                # transaction that confirms the breach: if the
+                # worker crashes before finish(), the reap keeps
+                # this reason (instead of worker_interrupted) and
+                # the BYOK cooldown survives. cancel_requested
+                # also stops any further call on this job.
+                connection.execute(update(JOBS).where(
+                    JOBS.c.id == job_id).values(
+                    reason="provider_budget_breach",
+                    cancel_requested=True))
+                if (job.get("funding") or "operator") == "byok":
+                    # The user's own budget breached: stop their
+                    # other BYOK jobs, leave operator AI untouched.
+                    self.store.cancel_jobs(
+                        connection,
+                        (JOBS.c.owner_id == job["owner_id"])
+                        & (JOBS.c.funding == "byok")
+                        & (JOBS.c.id != job_id),
+                        "provider_budget_breach")
+                else:
+                    connection.execute(update(CONTROL).values(ai_enabled=False))
+                    self.store.cancel_jobs(connection, JOBS.c.id != job_id, "provider_budget_breach")
         if breached:
             raise StopWork("provider_budget_breach")
 
@@ -410,7 +601,11 @@ class Queue:
                 status, payload, reason = "failed", None, "deadline"
             if payload is not None and status in {"completed", "partial"}:
                 connection.execute(update(REPORTS).where(REPORTS.c.id == job["report_id"],
-                    REPORTS.c.owner_id == job["owner_id"]).values({job["kind"]: {"status": status, **payload}}))
+                    REPORTS.c.owner_id == job["owner_id"]).values(
+                    {job["kind"]: self.store.encode_field(
+                        job["owner_id"], job["kind"],
+                        {"status": status, **payload},
+                        row_id=job["report_id"])}))
             self._terminal(connection, job, status, reason, now)
 
     def reconcile_unknown(self, job_id, extra_micro_usd):
@@ -425,8 +620,24 @@ class Queue:
                 held=0, held_tokens=0, uncertain=False,
                 spent=charge["spent"] + extra_micro_usd))
             if extra_micro_usd > charge["held"]:
-                connection.execute(update(CONTROL).values(ai_enabled=False))
-                self.store.cancel_jobs(connection, JOBS.c.id.is_not(None), "provider_budget_breach")
+                if (charge.get("funding") or "operator") == "operator":
+                    connection.execute(update(CONTROL).values(ai_enabled=False))
+                    self.store.cancel_jobs(connection, JOBS.c.id.is_not(None), "provider_budget_breach")
+                else:
+                    # BYOK breach confirmed at settlement: same
+                    # marker + lane stop as record_call, so the
+                    # cooldown runs from settlement and other
+                    # BYOK jobs do not keep spending on the key.
+                    connection.execute(update(JOBS).where(
+                        JOBS.c.id == job_id).values(
+                        reason="provider_budget_breach",
+                        finished_at=epoch()))
+                    self.store.cancel_jobs(
+                        connection,
+                        (JOBS.c.owner_id == charge["owner_id"])
+                        & (JOBS.c.funding == "byok")
+                        & (JOBS.c.id != job_id),
+                        "provider_budget_breach")
 
     def cleanup(self):
         # Expired shared public-cache rows and stale daily counters

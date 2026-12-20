@@ -133,8 +133,15 @@ class OpenAIProvider:
 
     summary_only = False
 
-    def __init__(self, settings, transport=None, encoder=None):
+    def __init__(self, settings, transport=None, encoder=None,
+                 api_key=None):
         self.settings = settings
+        # BYOK: an explicit per-job key replaces the operator key
+        # for this instance only. It is held in memory, sent only
+        # in the Authorization header to the approved endpoint,
+        # and never logged or repr'd.
+        self._api_key = api_key if api_key is not None \
+            else settings.provider_api_key
         self.model = settings.provider_model or MODEL
         self._transport = transport or self._https_transport
         self._encoder = encoder
@@ -254,11 +261,11 @@ class OpenAIProvider:
         # tokenizer ceiling either; quote() itself sends nothing.
         self._check_output_limit(role, output_limit)
         self.quote(role, body, schema, output_limit)
-        if not self.settings.provider_api_key:
+        if not self._api_key:
             raise StopWork("provider_not_configured")
         payload = self._payload(role, body, schema, output_limit)
         url = self.settings.provider_base_url + "/v1/responses"
-        headers = {"Authorization": "Bearer " + self.settings.provider_api_key}
+        headers = {"Authorization": "Bearer " + self._api_key}
         status, response = self._transport(url, headers, payload, seconds)
         if status != 200 or not isinstance(response, dict):
             raise BillingUncertain("provider_http_error")
