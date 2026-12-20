@@ -269,9 +269,14 @@ class TransferTests(unittest.TestCase):
             if kwargs.get('existing_path') is None:
                 try:
                     core = json.loads(path.with_suffix('.json').read_text())
-                    self.assertTrue(core['complete'])
-                    self.assertNotIn('technical_analysis', core['section_status'])
+                    # Preliminary save: labelled, never complete, and the
+                    # comparison baseline has not advanced yet.
+                    self.assertFalse(core['complete'])
+                    self.assertTrue(core['preliminary'])
+                    self.assertEqual(core['section_status']['technical_analysis']['status'], 'failed')
+                    self.assertFalse((self.folder/'research_previous.json').exists())
                     status = json.loads((self.folder/'analysis_status.json').read_text())
+                    self.assertEqual(status['status'], 'preliminary')
                     self.assertEqual(status['report'], path.name)
                 finally:
                     saved.set()
@@ -288,12 +293,16 @@ class TransferTests(unittest.TestCase):
              patch('app.save_report', side_effect=save_and_check):
             path = app.analyze_cycle(Stub(), value_snapshot(full()), config(), self.folder)
         result = json.loads(path.with_suffix('.json').read_text())
-        self.assertTrue(result['complete'])
+        # Technical analysis failed (HTTP 429): partial, with the reason
+        # in partial_reasons and the server diagnostics, not hidden.
+        self.assertFalse(result['complete'])
+        self.assertFalse(result['preliminary'])
         self.assertTrue(all(result[key]['status'] == 'ok' for key in ('portfolio', 'macro', 'synthesis')))
         self.assertEqual(result['section_status']['technical_analysis']['status'], 'failed')
         self.assertEqual(result['technical_analysis']['ACME']['reason'], 'HTTP 429')
+        self.assertIn('HTTP 429', result['partial_reasons'])
         self.assertEqual(list(path.parent.glob('*.json')), [path.with_suffix('.json')])
-        self.assertNotIn('ACME: HTTP 429', server.report(result)['diagnostics']['missing_items'])
+        self.assertIn('ACME: HTTP 429', server.report(result)['diagnostics']['missing_items'])
 
     def test_collector_failure_still_saves_partial_report(self):
         valued=value_snapshot(full())

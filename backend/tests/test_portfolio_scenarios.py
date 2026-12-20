@@ -311,7 +311,7 @@ class ScenarioReportTests(unittest.TestCase):
         self.assertIn('| 10년 연환산(CAGR) | 중앙값 12.68%', text)
         self.assertIn('모델 경로 중 손실 비율', text)
 
-    def test_price_failure_saves_complete_existing_report_and_explains_unavailability(self):
+    def test_price_failure_saves_partial_existing_report_and_explains_unavailability(self):
         source = self.output / 'frozen_portfolio.json'
         raw = full()
         raw['as_of'] = raw['positions'][0]['price_at'] = raw['fx']['validFrom'] = VALUATION_AT
@@ -319,7 +319,10 @@ class ScenarioReportTests(unittest.TestCase):
         with patch('price_history.get_price_history', side_effect=NetworkError(503)):
             app.live(config(), self.output, False, False, source_mode='cached', skip_price_refresh=True)
         packet = json.loads(next((self.output / 'reports').glob('*.json')).read_text())
-        self.assertTrue(server.report(packet)['complete'])
+        # Research stages pass, but technical analysis has no price
+        # history: the saved report is partial, not complete.
+        self.assertFalse(server.report(packet)['complete'])
+        self.assertTrue(packet['partial_reasons'])
         self.assertTrue(all(packet[role]['status'] == 'ok' for role in ('portfolio', 'macro', 'synthesis')))
         self.assertEqual(packet['portfolio_scenarios']['status'], 'unavailable')
         self.assertIn('가격 공급 조회 실패 (NetworkError)', packet['portfolio_scenarios']['price_sources'][0]['reason'])
@@ -332,7 +335,10 @@ class ScenarioReportTests(unittest.TestCase):
         with patch('price_history.get_price_history', return_value={'status': 'missing', 'reason': 'fixture'}) as get:
             path = app.analyze_cycle(Stub(), valued, {**config(), 'portfolio_scenarios': {'enabled': False}}, self.output)
         packet = json.loads(path.with_suffix('.json').read_text())
-        self.assertTrue(packet['complete'])
+        # Scenario disabled by choice, but technical analysis is missing,
+        # so the report is partial with the reason recorded.
+        self.assertFalse(packet['complete'])
+        self.assertTrue(any('fixture' in reason for reason in packet['partial_reasons']))
         self.assertEqual(packet['portfolio_scenarios']['status'], 'disabled')
         self.assertIn('설정에서 시나리오를 껐습니다', path.read_text())
         get.assert_called_once()

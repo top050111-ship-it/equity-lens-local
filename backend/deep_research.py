@@ -7,7 +7,7 @@ import json
 import re
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
-from evidence_grounding import observation_choices, numeric_tokens, numeric_issues, interpretation_issues, evidence_scope_issues, QualitativeText
+from evidence_grounding import observation_choices, numeric_tokens, numeric_issues, interpretation_issues, evidence_scope_issues, prohibited_expression_issues, QualitativeText
 from common import now, stamp
 from broker import analysis_positions
 from model_runtime import CODEX_USAGE_LIMIT, codex_usage_limited
@@ -187,6 +187,10 @@ def review_draft(model,draft,payload):
         problems += interpretation_issues(' '.join((insight.title,insight.observation))+'\n'+
             '\n'.join((insight.interpretation,insight.mechanism,insight.countercase)),
             cited,payload.get('asset_type'),insight.topic)
+        problems += prohibited_expression_issues(
+            '\n'.join((insight.title,insight.observation,insight.interpretation,
+                        insight.mechanism,insight.horizon,insight.countercase,insight.monitor)),
+            cited)
         missing = problems
         if missing:
             numeric_audit.append({'item_id':'NUM'+str(index),'accepted':False,

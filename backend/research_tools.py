@@ -69,13 +69,32 @@ def replay_report(previous, snapshot, symbols=None, model=None):
             (' 제외:', '심층 생성/', '검토를 통과한', '동일 모델의 별도', '문맥 예산으로'))]
         dossiers[c['symbol']] = d
     active_model = model or Model()
+    guard = getattr(active_model, 'budget_guard', None)
+    if guard is not None:
+        guard.begin_run()
+        guard.preflight(len(selected))
     first_call=len(getattr(active_model,'telemetry',[]))
     result = run_deep_research(active_model,valued,
         {'sources':portfolio_sources,'dossiers':dossiers,'warnings':notes},
         {'sources':macro_sources,'warnings':notes,'coverage':'이전 실행에서 수집한 독립 거시 자료'})
-    result['model'] = {'backend':getattr(active_model,'backend','fixture'),'model':getattr(active_model,'model','fixture')}
     result['diagnostics']={'runtime':runtime_info()}
-    result['research_v2']['model_calls'] = copy.deepcopy(getattr(active_model,'telemetry',[])[first_call:])
+    calls = copy.deepcopy(getattr(active_model,'telemetry',[])[first_call:])
+    result['research_v2']['model_calls'] = calls
+    from research_runtime import attach_usage, record_section_status
+    attach_usage(result, active_model, calls)
+    # Replay does not recompute technical analysis. Carry the previous
+    # report's section over explicitly, or let record_section_status mark
+    # the replay partial for the missing technical section.
+    if isinstance(previous.get('technical_analysis'), dict) and previous['technical_analysis']:
+        result['technical_analysis'] = copy.deepcopy(previous['technical_analysis'])
+        if isinstance(previous.get('price_history_status'), dict):
+            result['price_history_status'] = copy.deepcopy(previous['price_history_status'])
+        result['warnings'] = list(dict.fromkeys(result.get('warnings', []) + [
+            '기술적 분석은 이전 보고서 값을 재사용했습니다. 재분석 시점에 다시 계산하지 않았습니다.']))
+    if guard is not None:
+        result['diagnostics']['budget'] = guard.status()
+        result['budget'] = result['diagnostics']['budget']
+    record_section_status(result)
     if isinstance(getattr(active_model,'telemetry',None),list):del active_model.telemetry[:first_call]
     result['warnings'] = list(dict.fromkeys(result.get('warnings', []) + notes))
     result['research_v2']['replay'] = {'source_created_at':previous.get('created_at'),'symbols':sorted(selected),

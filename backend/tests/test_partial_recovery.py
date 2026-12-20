@@ -145,7 +145,10 @@ class PartialRecoveryTests(unittest.TestCase):
         raw=full();raw['positions'][0]['symbol']='TEST'
         with patch('official_sources.collect_official',side_effect=AssertionError('network collection')),patch('broker.Toss',side_effect=AssertionError('broker')):
             result,valued=replay_report(previous,raw,['TEST'],FixtureModel())
-        self.assertTrue(result['complete'])
+        # Replay does not recompute technical analysis and the fixture has
+        # none to carry over, so the replay is honestly partial.
+        self.assertFalse(result['complete'])
+        self.assertTrue(any('기술적 분석' in reason for reason in result['partial_reasons']))
         self.assertEqual(result['research_v2']['replay']['symbols'],['TEST'])
         self.assertIn('새 시세·공시·뉴스를 수집하지',str(result['warnings']))
 

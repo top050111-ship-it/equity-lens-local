@@ -84,5 +84,10 @@
       "asset_type": "fund",
       "sector": "fund"
     }
+  },
+  "budget": {
+    "max_calls": null,
+    "max_cost_usd": null,
+    "max_seconds": null
   }
 }

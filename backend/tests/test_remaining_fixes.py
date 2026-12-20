@@ -426,7 +426,10 @@ class SavedReportScopeTests(unittest.TestCase):
     def test_failed_link_only_preserves_all_other_company_and_macro_fields(self):
         original = copy.deepcopy(self.previous)
         fixed = self.repair()
-        self.assertTrue(fixed['complete'])
+        # The link is repaired, but the saved fixture has no technical
+        # analysis section, so the result is partial, not complete.
+        self.assertFalse(fixed['complete'])
+        self.assertTrue(any('기술적 분석' in reason for reason in fixed['partial_reasons']))
         self.assertEqual(original, self.previous)
         self.assertEqual(fixed['macro'], original['macro'])
         self.assertEqual(fixed['portfolio'], original['portfolio'])
@@ -522,7 +525,9 @@ class SavedReportScopeTests(unittest.TestCase):
             argv = ['repair_saved_links.py', '--report', str(source), '--holdings', str(holdings), '--output', str(folder / 'output')]
             with patch('sys.argv', argv), patch('repair_saved_links.Model', return_value=self.model), \
                     patch('repair_saved_links.load_env'), patch.dict(os.environ, {'LLM_BACKEND': 'ollama', 'LLM_MODEL': 'qwen3:4b'}):
-                self.assertEqual(main(), 0)
+                # Partial exit code: the fixture report has no technical
+                # analysis section to preserve.
+                self.assertEqual(main(), 2)
             self.assertEqual(before, (source.read_bytes(), holdings.read_bytes()))
             outputs = list((folder / 'output').glob('links_*.json'))
             self.assertEqual(len(outputs), 1)

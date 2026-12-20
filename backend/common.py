@@ -219,6 +219,13 @@ def load_config(path):
         canonical_url(feed.get('url'))
     for key in ('yahoo_overrides','instruments'):
         if not isinstance(config.get(key,{}),dict):raise ValueError(key+' must be an object')
+    budget=config.get('budget',{})
+    if not isinstance(budget,dict):raise ValueError('budget must be an object')
+    for key in ('max_calls','max_cost_usd','max_seconds'):
+        if key in budget and budget[key] is not None and (
+                isinstance(budget[key],bool) or not isinstance(budget[key],(int,float))
+                or not math.isfinite(budget[key]) or budget[key]<=0):
+            raise ValueError('budget.'+key+' must be a positive number or null')
     research=config.get('research',{})
     if not isinstance(research,dict):raise ValueError('research must be an object')
     for key in ('evidence_char_budget','macro_char_budget','link_char_budget','sources_per_company'):

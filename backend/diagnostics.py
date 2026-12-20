@@ -74,8 +74,17 @@ def _stage_summary(stage):
     if stage.get('status') == 'ok':
         findings = (stage.get('report') or {}).get('findings') or []
         return {'status': 'completed', 'findings': len(findings)}
-    limitations = ((stage.get('report') or {}).get('limitations') or [])
-    return {'status': 'failed', 'reason': str(limitations[0]) if limitations else 'stage failed'}
+    # The stage's own recorded cause, never limitations[0] (collection
+    # context such as the holdings date is not a failure cause).
+    reason = stage.get('reason')
+    if not reason and stage.get('failure_code'):
+        reason = '단계 실패 [' + str(stage['failure_code']) + ']'
+    if not reason:
+        limitations = ((stage.get('report') or {}).get('limitations') or [])
+        reason = next((note for note in limitations if isinstance(note, str) and any(
+            marker in note for marker in ('실패', '통과한 주장이 없어', '완료하지 못', '보류', '출처가 없습니다'))),
+            'stage failed')
+    return {'status': 'failed', 'reason': str(reason)}
 
 
 def _model_error_codes(result):
@@ -205,7 +214,13 @@ def summarize_report(result):
         sections.update(result['section_status'])
     quality = (deep or {}).get('quality') if deep is not None else None
     return {'at': now(),
-            'complete': bool(result.get('complete')),
+            # complete=True must not coexist with partial reasons or a
+            # preliminary save, including in older saved reports.
+            'complete': bool(result.get('complete')) and not result.get('partial_reasons')
+                        and not result.get('preliminary'),
+            'partial_reasons': list(result.get('partial_reasons', [])),
+            'preliminary': bool(result.get('preliminary')),
+            'usage': result.get('usage'),
             'run_id': result.get('run_id'),
             'created_at': result.get('created_at'),
             'sections': sections,

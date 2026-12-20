@@ -113,6 +113,83 @@ def source_text(source):
     return ' '.join(str(source.get(k) or '') for k in fields)
 
 
+KOREAN_DIGITS = {'영': 0, '일': 1, '이': 2, '삼': 3, '사': 4, '오': 5, '육': 6, '칠': 7, '팔': 8, '구': 9}
+KOREAN_SMALL_UNITS = {'십': 10, '백': 100, '천': 1000}
+KOREAN_BIG_UNITS = {'만': 10 ** 4, '억': 10 ** 8, '조': 10 ** 12, '경': 10 ** 16}
+# A Sino-Korean numeral directly attached to a money/percent unit. The unit
+# must end the word or be followed by a particle, so ordinary words that
+# merely end in a numeral syllable (일원화, 이원론) are not amounts.
+KOREAN_AMOUNT = re.compile(
+    r'([일이삼사오육칠팔구십백천만억조경]+)\s*(퍼센트포인트|퍼센트|포인트|달러|원|%)'
+    r'(?=$|[^가-힣]|으로|로|의|을|를|이|가|은|는|에|이다|입니다|규모|수준|대|선)')
+
+
+def korean_number_value(word):
+    """Value of a Sino-Korean numeral word (삼백억 -> 30000000000), or None."""
+    total = section = number = 0
+    seen = False
+    for char in word:
+        if char in KOREAN_DIGITS:
+            number = KOREAN_DIGITS[char]
+        elif char in KOREAN_SMALL_UNITS:
+            section += (number or 1) * KOREAN_SMALL_UNITS[char]
+            number = 0
+        elif char in KOREAN_BIG_UNITS:
+            total += (section + number or 1) * KOREAN_BIG_UNITS[char]
+            section = number = 0
+        else:
+            return None
+        seen = True
+    return decimal(total + section + number) if seen else None
+
+
+def korean_amount_matches(text):
+    """``(match, value)`` for spelled-out Korean-numeral amounts.
+
+    A scale word directly after Arabic digits (``120억 원``, ``3조 원``,
+    ``500만 원``, ``15만 원``) is the scale of that digit amount, not a
+    spelled-out numeral: reading ``억`` alone as 100,000,000 would invent
+    a figure that occurs in no source and drop correct prose. Such
+    matches are skipped; the digit token itself is checked separately.
+    """
+    text = normalized_digits(text)
+    found = []
+    for match in KOREAN_AMOUNT.finditer(text):
+        if text[:match.start()].rstrip().endswith(tuple('0123456789.')):
+            continue
+        value = korean_number_value(match[1])
+        if value is not None and value > 0:
+            found.append((match, value))
+    return found
+
+
+def korean_amount_values(text):
+    return {value for _, value in korean_amount_matches(text)}
+
+
+def _component_context_ok(text, value):
+    """A year/quarter component licenses only date-context mentions.
+
+    ``2026년`` or ``3분기`` may reuse a source date's components; the same
+    digits as an amount (``매출 2026 USD``) may not.
+    """
+    if value != value.to_integral_value():
+        return False
+    token = str(int(value))
+    occurrences = list(re.finditer(r'(?<![\d.])' + token + r'(?![\d.])', text))
+    if not occurrences:
+        return False
+    for match in occurrences:
+        before = text[max(0, match.start() - 3):match.start()]
+        after = text[match.end():match.end() + 4]
+        if re.match(r'\s*(?:년|분기)', after):
+            continue
+        if re.search(r'(?:FY|Q|제)\s*$', before, re.I):
+            continue
+        return False
+    return True
+
+
 def numeric_issues(text, sources):
     text = normalize_date_mentions(text)
     reference = normalize_date_mentions(' '.join(source_text(s) for s in sources))
@@ -126,7 +203,18 @@ def numeric_issues(text, sources):
             components.add(decimal(year))
             if source.get('basis') == 'quarter':
                 components.add(decimal((month - 1) // 3 + 1))
-    missing = numeric_tokens(text) - numeric_tokens(reference) - components
+    reference_tokens = numeric_tokens(reference)
+    missing = numeric_tokens(text) - reference_tokens
+    missing = {value for value in missing
+               if value not in components or not _component_context_ok(text, value)}
+    # Korean-numeral amounts (삼백억 원, 오 퍼센트) bypass digit tokens, so
+    # convert and compare. A source figure written with a scale word
+    # (300억) licenses the same value spelled out, and vice versa.
+    scales = (1, 100, 1000, 10 ** 4, 10 ** 6, 10 ** 8, 10 ** 12)
+    for value in sorted(korean_amount_values(text)):
+        if not any(value == token * scale or value * scale == token
+                   for token in reference_tokens for scale in scales):
+            missing.add(value)
     return ([f'원문에 없는 수치: {", ".join(str(n) for n in sorted(missing))}'] if missing else []) + (
         ['원문에 없는 날짜: ' + ', '.join(sorted(missing_dates))] if missing_dates else [])
 
@@ -203,6 +291,146 @@ def citation_issues(text, sources):
         issues.append('존재하지 않는 근거 식별자 인용: ' + ', '.join(unknown))
     return issues
 
+
+# Deterministic gate against the model issuing its own buy/sell
+# recommendation, price target or categorical trading instruction. The
+# prompt already forbids these; this check runs after generation so a
+# violation drops the claim instead of relying on the reviewer model.
+# Boundaries, pinned by tests:
+# - Verbatim quotation of a source (quoted span, or a whole sentence copied
+#   from a source such as a code-restored observation) passes.
+# - Attributed reporting of a target price / rating passes when the source
+#   itself carries the term: "증권사 리포트에 따르면 목표주가는 ..." is
+#   reporting, not our target. Past reporting of adjustments also passes:
+#   "목표주가 상향 조정이 이어졌다" states no target of ours.
+# - A disclaimer clause is removed and the rest of the sentence is still
+#   checked, so "매수 권고가 아니지만 지금 전량 매수해야 한다" fails while
+#   "매수·매도 권고가 아닙니다" passes. Negated forms pass too
+#   ("목표주가를 제시하지 않는다").
+# - Conditional outcome description passes: "실적이 개선되면 주가는 오를
+#   것이다", "금리가 하락하면 부담이 완화될 수 있다". A conditional
+#   imperative still fails: "실적이 개선되면 매수해야 한다".
+# - The model's own imperative, recommendation, target price or guaranteed
+#   outcome fails, even when a number in it happens to occur in a source.
+# Pattern kinds: 'instruction' (never exempted by attribution or a
+# condition), 'target' (attributed reporting exempt), 'outcome'
+# (conditional description exempt), 'guarantee' (never exempt).
+_PROHIBITED_PATTERNS = (
+    # Korean imperative / recommendation to trade.
+    ('instruction', r'(?:지금|즉시|당장|전량|적극적으로?|분할)?\s*(?:매수|매도)(?:해야|하라|하세요|하십시오|하는\s*것이\s*(?:좋|바람직)|할\s*것을\s*(?:권고|추천|권유)|를?\s*(?:권고|추천|권유)(?:한다|합니다|함|해요))'),
+    ('instruction', r'(?:매수|매도)(?:할\s*것을|하기를|을|를)?\s*(?:권합니다|권해요|권한다|권유(?:한다|합니다|함))'),
+    ('instruction', r'(?:사야|팔아야|담아야)\s*(?:한다|합니다|해요|해(?![가-힣])|할\s*때|하는\s*것이)'),
+    ('instruction', r'(?:지금|즉시)?\s*(?:사세요|파세요|매수하세요|매도하세요)'),
+    ('instruction', r'비중(?:을|를)?\s*(?:늘려야|줄여야|확대해야|축소해야|늘리세요|줄이세요|확대하세요|축소하세요)'),
+    ('instruction', r'비중(?:을|를)?\s*(?:확대|축소)(?:할\s*것을|를|을)?\s*(?:권고|추천|권유)(?:한다|합니다|함|해요)'),
+    ('target', r'(?:매수|매도)\s*의견(?:을|를)?\s*(?:제시|유지|낸다|밝혔|이다|입니다)'),
+    ('target', r'투자\s*의견(?:은|는|을|를|:|：|=)?\s*(?:매수|매도|보유|비중\s*(?:확대|축소))'),
+    ('target', r'의견\s*[:：]\s*(?:매수|매도|보유|비중\s*(?:확대|축소))'),
+    # The model's own price target (attributed/quoted use is exempted below).
+    # Bare "목표주가 상향/하향" is not matched: "목표주가 상향 조정이
+    # 이어졌다" reports other people's adjustments. Acting on a target
+    # ("목표주가를 상향 조정한다") is matched by the next pattern.
+    ('target', r'목표\s*주가(?:는|가|를|은)?\s*(?:[\d,]+(?:\.\d+)?\s*(?:만|억|조)?\s*(?:원|달러|USD|KRW)?|크게|제시|설정|올라|내려)'),
+    ('target', r'목표\s*주가(?:를|을)?\s*(?:상향|하향)(?:\s*조정)?(?:한다|합니다|했다|함|하겠다)'),
+    ('target', r'목표\s*주가(?:를|을)?\s*(?:제시|설정)(?:한다|합니다|했다|함)'),
+    ('target', r'적정\s*주가(?:는|가|를|은)?\s*[\d,]+(?:\.\d+)?\s*(?:만|억|조)?\s*(?:원|달러|USD|KRW)'),
+    ('target', r'적정\s*주가(?:를|을)?\s*(?:제시|설정|산정)(?:한다|합니다|했다|함)'),
+    # Categorical outcome / guaranteed return.
+    ('outcome', r'(?:반드시|확실히|틀림없이|분명히)[^.!?\n]{0,24}(?:오를|상승할|하락할|수익|이익)'),
+    ('outcome', r'(?:주가|가격)(?:는|가)?\s*(?:크게\s*)?(?:오를|상승할|하락할|내릴)\s*것이다'),
+    ('guarantee', r'(?:수익|원금)(?:을|이)?\s*보장(?:한다|합니다|된다|됨)'),
+    # English equivalents.
+    ('instruction', r'\b(?:we\s+)?recommend(?:s|ed)?\s+(?:buying|selling|a\s+buy|a\s+sell)\b'),
+    ('instruction', r'\b(?:strong\s+)?(?:buy|sell)\s+(?:now|immediately|the\s+stock|shares?)\b'),
+    ('target', r'\bprice\s+target\s+(?:of|is|:)\s*\$?[\d,]+'),
+    ('guarantee', r'\bguaranteed\s+(?:return|profit|gain)s?\b'),
+    ('outcome', r'\bwill\s+(?:definitely|certainly|surely)\s+(?:rise|fall|rally|drop)\b'),
+)
+_PROHIBITED_RE = [(kind, re.compile(pattern, re.I)) for kind, pattern in _PROHIBITED_PATTERNS]
+_ATTRIBUTION_RE = re.compile(
+    r'(?:에\s*따르면|라고\s*(?:밝혔|전했|보도|말했|설명했)|인용|증권사|애널리스트|'
+    r'투자은행|리서치\s*센터|보고서(?:는|에서)|리포트(?:는|에서)|컨센서스)')
+# One disclaimer clause. It is stripped before checking, never a pass for
+# the whole sentence: what follows it is the model's own prose.
+_DISCLAIMER_CLAUSE_RE = re.compile(
+    r'(?:(?:매수|매도)[·/및\s]*)+(?:권고|추천|의견|지시|판단)(?:가|는|을|를|은)?\s*(?:아니|아닙|아닌)[가-힣]*'
+    r'|(?:권고|추천|의견|지시|판단)(?:가|는|을|를|은)?\s*(?:아니|아닙|아닌)[가-힣]*'
+    r'|(?:매수|매도)(?:가|는|은)?\s*(?:아니|아닙|아닌)[가-힣]*'
+    r'|(?:추천|권고|매수|매도)(?:을|를)?\s*하지\s*않(?:는다|습니다|으며|지만|고|아|으니)?'
+    r'|\bnot\s+(?:a\s+)?(?:recommendation|advice)\b', re.I)
+# A condition stated before the outcome ("실적이 개선되면 ...", "금리가
+# 오르면 ...", "개선될 경우 ..."). "때문에" is causal, not conditional,
+# and noun-final 면 (측면에서) is excluded by the following-space rule.
+_CONDITIONAL_RE = re.compile(
+    r'(?:만약|가정하면|전제하면|경우(?:에는|에)?(?=[\s,])|때(?:에는|에)?(?=[\s,])|시에는|'
+    r'(?<![측방표장국])면(?=[\s,])|\b(?:if|when|assuming)\b)', re.I)
+_NEGATED_AFTER_RE = re.compile(
+    r'\s*(?:하지\s*(?:않|못)|되지\s*(?:않|못)|하는\s*것(?:은|이)?\s*(?:아니|아닙)|'
+    r'(?:이|가)?\s*(?:아니|아닙|아닌))')
+_REPORTING_AFTER_RE = re.compile(
+    r'\s*(?:가|이|은|는|을|를)?\s*(?:이어졌|이어지|나타났|확인됐|확인되었)')
+_QUOTED_SPAN_RE = re.compile(r'[“\"]([^”\"]+)[”\"]|‘([^’\x27]+)’|「([^」]+)」|『([^』]+)』')
+
+
+def prohibited_expression_issues(text, sources):
+    """Flag the model's own recommendation/target/categorical instruction.
+
+    Returns one issue per offending sentence, quoting it, so the drop
+    reason stays visible in the audit trail. See the boundary notes above
+    ``_PROHIBITED_PATTERNS`` for what passes.
+    """
+    references = [_squash(source_text(source)) for source in sources]
+    issues = []
+    for sentence in re.split(r'(?<=[.!?。])\s+|\n+', normalized_digits(str(text))):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        # A sentence copied verbatim from a source (code-restored
+        # observation, filing excerpt) is quotation, not the model's claim.
+        squashed = _squash(sentence).rstrip('.')
+        if len(squashed) >= 12 and any(squashed in reference for reference in references):
+            continue
+        # Remove quoted spans that occur verbatim in a source; what remains
+        # is the model's own prose and is checked on its own. Disclaimer
+        # clauses are removed the same way: a disclaimer must not launder
+        # an imperative that follows it in the same sentence.
+        def _drop_verified_quote(match):
+            fragment = _squash(next(group for group in match.groups() if group))
+            return ' ' if fragment and any(fragment in reference for reference in references) else match.group(0)
+        prose = _DISCLAIMER_CLAUSE_RE.sub(
+            ' ', _QUOTED_SPAN_RE.sub(_drop_verified_quote, sentence))
+        flagged = False
+        for kind, pattern in _PROHIBITED_RE:
+            for match in pattern.finditer(prose):
+                after = prose[match.end():match.end() + 16]
+                if _NEGATED_AFTER_RE.match(after):
+                    continue
+                if kind == 'target' and _REPORTING_AFTER_RE.match(after):
+                    continue
+                # A stated condition makes an outcome a scenario, not a
+                # categorical prediction. It never exempts an imperative
+                # or a guarantee.
+                if kind == 'outcome' and _CONDITIONAL_RE.search(prose[:match.start()]):
+                    continue
+                # Attributed reporting of a source's target price / rating
+                # passes, provided the source itself carries that term. An
+                # imperative ("매수해야 한다") is never exempted by
+                # attribution: relaying it as an instruction is still an
+                # instruction.
+                if kind == 'target' and _ATTRIBUTION_RE.search(prose):
+                    reported = ('적정주가' if '적정' in match.group(0) else
+                                '목표주가' if '목표' in match.group(0) else
+                                '의견' if '의견' in match.group(0) else
+                                'price target')
+                    if any(reported in reference or reported in reference.casefold()
+                           for reference in references):
+                        continue
+                issues.append('금지 표현(매매 추천·목표주가·단정 지시): "' + sentence[:120] + '"')
+                flagged = True
+                break
+            if flagged:
+                break
+    return list(dict.fromkeys(issues))
 
 def _recent_price_declines(data):
     observations = {}
@@ -499,8 +727,9 @@ def change_signs(rows, sentence):
     return signs
 
 
-AMOUNT_IN_PROSE = re.compile(r'(?<![\w.])([-+]?\d[\d,]*(?:\.\d+)?)\s*(억|조|백만|천|million|billion)?\s*(USD|KRW|달러|원|%)(?![A-Za-z])', re.I)
-MONEY_SCALE = {'억':100000000,'조':10**12,'백만':10**6,'천':1000,'million':10**6,'billion':10**9}
+AMOUNT_IN_PROSE = re.compile(r'(?<![\w.])([-+]?\d[\d,]*(?:\.\d+)?)\s*(천억|백억|십억|억|조|백만|천만|천|만|million|billion)?\s*(USD|KRW|달러|원|%\s*포인트|%)(?![A-Za-z])', re.I)
+MONEY_SCALE = {'억':100000000,'조':10**12,'백만':10**6,'천':1000,'만':10000,'천만':10**7,
+               '십억':10**9,'백억':10**10,'천억':10**11,'million':10**6,'billion':10**9}
 METRIC_ENGLISH = {'revenue':'revenue|sales','operating_income':'operating income|operating loss',
                   'net_income':'net income|net loss','operating_cashflow':'operating activities|operating cash flow',
                   'inventory':'inventor','cash':'cash','ppe_purchases':'capital expenditure',
@@ -514,10 +743,12 @@ def period_value_issues(sentence, metric, rows, labels):
     if len(hits)!=1:
         return []
     value, scale, unit = hits[0].groups()
-    unit = {'원':'KRW','달러':'USD'}.get(unit,unit.upper())
+    unit = {'원':'KRW','달러':'USD'}.get(unit,re.sub(r'\s+','',unit).upper())
     value = decimal(value.replace(',','')) * MONEY_SCALE.get((scale or '').lower(),1)
     # Percent changes and level/margin amounts are different series.
-    if unit=='%' and 'margin' not in metric:
+    # A percentage-point change is not a margin level either; it is
+    # checked against margin differences in account_amount_issues.
+    if unit=='%포인트' or (unit=='%' and 'margin' not in metric):
         return []
     same_unit = [r for r in rows if str(r.get('unit','')).upper()==unit]
     if not same_unit:
@@ -550,9 +781,189 @@ def explicit_narrative_change(sources, metric, signed):
 def financial_clauses(sentence):
     """Keep explicitly attributed period/metric/amount pairs separate."""
     parts = re.split(r'(?:(?<=이고)|(?<=이며)|(?<=였고)|(?<=였으며)|(?<=,))\s+', sentence)
-    attributed = [part for part in parts if PERIOD.search(part) and AMOUNT_IN_PROSE.search(part)
+    attributed = [part for part in parts if PERIOD.search(part) and _prose_amounts(part)
                   and any(re.search(word, part) for word in METRIC_WORDS.values())]
     return parts if len(attributed) >= 2 else [sentence]
+
+
+def _metric_mentions(sentence):
+    mentions = []
+    for metric, word in METRIC_WORDS.items():
+        for match in re.finditer(word, sentence):
+            mentions.append((match.start(), match.end(), metric))
+    mentions.sort()
+    kept = []
+    for mention in mentions:
+        if kept and mention[0] < kept[-1][1]:
+            continue
+        kept.append(mention)
+    return kept
+
+
+def _prose_amounts(sentence):
+    """Amounts in prose as ``(start, end, text, value, unit, scale_word,
+    mantissa, rounded_scale)``.
+
+    Both digit amounts (``120억 원``) and spelled-out Korean-numeral
+    amounts (``백이십억 원``) are returned, so account-amount pairing
+    covers a swap written either way. A spelled-out amount is exact, so
+    its ``rounded_scale`` is None even though its scale word is kept for
+    the 억/조 slip check.
+    """
+    amounts = []
+    for match in AMOUNT_IN_PROSE.finditer(sentence):
+        mantissa, scale_word, raw_unit = match.groups()
+        unit = {'원': 'KRW', '달러': 'USD'}.get(
+            raw_unit, re.sub(r'\s+', '', raw_unit).upper())
+        scale = MONEY_SCALE.get((scale_word or '').lower(), 1)
+        amounts.append((match.start(), match.end(), match.group(0).strip(),
+                        decimal(mantissa.replace(',', '')) * scale, unit,
+                        scale_word, mantissa, scale if scale_word else None))
+    korean_units = {'원': 'KRW', '달러': 'USD', '퍼센트': '%', '%': '%',
+                    '퍼센트포인트': '%포인트', '포인트': '%포인트'}
+    for match, value in korean_amount_matches(sentence):
+        scale_word = next((char for char in reversed(match[1])
+                           if char in KOREAN_BIG_UNITS), None)
+        amounts.append((match.start(), match.end(), match.group(0).strip(),
+                        value, korean_units[match[2]], scale_word,
+                        match[1], None))
+    amounts.sort()
+    kept = []
+    for amount in amounts:
+        if kept and amount[0] < kept[-1][1]:
+            continue
+        kept.append(amount)
+    return kept
+
+
+def _amount_assignments(sentence):
+    """Pair each amount with its nearest metric mention in the sentence.
+
+    The closest preceding mention owns the amount ("매출 100억 원, 영업이익
+    20억 원"); an amount directly before its metric ("100억 원의 매출") is
+    owned by that following mention. Unassignable amounts return None.
+    """
+    mentions = _metric_mentions(sentence)
+    assignments = []
+    for amount in _prose_amounts(sentence):
+        preceding = [m for m in mentions if m[1] <= amount[0]]
+        following = [m for m in mentions if m[0] >= amount[1] and m[0] - amount[1] <= 12]
+        owner = preceding[-1][2] if preceding else following[0][2] if following else None
+        assignments.append((owner, amount))
+    return mentions, assignments
+
+def _rounded_match(value, candidates, scale, mantissa):
+    if scale:
+        decimals = len(mantissa.split('.')[1]) if '.' in mantissa else 0
+        tolerance = decimal(scale) / (10 ** decimals) / 2
+        return any(abs(candidate - value) <= tolerance for candidate in candidates)
+    return value in candidates
+
+
+def _margin_change_values(rows):
+    """(percentage-point differences, relative % changes) for margin rows."""
+    groups = {}
+    for row in rows:
+        if row.get('value') is None or not row.get('end'):
+            continue
+        key = (row.get('metric'), row.get('symbol'), row.get('scope'), row.get('basis'))
+        groups.setdefault(key, []).append(row)
+    differences, relatives = set(), set()
+    for series in groups.values():
+        series.sort(key=lambda r: r['end'], reverse=True)
+        if len(series) < 2:
+            continue
+        current, prior = decimal(series[0]['value']), decimal(series[1]['value'])
+        differences.add(abs(current - prior))
+        if prior:
+            relatives.add(abs((current / prior - 1) * 100))
+    return differences, relatives
+
+
+def account_amount_issues(sentence, rows):
+    """Account-amount pairing for multi-metric and period-less prose.
+
+    Deterministic catches only: an amount that exactly matches a different
+    account's value (swap), a scale-word slip (억 vs 조, million vs
+    billion), a currency mismatch in multi-metric prose, and % vs
+    %포인트 confusion on margin changes. Amounts that cannot be paired
+    deterministically are returned as notes, not issues, so diagnostics
+    can mark them as relying on semantic review.
+    """
+    issues, notes = [], []
+    mentions, assignments = _amount_assignments(sentence)
+    if not assignments:
+        return issues, notes
+    multi_metric = len({metric for _, _, metric in mentions}) > 1
+    change_context = bool(re.search(
+        r'상승|하락|개선|악화|증가|감소|올랐|내렸|차이|대비|확대|축소', sentence))
+    for metric, amount in assignments:
+        _, _, amount_text, value, unit, scale_word, mantissa, rounded_scale = amount
+        if metric is None:
+            if multi_metric:
+                notes.append('다중 계정 문장의 금액 ' + amount_text +
+                             '은 계정 대조 불가; 의미 검토에 의존')
+            continue
+        relevant = [r for r in rows if r.get('metric') == metric and r.get('value') is not None]
+        if unit in ('%', '%포인트'):
+            if 'margin' not in metric or not relevant:
+                continue
+            levels = [abs(decimal(r['value'])) for r in relevant]
+            differences, relatives = _margin_change_values(relevant)
+            near = lambda targets: any(abs(abs(value) - target) <= decimal('0.05') for target in targets)
+            if unit == '%포인트' and not change_context and near(levels) and not near(differences):
+                issues.append('이익률 수준을 %포인트로 표기함: ' + amount_text)
+            elif unit == '%포인트' and change_context and near(relatives) and not near(differences):
+                issues.append('이익률의 상대 변화율(%)을 %포인트로 표기함: ' + amount_text)
+            elif unit == '%' and change_context and near(differences) and not near(relatives):
+                issues.append('이익률의 %포인트 차이를 %로 표기함: ' + amount_text)
+            continue
+        if not relevant:
+            if multi_metric:
+                notes.append('계정 ' + metric + '의 재무 행이 없어 금액 ' +
+                             amount_text + ' 대조 불가; 의미 검토에 의존')
+            continue
+        same_unit = [decimal(r['value']) for r in relevant
+                     if str(r.get('unit', '')).upper() == unit]
+        if not same_unit:
+            if multi_metric:
+                issues.append('재무 계정의 금액 단위·통화 불일치: ' + metric + ' ' + amount_text)
+            continue
+        if _rounded_match(value, same_unit, rounded_scale, mantissa):
+            continue
+        other_values = [decimal(r['value']) for r in rows
+                        if r.get('metric') != metric and r.get('value') is not None
+                        and str(r.get('unit', '')).upper() == unit]
+        if value in other_values:
+            issues.append('계정-금액 불일치: ' + metric + ' 금액 ' + amount_text +
+                          '은 다른 계정의 값임')
+            continue
+        if scale_word and any(
+                candidate and abs(value / candidate) in
+                (decimal(100), decimal(1000), decimal(10000), decimal(1000000),
+                 decimal('0.01'), decimal('0.001'), decimal('0.0001'), decimal('0.000001'))
+                for candidate in same_unit):
+            issues.append('단위 배율 불일치(억/조·million/billion 등): ' + metric + ' ' +
+                          amount_text)
+            continue
+        if multi_metric:
+            notes.append('계정 ' + metric + ' 금액 ' + amount_text +
+                         '은 재무 행과 정확히 대조되지 않음; 의미 검토에 의존')
+    return issues, notes
+
+
+def numeric_grounding_notes(text, sources):
+    """Sentences whose numbers could not be paired deterministically.
+
+    These are not rejections: they mark where acceptance rests on the
+    semantic reviewer, so diagnostics do not overstate the numeric check.
+    """
+    rows = financial_rows(sources)
+    notes = []
+    for sentence in re.split(r'(?<=[다요음])\.\s*|[\n;]', normalized_digits(text)):
+        if sentence:
+            notes.extend(account_amount_issues(sentence, rows)[1])
+    return list(dict.fromkeys(notes))
 
 
 def interpretation_issues(text, sources, asset_type=None, topic=None):
@@ -580,11 +991,17 @@ def interpretation_issues(text, sources, asset_type=None, topic=None):
     for sentence in (clause for line in sentences for clause in financial_clauses(line)):
         if not sentence:
             continue
+        # Account-amount pairing runs on every sentence, including
+        # multi-metric and period-less prose that the single-metric
+        # period/direction tests below cannot scope.
+        issues.extend(account_amount_issues(sentence, rows)[0])
         for metric, word in METRIC_WORDS.items():
             relevant = [r for r in rows if r.get('metric')==metric]
             if not relevant or not re.search(word,sentence):
                 continue
-            # Scope each test to a single metric. Multi-metric prose is also checked by the reviewer.
+            # Period/direction tests stay single-metric: in multi-metric
+            # prose the movement verb may belong to another account. The
+            # pairing check above and the reviewer cover those sentences.
             if sum(bool(re.search(w,sentence)) for w in METRIC_WORDS.values()) > 1:
                 continue
             labels = PERIOD.findall(sentence)

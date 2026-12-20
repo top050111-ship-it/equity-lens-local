@@ -226,8 +226,7 @@ def _missing_item_strings(raw):
     for item in raw if isinstance(raw, list) else []:
         if isinstance(item, str):
             items.append(item[:300])
-        elif (isinstance(item, dict) and isinstance(item.get('reason'), str)
-              and item.get('section') not in ('technical_analysis', 'price_history')):
+        elif isinstance(item, dict) and isinstance(item.get('reason'), str):
             symbol = item.get('symbol')
             reason = f"{symbol}: {item['reason']}" if isinstance(symbol, str) and symbol else item['reason']
             items.append(reason[:300])
@@ -282,13 +281,13 @@ def report(raw):
     result['sources']=sources
     for field in ('portfolio_context', 'model'):
         if isinstance(raw.get(field), dict):
-            allowed = ('holdings_source','holdings_as_of','account_checked_at','fallback_reason') if field == 'portfolio_context' else ('backend','model')
+            allowed = ('holdings_source','holdings_as_of','account_checked_at','fallback_reason') if field == 'portfolio_context' else ('backend','model','response_models','model_name_confirmed')
             result[field] = {k: raw[field][k] for k in allowed if k in raw[field]}
     if isinstance(raw.get('run_id'), str):
         result['run_id'] = raw['run_id'][:100]
     if isinstance(raw.get('diagnostics'),dict):
         diag = {}
-        for k in ('runtime','pipeline_error','model_calls','section_status'):
+        for k in ('runtime','pipeline_error','model_calls','section_status','usage','budget'):
             if k in raw['diagnostics']:
                 diag[k] = raw['diagnostics'][k]
         # v3 alignment fix: diagnostics.missing_items is written by
@@ -310,6 +309,16 @@ def report(raw):
         result['section_status'] = dict(raw['section_status'])
     if isinstance(raw.get('partial_reasons'), list):
         result['partial_reasons'] = [reason for reason in raw['partial_reasons'] if isinstance(reason, str)][:100]
+    if isinstance(raw.get('preliminary'), bool):
+        result['preliminary'] = raw['preliminary']
+    # Older saved reports may claim complete alongside partial reasons or
+    # as a preliminary save; never pass that contradiction to clients.
+    if result.get('preliminary') or result.get('partial_reasons'):
+        result['complete'] = False
+    for field in ('usage', 'budget'):
+        if isinstance(raw.get(field), dict):
+            result[field] = {k: v for k, v in raw[field].items()
+                             if isinstance(k, str) and isinstance(v, (str, int, float, bool, list, dict, type(None)))}
     if isinstance(raw.get('missing_items'), list):
         result['missing_items'] = _missing_item_strings(raw['missing_items'])[:200]
     if isinstance(raw.get('technical_analysis'), (dict, list)):

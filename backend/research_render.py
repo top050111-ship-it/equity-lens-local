@@ -95,6 +95,50 @@ def _scenario_cell(method, loss_label, status):
     return text + (' · ' + esc(method['note']) if method.get('note') else '')
 
 
+def partial_summary_lines(result):
+    """Headline status that cannot hide partial reasons.
+
+    ``complete`` alone never renders as 완료 when partial reasons or a
+    preliminary (intermediate) save are present; coverage-topic gaps are
+    named separately as a checklist, not silently dropped.
+    """
+    reasons = [str(reason) for reason in result.get('partial_reasons', []) if reason]
+    coverage = [str(item.get('reason')) for item in result.get('missing_items', [])
+                if isinstance(item, dict) and item.get('section') == 'coverage']
+    if result.get('preliminary'):
+        lines = ['분석 단계: 중간 저장본 — 기술적 분석 진행 중이며 최종본이 아닙니다.']
+    elif result.get('complete') and not reasons:
+        lines = ['분석 단계: 완료']
+    else:
+        lines = ['분석 단계: 부분 완료 — 아래 사유를 확인하세요.']
+    if reasons:
+        lines += ['', '부분 완료 사유:', *('- ' + esc(reason) for reason in reasons)]
+    if coverage:
+        lines += ['', f'미충족 검토 주제 {len(coverage)}개:', *('- ' + esc(item) for item in coverage)]
+    return lines + ['']
+
+
+def usage_summary_lines(result):
+    """Model usage/cost section; unmeasured cost is never shown as zero."""
+    from model_usage import usage_lines
+    summary = result.get('usage') or (result.get('diagnostics') or {}).get('usage')
+    lines = ['## 모델 사용량·비용', '']
+    lines += ['- ' + esc(line) for line in usage_lines(summary, result.get('model'))]
+    budget = result.get('budget') or (result.get('diagnostics') or {}).get('budget')
+    if isinstance(budget, dict) and budget.get('caps'):
+        caps = budget['caps']
+        cap_text = ', '.join(
+            f"{label} {caps[key]}" for key, label in
+            (('max_calls', '호출 상한'), ('max_cost_usd', '비용 상한 USD'), ('max_seconds', '마감 초'))
+            if caps.get(key) is not None) or '설정 없음'
+        lines.append('- 예산 상한: ' + esc(cap_text) +
+                     (f" · 예상 호출 {budget['estimated_calls']}건" if budget.get('estimated_calls') else '') +
+                     (' · 상한 도달: ' + esc(budget['exceeded']) if budget.get('exceeded') else ''))
+        for warning in budget.get('warnings', []):
+            lines.append('- 예산 경고: ' + esc(warning))
+    return lines + ['']
+
+
 def portfolio_scenario_summary(result, heading='##'):
     scenario = result.get('portfolio_scenarios')
     if not scenario:
@@ -178,7 +222,8 @@ def render_deep_report(result,snapshot):
         '**자동 생성 리서치 초안. 자료 관측·계산과 AI 검토 통과 해석을 구분합니다.**',
         '현재 공개자료를 사용합니다. 저장 수량 기준일의 과거 정보만 사용한 백테스트가 아닙니다. 현금 제외 주식 비중입니다.','',
         f"종목 분석 {q['verified_companies']}/{q['companies']} · 기업–거시 연결 {q['linked_companies']}/{q['companies']} · 통과 논점 {q['accepted_insights']}개",'',
-        '분석 단계: '+('완료' if result['complete'] else '일부 미완료 — 아래 누락·탈락 항목 확인'),'',
+        *partial_summary_lines(result),
+        *usage_summary_lines(result),
         *portfolio_scenario_summary(result),
         '비중은 아래 시세 기준의 참고치입니다. 시세 갱신 실패 시 현재 비중이 아닙니다.', '',
         '| 종목 | 주식 내 비중 | 시세 기준 | 심층 분석 | 거시 연결 |','|---|---:|---|---|---|']

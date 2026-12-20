@@ -13,7 +13,7 @@ import {FinancialEvidence,FindingText} from "./report-evidence";
 import {PortfolioScenariosSection} from "./portfolio-scenarios";
 import {TechnicalAnalysisSection} from "./technical-analysis";
 import {AppShell} from "./app-shell";
-import {agentRoles,researchRoles,blankWorkspace,formatPriceHistoryDate,formattedAt,labels,won,sectionDiagnostics,sectionStatusLabel,mainReportComplete,researchMissingItems,type Role,type Workspace,type ResearchReport,type SectionDiagnostic,type PriceHistoryStatus,packetSchema} from "@/lib/data";
+import {agentRoles,researchRoles,blankWorkspace,formatPriceHistoryDate,formattedAt,labels,won,sectionDiagnostics,sectionStatusLabel,mainReportComplete,reportHeadline,usageLines,researchMissingItems,type Role,type Workspace,type ResearchReport,type SectionDiagnostic,type PriceHistoryStatus,packetSchema} from "@/lib/data";
 import {demoSnapshot,demoReport} from "@/lib/demo";
 
 const sourceType:Record<string,string> = {news:"뉴스·요약",quote:"시세",indicator:"거시 지표",filing_index:"공시 목록",
@@ -30,7 +30,7 @@ function StatusBadge({status,label}:{status:SectionDiagnostic["status"],label?:s
 
 /** Which sections completed, which are partial/failed and why, and what is missing. */
 function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
-  const rows = sectionDiagnostics(report).filter(d => researchRoles.some(key => key === d.key));
+  const rows = sectionDiagnostics(report);
   const missing = researchMissingItems(report);
   return (
     <section className="rounded-xl border border-slate-200 bg-slate-50 p-4" aria-label="섹션 상태 및 진단">
@@ -49,11 +49,25 @@ function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
           </li>
         ))}
       </ul>
+      {!!report.partial_reasons.length && (
+        <p className="mt-2 text-xs leading-5 text-amber-800">
+          부분 완료 사유: {report.partial_reasons.join(" · ")}
+        </p>
+      )}
+      {report.preliminary && (
+        <p className="mt-2 text-xs leading-5 text-amber-800">중간 저장본입니다. 기술적 분석이 끝나기 전이라 최종본이 아닙니다.</p>
+      )}
       {!!missing.length && (
         <p className="mt-2 text-xs leading-5 text-slate-500">
           전체 부족 항목 ({missing.length}개): {missing.join(", ")}
         </p>
       )}
+      <div className="mt-3 border-t border-slate-200 pt-2">
+        <h4 className="text-xs font-semibold text-slate-700">모델 사용량·비용</h4>
+        {usageLines(report).map(line => (
+          <p key={line} className="mt-1 text-xs leading-5 text-slate-500">{line}</p>
+        ))}
+      </div>
       {!missing.length && rows.every((d) => d.status === "completed") && (
         <p className="mt-2 text-xs text-slate-500">모든 섹션이 완료되었습니다. 부족한 항목이 없습니다.</p>
       )}
@@ -156,13 +170,10 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
  const technicalLabel = technicalStatus === "failed" && diagByKey.get("price_history")?.status === "failed"
    ? "가격 이력 부족" : undefined;
  const currentJobReport = !!r?.run_id && r.run_id === data.job?.id;
- const technicalPending = currentJobReport && pending && !technicalStatus;
+ const technicalPending = !!r?.preliminary || (currentJobReport && pending && !technicalStatus);
  const technicalError = currentJobReport ? data.job?.technical_error : undefined;
  const baseComplete = !!r && mainReportComplete(r);
- const agentStatus = r
-   ? baseComplete ? "보고서 완료"
-     : researchRoles.every(key => diagByKey.get(key)?.status === "failed") ? "분석 실패" : "부분 완료"
-   : online ? "연결됨" : "연결 대기";
+ const agentStatus = r ? reportHeadline(r) : online ? "연결됨" : "연결 대기";
  return <AppShell active={demo?"demo":"dashboard"} user={user}><Toaster richColors position="bottom-right"/>
   <header className="page-heading"><div><div className="eyebrow">INVESTMENT RESEARCH CONSOLE</div><h1>{demo?"리서치 콘솔":"내 포트폴리오"}</h1><p>기업과 시장을 따로 읽고, 근거를 함께 검토합니다.</p></div><div className="flex gap-2 flex-wrap">{!demo&&<Button variant="outline" onClick={()=>refresh()} aria-label="최신 자료 불러오기"><RefreshCw size={16}/>새로고침</Button>}<Button onClick={analyze} disabled={busy||pending||(manual&&!data.snapshot)} className="h-11 px-5"><Play size={15}/>{pending?"분석 진행 중":demo?"시연 보고서 열기":"ANALYZE · 분석 요청"}</Button></div></header>
   {!demo&&<nav aria-label="포트폴리오 선택" className="mb-4 flex flex-wrap gap-2">

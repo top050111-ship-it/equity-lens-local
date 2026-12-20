@@ -57,13 +57,15 @@ def render_report(result, snapshot, demo=False):
     if result.get('research_v2') and not demo:
         from research_render import render_deep_report
         return render_deep_report(result, snapshot)
+    from research_render import partial_summary_lines, usage_summary_lines
     lines = ['# ' + ('[가상 데이터 · AI 미호출] ' if demo else '') + '주식 리서치 보고서', '',
              '작성: ' + result['created_at'],
              '포트폴리오 기준: ' + snapshot['as_of'], '',
              '**실제 투자 판단에 사용하는 보고서가 아닌 기능 시연입니다.**' if demo else
              '**자동 생성 초안입니다. 원문 구절 대조·의미 검토를 거쳤어도 주장의 사실성을 보장하지 않습니다.**', '',
-             '분석 단계: ' + ('완료' if result['complete'] else '일부 미완료 — 단계별 결과 확인'),
+             *partial_summary_lines(result),
              '주식 내 비중 기준이며 현금·채권·옵션을 포함한 전체 자산 배분이 아닙니다.', '',
+             *usage_summary_lines(result),
              '| 종목 | 주식 내 비중 | 시세 상태 |', '|---|---:|---|']
     for p in snapshot['positions']:
         lines.append(f"| {md(p['symbol'])} | {p['weight_pct']:.2f}% | {md(p['price_quality'])} |")
@@ -116,9 +118,13 @@ def save_report(result, snapshot, output, demo=False, *, existing_path=None):
         'holdings_as_of': snapshot['as_of'],
         'account_checked_at': snapshot.get('account_checked_at'),
         'fallback_reason': snapshot.get('fallback_reason')}
+    preliminary = bool(result.get('preliminary'))
     state=None
-    if existing_path is None and result.get('research_v2'):
+    if result.get('research_v2'):
         from research_render import update_changes
+        # Compute the change list for rendering, but only a final save
+        # advances the comparison baseline. A preliminary (pre-technical)
+        # save that crashes must not consume the baseline.
         state=update_changes(result, output, persist=False)
     # Render and serialize before making any report/baseline visible.
     text = render_report(result, snapshot, demo)
@@ -126,10 +132,12 @@ def save_report(result, snapshot, output, demo=False, *, existing_path=None):
     write_private(output / 'reports' / (filename + '.md'), text)
     write_private(output / 'reports' / (filename + '.json'), json_text)
     write_private(output / 'latest_report.md', text)
-    if state:write_private(output/'research_previous.json',state)
+    if state and not preliminary:write_private(output/'research_previous.json',state)
     # Readers use this pointer to select a matching JSON/Markdown pair.
-    write_private(output / 'analysis_status.json', {'status': 'ok' if result['complete'] else 'partial',
-                                                   'at': result['created_at'], 'report': filename + '.md'})
+    # A preliminary save is labelled as such, never as a final result.
+    write_private(output / 'analysis_status.json',
+                  {'status': 'preliminary' if preliminary else 'ok' if result['complete'] else 'partial',
+                   'at': result['created_at'], 'report': filename + '.md'})
     return output / 'reports' / (filename + '.md')
 
 
@@ -140,7 +148,7 @@ def analyze_cycle(model, snapshot, config, output):
     def publish_base_report(result):
         nonlocal path
         path = save_report(result, snapshot, output)
-        print('기본 보고서 저장 · 기술적 분석 진행 중', flush=True)
+        print('중간 보고서 저장(최종본 아님) · 기술적 분석 진행 중', flush=True)
 
     result = collect_research(model, snapshot, config, on_base_report=publish_base_report)
     path = save_report(result, snapshot, output, existing_path=path)
@@ -206,6 +214,9 @@ def demo(output):
 def live(config, output, watch, stream, *, snapshot_only=False,
          simulate_empty=False, import_holdings=None, source_mode='live',
          holdings=None, skip_price_refresh=False, freeze_holdings=False, replace_frozen=False):
+    if watch and not snapshot_only:
+        from budget_guard import load_budget_settings, require_watch_caps
+        require_watch_caps(os.getenv('LLM_BACKEND', 'ollama'), load_budget_settings(config))
     if not snapshot_only and os.getenv('LLM_BACKEND') == 'codex':
         check_codex_ready()
     output = Path(output)
