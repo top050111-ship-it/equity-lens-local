@@ -22,6 +22,7 @@ const errors: Record<string, string> = {
   worker_interrupted: "분석 작업이 중단되었습니다.",
   analysis_interrupted: "분석을 계속할 수 없습니다.",
   queue_expired: "작업 대기 시간이 만료되었습니다.",
+  invalid_response: "서버 응답 형식이 예상과 다릅니다. 다시 불러와 주세요.",
 };
 
 export class ApiError extends Error {
@@ -33,7 +34,43 @@ export const describe = (error: unknown) => error instanceof Error ? error.messa
 export const reasonLabel = (reason: string) => errors[reason] ?? reason;
 export const apiUrl = (route: string) => "/api/hosted" + route;
 
-export async function api<T>(route: string, method = "GET", body?: unknown): Promise<T> {
+// Minimal response validation: the hosted API is same-origin, but a
+// gateway error page, a stale deploy or a schema drift must surface as
+// a readable error here instead of crashing a panel mid-render (or,
+// worse, being trusted as portfolio/report data). Validators check
+// only the fields the UI dereferences unconditionally.
+export const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+const isString = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0;
+const isNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+export const validSession = (value: unknown) => isRecord(value) &&
+  ["login", "invitation"].includes(String(value.state)) ||
+  (isRecord(value) && value.state === "authenticated" && isString(value.account_id) &&
+   isString(value.email) && (value.role === "admin" || value.role === "member") &&
+   isRecord(value.quota) && isNumber(value.quota.day_jobs) && isNumber(value.quota.month_jobs) &&
+   isRecord(value.analysis_limits));
+export const validSavedPortfolio = (value: unknown) => value === null ||
+  (isRecord(value) && isString(value.revision) && isRecord(value.data) &&
+   Array.isArray(value.data.positions) && isString(value.data.as_of));
+export const validReportList = (value: unknown) => Array.isArray(value) &&
+  value.every(item => isRecord(item) && isString(item.id) && isNumber(item.created_at) &&
+    isString(item.as_of) && isNumber(item.position_count));
+export const validJobList = (value: unknown) => Array.isArray(value) &&
+  value.every(item => isRecord(item) && isString(item.id) && isString(item.status) &&
+    (item.kind === "summary" || item.kind === "deep"));
+export const validSavedReport = (value: unknown) => isRecord(value) && isString(value.id) &&
+  isRecord(value.basic) && isString(value.basic.as_of) && isRecord(value.basic.scenario) &&
+  isRecord(value.snapshot) && Array.isArray(value.snapshot.positions);
+export const validInvite = (value: unknown) => isRecord(value) && isString(value.code);
+export const validAdminState = (value: unknown) => isRecord(value) &&
+  Array.isArray(value.members) && Array.isArray(value.invites) &&
+  Array.isArray(value.usage) && isRecord(value.queue);
+
+export async function api<T>(route: string, method = "GET", body?: unknown,
+                             validate?: (value: unknown) => boolean): Promise<T> {
   const response = await fetch(apiUrl(route), {
     method, credentials: "same-origin", cache: "no-store",
     headers: body === undefined ? undefined : {"Content-Type": "application/json"},
@@ -42,9 +79,14 @@ export async function api<T>(route: string, method = "GET", body?: unknown): Pro
   if (response.status === 204) return undefined as T;
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new ApiError(response.status, data.error ?? "service_unavailable");
+    throw new ApiError(response.status, isRecord(data) && isString(data.error)
+      ? data.error : "service_unavailable");
   }
-  return await response.json() as T;
+  const data: unknown = await response.json().catch(() => {
+    throw new ApiError(response.status, "invalid_response");
+  });
+  if (validate && !validate(data)) throw new ApiError(response.status, "invalid_response");
+  return data as T;
 }
 export const won = (n: string | null) => n === null ? "—" : "₩" + Number(n).toLocaleString("ko-KR", {maximumFractionDigits: 0});
 export const timestamp = (seconds: number) => new Intl.DateTimeFormat("ko-KR", {

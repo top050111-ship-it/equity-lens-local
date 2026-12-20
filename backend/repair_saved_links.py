@@ -200,12 +200,39 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
     return result
 
 
+PAID_BACKENDS = ('openai', 'codex')
+
+
+def resolve_backend(cli_backend=None, cli_model=None, confirm_paid=False, environ=None):
+    """Backend/model for a repair run, from the operator only.
+
+    The saved report's ``model`` metadata must never decide this: a
+    report produced by a paid backend would otherwise silently re-arm
+    paid calls on every repair. Defaults to the local backend; a paid
+    backend (CLI or environment) needs ``--confirm-paid``.
+    """
+    environ = os.environ if environ is None else environ
+    backend = cli_backend or environ.get('LLM_BACKEND') or 'ollama'
+    model = cli_model or environ.get('LLM_MODEL') or (
+        'qwen3:4b' if backend == 'ollama' else None)
+    if backend in PAID_BACKENDS and not confirm_paid:
+        raise ValueError(
+            f'유료 백엔드({backend})로 복구하려면 --confirm-paid를 지정하세요. '
+            '저장 보고서의 모델 메타데이터는 백엔드 결정에 사용하지 않습니다.')
+    return backend, model
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--report', required=True, help='기존 data/reports/*.json')
     parser.add_argument('--holdings', required=True, help='기존 ../data/frozen_portfolio.json; 읽기만 수행')
     parser.add_argument('--output', default=str(Path(__file__).resolve().parent.parent / 'data' / 'link_repairs'))
     parser.add_argument('--symbols', nargs='+', help='지정하지 않으면 오류가 있는 종목만 자동 선택')
+    parser.add_argument('--backend', choices=('ollama', 'openai', 'codex'),
+                        help='기본값은 환경 LLM_BACKEND 또는 ollama. 보고서 메타데이터는 사용하지 않음')
+    parser.add_argument('--model', help='기본값은 환경 LLM_MODEL 또는 백엔드 기본 모델')
+    parser.add_argument('--confirm-paid', action='store_true',
+                        help='유료 백엔드(openai/codex) 호출을 명시적으로 확인')
     args = parser.parse_args()
     report_path = Path(args.report).expanduser().resolve()
     output = Path(args.output).expanduser().resolve()
@@ -218,10 +245,14 @@ def main():
     required = {c['symbol'] for c in previous['research_v2']['companies']}
     if not required <= {p['symbol'] for p in snapshot['positions']}:
         parser.error('저장 보고서의 종목을 모두 포함하는 보유 파일이 필요합니다.')
-    saved_model = previous.get('model', {})
-    os.environ.setdefault('LLM_BACKEND', saved_model.get('backend', 'ollama'))
-    os.environ.setdefault('LLM_MODEL', saved_model.get('model', 'qwen3:4b'))
-    model = Model()
+    try:
+        backend, model_name = resolve_backend(args.backend, args.model,
+                                              args.confirm_paid)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f'복구 백엔드: {backend}' + (f' / {model_name}' if model_name else '')
+          + ' (저장 보고서 메타데이터와 무관하게 결정)', flush=True)
+    model = Model(backend=backend, model=model_name) if model_name else Model(backend=backend)
     output.mkdir(parents=True, exist_ok=True)
     model.diagnostic_path = output / 'link_repair_calls.jsonl'
     repaired = repair_result(previous, model, symbols=args.symbols, snapshot=snapshot)

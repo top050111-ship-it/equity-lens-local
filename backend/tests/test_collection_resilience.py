@@ -310,6 +310,46 @@ class OfficialRetryTests(ResilienceCase):
         self.assertEqual(caught.exception.status, 503)
         self.assertGreater(common.provider_gate.cooldown_remaining("dart"), 100.0)
 
+    def test_single_attempt_5xx_long_retry_after_still_rests_provider(self):
+        # PR 3 recheck P3: with attempts=1 there is no retry branch,
+        # but a 503 + long Retry-After must still open the circuit.
+        with patch("common._open_url", side_effect=http_error(503, retry_after=600)) as opener:
+            with self.assertRaises(NetworkError) as caught:
+                common.request("https://data.sec.gov/submissions/CIK1.json",
+                               attempts=1, sleep=lambda _: None)
+        opener.assert_called_once()
+        self.assertEqual(caught.exception.status, 503)
+        self.assertGreater(common.provider_gate.cooldown_remaining("sec"), 500.0)
+        # The next fresh call fails fast instead of re-hitting SEC.
+        with patch("common._open_url") as opener:
+            with self.assertRaises(NetworkError) as caught:
+                common.request("https://data.sec.gov/submissions/CIK2.json",
+                               attempts=1, sleep=lambda _: None)
+        opener.assert_not_called()
+        self.assertEqual(caught.exception.category, "circuit_open")
+
+    def test_single_attempt_5xx_short_retry_after_still_rests_provider(self):
+        # attempts=1 with a short Retry-After: no retry branch runs,
+        # but the provider still rests for the window it asked for,
+        # so the next caller does not re-hit it immediately.
+        with patch("common._open_url", side_effect=http_error(503, retry_after=5)) as opener:
+            with self.assertRaises(NetworkError) as caught:
+                common.request("https://data.sec.gov/submissions/CIK1.json",
+                               attempts=1, sleep=lambda _: None)
+        opener.assert_called_once()
+        self.assertEqual(caught.exception.status, 503)
+        self.assertEqual(caught.exception.retry_after, 5.0)
+        remaining = common.provider_gate.cooldown_remaining("sec")
+        self.assertGreater(remaining, 2.0)
+        self.assertLessEqual(remaining, 5.0)
+        # A fresh call inside the rest fails fast without a socket.
+        with patch("common._open_url") as opener:
+            with self.assertRaises(NetworkError) as caught:
+                common.request("https://data.sec.gov/submissions/CIK2.json",
+                               attempts=1, sleep=lambda _: None)
+        opener.assert_not_called()
+        self.assertEqual(caught.exception.category, "circuit_open")
+
     def test_collectors_long_retry_after_gives_up_to_fallback(self):
         # Collectors cap a slept wait at 15s; Retry-After=120 abandons
         # the retry (label carries it) instead of retrying at 15s.

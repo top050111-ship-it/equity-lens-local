@@ -11,6 +11,7 @@ import time
 import uuid
 import hashlib
 import platform
+import threading
 from pathlib import Path
 from typing import TypeVar
 from pydantic import BaseModel, ValidationError
@@ -19,6 +20,9 @@ from model_usage import record_openai_usage
 
 Output = TypeVar('Output', bound=BaseModel)
 CLOUD_BACKENDS = ('openai', 'codex')
+# Serializes diagnostic appends (and their size trim) within this
+# process so parallel model calls cannot interleave a rewrite.
+_DIAGNOSTIC_LOCK = threading.Lock()
 
 
 def runtime_info():
@@ -365,8 +369,17 @@ def generate(model, system, payload, output_type: type[Output], role, request_fn
             # Failure to save diagnostics must not replace the actual model error.
             try:
                 path=Path(log_path);path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-                fd=os.open(path,os.O_WRONLY|os.O_APPEND|os.O_CREAT,0o600)
-                os.fchmod(fd,0o600)
-                with os.fdopen(fd,'a',encoding='utf-8') as f:
-                    f.write(json.dumps(event,ensure_ascii=False,allow_nan=False)+'\n');f.flush();os.fsync(f.fileno())
+                with _DIAGNOSTIC_LOCK:
+                    # A single append-only log (worker/replay) must
+                    # not grow without bound between retention runs:
+                    # trim to the newest half-cap of lines first.
+                    try:
+                        from retention import retention_settings, trim_jsonl
+                        cap=retention_settings()['diagnostic_max_bytes']
+                        if cap:trim_jsonl(path,cap,keep_bytes=cap//2)
+                    except Exception:pass
+                    fd=os.open(path,os.O_WRONLY|os.O_APPEND|os.O_CREAT,0o600)
+                    os.fchmod(fd,0o600)
+                    with os.fdopen(fd,'a',encoding='utf-8') as f:
+                        f.write(json.dumps(event,ensure_ascii=False,allow_nan=False)+'\n');f.flush();os.fsync(f.fileno())
             except OSError:event['diagnostic_write_failed']=True

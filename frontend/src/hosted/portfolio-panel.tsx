@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { FileUp, Plus, Save, Trash2 } from "lucide-react";
 import { type Basis, type ParsedPortfolioFile, type Portfolio, type Row, type SavedPortfolio,
          ACCOUNT_EXPORT_MAX_BYTES, currency, emptyRow, markets, parsePortfolioFileDetailed,
@@ -23,6 +23,7 @@ export function PortfolioPanel({saved, draft, setDraft, dirty, preview, setPrevi
 }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmGenerate, setConfirmGenerate] = useState(false);
 
@@ -31,8 +32,12 @@ export function PortfolioPanel({saved, draft, setDraft, dirty, preview, setPrevi
   }
 
   async function run(action: () => Promise<void>) {
-    setBusy(true); setError("");
-    try { await action(); } catch (err) { setError(describe(err)); } finally { setBusy(false); }
+    // duplicate-submit guard on the ref: state alone lets a same-tick
+    // double submit through before the re-render disables buttons.
+    if (busyRef.current) return;
+    busyRef.current = true; setBusy(true); setError("");
+    try { await action(); } catch (err) { setError(describe(err)); }
+    finally { busyRef.current = false; setBusy(false); }
   }
 
   async function fileInput(file?: File) {
@@ -123,8 +128,8 @@ export function PortfolioPanel({saved, draft, setDraft, dirty, preview, setPrevi
       {dirty && <p role="alert" className="alert">저장되지 않은 변경이 있습니다. 보고서는 저장한 내역으로만 생성됩니다.</p>}
       <div className="actions">
         <button disabled={(!saved && !dirty) || busy} onClick={requestGenerate}>기본 보고서 생성·저장</button>
-        {saved && !confirmDelete && <button className="secondary" onClick={() => setConfirmDelete(true)}>포트폴리오 삭제</button>}
-        {confirmDelete && <><button className="danger" onClick={() => void run(remove)}>삭제 확인</button>
+        {saved && !confirmDelete && <button className="secondary" disabled={busy} onClick={() => setConfirmDelete(true)}>포트폴리오 삭제</button>}
+        {confirmDelete && <><button className="danger" disabled={busy} onClick={() => void run(remove)}>삭제 확인</button>
           <button className="secondary" onClick={() => setConfirmDelete(false)}>취소</button></>}
       </div>
       {confirmGenerate && <div className="notice" role="alert">

@@ -1,6 +1,9 @@
 **
 !backend/
 !backend/*.py
+# The legacy Streamlit UI was removed (PR 4); never ship it even if a
+# stray copy reappears in a working tree.
+backend/app_web_legacy.py
 !backend/hosted/
 !backend/hosted/*.py
 !backend/hosted/requirements.txt

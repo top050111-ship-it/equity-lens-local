@@ -1,14 +1,27 @@
-"""Durable account and report records. All application transactions share a write gate."""
+"""Durable account and report records.
+
+Write transactions share a single-row write gate: quota, session and
+policy invariants are checked-and-set inside it, so writes serialize
+by design (the known bottleneck; no network/model work runs inside).
+Read-only transactions bypass that application gate. On PostgreSQL
+they run as repeatable-read snapshots alongside writers; on SQLite
+they only skip the gate — the database file lock (rollback journal,
+no WAL) still makes a reader and a writer wait for each other, up to
+the busy timeout.
+"""
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
 import secrets
+import threading
 import time
 from uuid import uuid4
 
 from sqlalchemy import (
     JSON, BigInteger, Boolean, Column, ForeignKey, Index, Integer, MetaData, String,
-    Table, UniqueConstraint, create_engine, delete, event, insert, select, text, update,
+    Table, UniqueConstraint, create_engine, delete, event, func, insert, inspect,
+    select, text, update,
 )
 
 from .identity import Identity, digest
@@ -31,7 +44,11 @@ INVITES = Table("invites", metadata,
 SESSIONS = Table("sessions", metadata,
     Column("digest", String(64), primary_key=True),
     Column("owner_id", ForeignKey("accounts.id", ondelete="CASCADE"), index=True, nullable=False),
-    Column("expires_at", BigInteger, nullable=False, index=True), Column("revoked", Boolean, nullable=False))
+    Column("expires_at", BigInteger, nullable=False, index=True), Column("revoked", Boolean, nullable=False),
+    # Monotonic creation order (assigned under the write gate): two
+    # sign-ins in the same second share expires_at, so expiry alone
+    # cannot say which session is oldest when the cap revokes.
+    Column("created_seq", BigInteger, nullable=False, server_default="0"))
 PORTFOLIOS = Table("portfolios", metadata,
     Column("owner_id", ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True),
     Column("revision", String(36), nullable=False), Column("data", JSON(none_as_null=True), nullable=False))
@@ -76,12 +93,149 @@ def epoch() -> int:
     return int(time.time())
 
 
+class AttemptLimiter:
+    """Progressive delay for invite/session attempts, never a lockout.
+
+    Consecutive failures for one (kind, email) key grow the required
+    wait before the next attempt (0.5s, 1s, 2s, ... capped). The wait
+    is slept through, not rejected: a legitimate user with the right
+    code is delayed by at most the cap, so an attacker cannot lock a
+    victim out by failing on purpose — they only slow themselves.
+    A success resets the key. State is per-process and bounded.
+
+    Attempts reserve a slot atomically before waiting: concurrent
+    attempts for one key queue at least ``spacing`` apart instead of
+    all reading the same remaining delay and bursting through
+    together (the parallel bypass). A single attempt's wait is still
+    capped, and the queue horizon is clamped to one cap ahead, so a
+    flood cannot push the key's schedule far into the future — once
+    it stops, the next legitimate attempt waits at most the cap.
+    Waiting is async in the API (``await_turn``), so delayed attempts
+    hold a coroutine, not a thread-pool thread.
+    """
+
+    MAX_KEYS = 4096
+    # Beyond this many concurrent waiters for one key (or in total),
+    # extra attempts still wait the capped delay but no longer extend
+    # the reserved queue: waiter state stays bounded under a flood.
+    MAX_WAITERS_PER_KEY = 128
+    MAX_WAITERS = 1024
+
+    def __init__(self, cap_seconds=8.0, *, clock=time.monotonic, sleep=time.sleep):
+        self.cap = float(cap_seconds)
+        self._clock, self._sleep = clock, sleep
+        self._custom_sleep = sleep is not time.sleep
+        self._lock = threading.Lock()
+        # key -> [failures, last_failure, next_slot, waiters]
+        self._state = {}
+        self._waiters = 0
+
+    @property
+    def spacing(self):
+        return min(0.5, self.cap) if self.cap > 0 else 0.0
+
+    def delay_for(self, failures):
+        if failures <= 0:
+            return 0.0
+        return min(self.cap, 0.5 * 2 ** (failures - 1))
+
+    def _entry(self, key):
+        entry = self._state.get(key)
+        if entry is None:
+            if len(self._state) >= self.MAX_KEYS:
+                oldest = min(self._state, key=lambda k: self._state[k][1])
+                del self._state[oldest]
+            entry = self._state[key] = [0, 0.0, 0.0, 0]
+        return entry
+
+    def reserve(self, key):
+        """Atomically reserve the next attempt slot; return its wait."""
+        with self._lock:
+            entry = self._entry(key)
+            now = self._clock()
+            earliest = entry[1] + self.delay_for(entry[0]) if entry[0] else now
+            slot = max(now, earliest, entry[2])
+            if (entry[3] < self.MAX_WAITERS_PER_KEY
+                    and self._waiters < self.MAX_WAITERS):
+                # Clamp the queue horizon: reservations never schedule
+                # beyond one cap (+ one spacing) from now, however
+                # many attempts pile up.
+                entry[2] = min(slot + self.spacing, now + self.cap + self.spacing)
+            entry[3] += 1
+            self._waiters += 1
+            return min(max(0.0, slot - now), self.cap)
+
+    def _release(self, key):
+        with self._lock:
+            self._waiters = max(0, self._waiters - 1)
+            entry = self._state.get(key)
+            if entry is not None:
+                entry[3] = max(0, entry[3] - 1)
+
+    def wait(self, key):
+        """Sleep out the reserved slot's delay (synchronous callers)."""
+        delay = self.reserve(key)
+        try:
+            if delay > 0:
+                self._sleep(delay)
+            return delay
+        finally:
+            self._release(key)
+
+    async def await_turn(self, key):
+        """Async wait: a delayed attempt holds no thread-pool thread.
+
+        A custom (test) sleep callable is invoked synchronously as a
+        recorder; production waits on the event loop timer.
+        """
+        delay = self.reserve(key)
+        try:
+            if delay > 0:
+                if self._custom_sleep:
+                    self._sleep(delay)
+                else:
+                    await asyncio.sleep(delay)
+            return delay
+        finally:
+            self._release(key)
+
+    def record_failure(self, key):
+        with self._lock:
+            entry = self._entry(key)
+            entry[0] += 1
+            entry[1] = self._clock()
+            return self.delay_for(entry[0])
+
+    def record_success(self, key):
+        with self._lock:
+            # Waiters already holding a reserved delay keep it (and
+            # still release the total count when they wake); only the
+            # failure progression and queue reset.
+            self._state.pop(key, None)
+
 class Store:
     def __init__(self, settings: Settings):
         self.settings = settings
         sqlite = settings.database_url.startswith("sqlite")
-        self.engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True,
-                                    connect_args={"timeout": 20} if sqlite else {})
+        memory = sqlite and ":memory:" in settings.database_url
+        pool = {} if memory else {
+            "pool_size": settings.db_pool_size,
+            "max_overflow": settings.db_pool_size,
+            "pool_timeout": settings.db_pool_timeout_seconds,
+            "pool_recycle": 1800,
+        }
+        if sqlite:
+            connect_args = {"timeout": 20}
+        else:
+            # Bounded connect + per-statement ceiling: a wedged query
+            # must not hold the write gate (or a pool slot) forever.
+            connect_args = {
+                "connect_timeout": settings.db_pool_timeout_seconds,
+                "options": f"-c statement_timeout={settings.db_statement_timeout_ms}",
+            }
+        self.engine = create_engine(settings.database_url, pool_pre_ping=True,
+                                    hide_parameters=True, connect_args=connect_args,
+                                    **pool)
         if sqlite:
             @event.listens_for(self.engine, "connect")
             def setup(connection, _):
@@ -93,7 +247,23 @@ class Store:
         with self.engine.begin() as connection:
             if connection.dialect.name == "postgresql":
                 connection.execute(text("SELECT pg_advisory_xact_lock(570811604)"))
+            existing = {column["name"] for column in
+                        inspect(connection).get_columns("sessions")} \
+                if inspect(connection).has_table("sessions") else set()
             metadata.create_all(connection)
+            if existing and "created_seq" not in existing:
+                # Pre-existing deployment: add the creation-order field
+                # and backfill in expiry order (the best order the old
+                # rows carry; same-second ties were already arbitrary).
+                connection.execute(text(
+                    "ALTER TABLE sessions ADD COLUMN created_seq "
+                    "BIGINT NOT NULL DEFAULT 0"))
+                rows = connection.execute(select(SESSIONS.c.digest).order_by(
+                    SESSIONS.c.expires_at, SESSIONS.c.digest)).scalars().all()
+                for sequence, session_digest in enumerate(rows, 1):
+                    connection.execute(update(SESSIONS).where(
+                        SESSIONS.c.digest == session_digest)
+                        .values(created_seq=sequence))
             connection.execute(text(
                 "INSERT INTO service_control (id, revision, ai_enabled) VALUES (1, 1, false) "
                 "ON CONFLICT (id) DO NOTHING"
@@ -106,7 +276,22 @@ class Store:
                 raise RuntimeError("unsupported hosted schema version")
 
     @contextmanager
-    def transaction(self):
+    def transaction(self, *, read_only=False):
+        if read_only:
+            # Reads skip the application write gate. PostgreSQL gets
+            # a repeatable-read snapshot so multi-query reads (export,
+            # admin) stay consistent and run alongside writers.
+            # SQLite has no such snapshot here (rollback journal, no
+            # WAL): its file lock still serializes a reader against a
+            # writer — the busy timeout absorbs that wait, and the
+            # held SHARED lock is what keeps a multi-query read
+            # consistent, at the cost of delaying the writer.
+            options = ({} if self.engine.dialect.name == "sqlite"
+                       else {"isolation_level": "REPEATABLE READ"})
+            with self.engine.connect().execution_options(**options) as connection:
+                with connection.begin():
+                    yield connection
+            return
         # A single row lock serializes policy, quota and session changes.
         # No network/model requests run inside this transaction.
         with self.engine.begin() as connection:
@@ -163,9 +348,31 @@ class Store:
             raise Rejected(403, "permission_required")
         if invite:
             connection.execute(update(INVITES).where(INVITES.c.id == invite["id"]).values(accepted_by=account["id"]))
+        # Session cap + hygiene: expired/revoked rows are pruned, and
+        # beyond the per-account cap the oldest live sessions are
+        # revoked (newest sign-in wins) instead of accumulating.
+        connection.execute(delete(SESSIONS).where(
+            SESSIONS.c.owner_id == account["id"],
+            (SESSIONS.c.expires_at <= epoch()) | SESSIONS.c.revoked))
+        # Newest first by creation sequence: same-second sign-ins
+        # share expires_at, so expiry order alone could revoke the
+        # newest session instead of the oldest.
+        live = connection.execute(select(SESSIONS.c.digest).where(
+            SESSIONS.c.owner_id == account["id"], ~SESSIONS.c.revoked,
+            SESSIONS.c.expires_at > epoch()).order_by(
+            SESSIONS.c.created_seq.desc(), SESSIONS.c.expires_at.desc(),
+            SESSIONS.c.digest)).scalars().all()
+        excess = live[self.settings.max_sessions_per_account - 1:]
+        if excess:
+            connection.execute(update(SESSIONS).where(
+                SESSIONS.c.digest.in_(excess)).values(revoked=True))
         sid = secrets.token_urlsafe(32)
-        connection.execute(insert(SESSIONS).values(digest=digest(sid), owner_id=account["id"],
-                                                    expires_at=epoch() + SESSION_TTL, revoked=False))
+        # Assigned inside the serialized write gate, so sequences are
+        # strictly increasing in sign-in order.
+        sequence = (connection.scalar(select(func.max(SESSIONS.c.created_seq))) or 0) + 1
+        connection.execute(insert(SESSIONS).values(
+            digest=digest(sid), owner_id=account["id"],
+            expires_at=epoch() + SESSION_TTL, revoked=False, created_seq=sequence))
         return sid
 
     def create_invite(self, connection, address: str):

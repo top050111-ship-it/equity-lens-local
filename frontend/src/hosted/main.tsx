@@ -2,12 +2,14 @@ import { StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Activity, BriefcaseBusiness, ChartNoAxesCombined, FileText, LogOut, Settings, ShieldCheck } from "lucide-react";
 import { Admin, type InviteDraft } from "./admin";
-import { api, ApiError, apiUrl, describe } from "./client";
+import { api, ApiError, apiUrl, describe, validJobList, validReportList,
+  validSavedPortfolio, validSavedReport, validSession } from "./client";
 import { Connections } from "./connections";
 import { PortfolioPanel } from "./portfolio-panel";
 import { emptyPortfolio, samePortfolio, type ParsedPortfolioFile, type Portfolio, type SavedPortfolio } from "./portfolio-input";
 import { activeJob, Reports, type Capability, type Job, type ReportItem, type SavedReport } from "./reports";
 import { DeviceVault, SESSION_CHANGED } from "./vault";
+import { ErrorBoundary } from "../components/error-boundary";
 import "./style.css";
 
 type Session = {state: "loading" | "platform" | "invitation" | "login" | "denied"} | (Capability & {state: "authenticated"});
@@ -29,6 +31,7 @@ function Brand() {
 function Gate({session, config, authenticate}: {session: Session; config: Config; authenticate(code?: string): Promise<void>}) {
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState("");
   const enteredSites = session.state === "login" || session.state === "invitation";
   return <main className="gate"><section className="gate-card">
@@ -38,9 +41,14 @@ function Gate({session, config, authenticate}: {session: Session; config: Config
       : session.state === "invitation" ? "승인된 이메일로 받은 일회용 코드를 입력하세요."
       : "초대받은 계정으로 포트폴리오와 보고서를 관리하세요."}</p>
     {error && <p role="alert" className="alert">{error}</p>}
-    {enteredSites ? <form onSubmit={e => {e.preventDefault(); setError(""); setBusy(true);
+    {enteredSites ? <form onSubmit={e => {e.preventDefault();
+      // Ref guard: a same-tick double submit must not send the
+      // invite code twice before the disabled state renders.
+      if (busyRef.current) return;
+      busyRef.current = true; setError(""); setBusy(true);
       void authenticate(session.state === "invitation" ? code.trim() : undefined)
-        .catch(err => setError(describe(err))).finally(() => {setCode(""); setBusy(false);});
+        .catch(err => setError(describe(err)))
+        .finally(() => {setCode(""); busyRef.current = false; setBusy(false);});
     }}>
       {session.state === "invitation" && <label>일회용 초대 코드<input value={code} onChange={e => setCode(e.target.value)}
         type="password" autoComplete="off" required /></label>}
@@ -68,6 +76,9 @@ function Workspace({profile, refreshProfile, onLogout}: {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   // Draft state lives here, above the tab panels: switching tabs
   // unmounts a panel and must not lose unsaved edits, an import
   // preview, or a freshly issued invite code. `baseline` is the last
@@ -89,7 +100,9 @@ function Workspace({profile, refreshProfile, onLogout}: {
 
   const reload = useCallback(async () => {
     const [portfolio, reports, pending] = await Promise.all([
-      api<SavedPortfolio | null>("/portfolio"), api<ReportItem[]>("/reports"), api<Job[]>("/jobs"),
+      api<SavedPortfolio | null>("/portfolio", "GET", undefined, validSavedPortfolio),
+      api<ReportItem[]>("/reports", "GET", undefined, validReportList),
+      api<Job[]>("/jobs", "GET", undefined, validJobList),
     ]);
     setData(portfolio); setItems(reports); setJobs(pending);
     // Adopt the saved portfolio as the draft only when there are no
@@ -100,7 +113,7 @@ function Workspace({profile, refreshProfile, onLogout}: {
       const next = portfolio?.data ?? emptyPortfolio();
       setDraft(next); setBaseline(next);
     }
-    setReady(true);
+    setReady(true); setLoadFailed(false);
   }, []);
 
   const unsavedRisks = [
@@ -124,26 +137,32 @@ function Workspace({profile, refreshProfile, onLogout}: {
     onLogout();
   }
 
-  useEffect(() => {void reload().catch(fail);}, [reload, fail]);
+  useEffect(() => {void reload().catch(err => {setLoadFailed(true); fail(err);});}, [reload, fail]);
   const selectedId = selected?.id;
   const hasActive = jobs.some(activeJob);
   useEffect(() => {
     if (!hasActive) return;
-    const handle = window.setInterval(() => {void api<Job[]>("/jobs").then(async pending => {
+    const handle = window.setInterval(() => {void api<Job[]>("/jobs", "GET", undefined, validJobList).then(async pending => {
       setJobs(pending);
-      if (selectedId) setSelected(await api<SavedReport>(`/reports/${selectedId}`));
+      if (selectedId) setSelected(await api<SavedReport>(`/reports/${selectedId}`, "GET", undefined, validSavedReport));
       if (!pending.some(activeJob)) await refreshProfile();
     }).catch(fail);}, 1800);
     return () => window.clearInterval(handle);
   }, [hasActive, selectedId, refreshProfile, fail]);
 
   async function run(action: () => Promise<void>) {
+    // Duplicate-submit guard: a second click while an action is in
+    // flight is ignored instead of double-posting (job start, delete).
+    if (busyRef.current) return;
+    busyRef.current = true; setBusy(true);
     setError(""); setNotice("");
     try {await action();} catch (err) {fail(err);}
+    finally {busyRef.current = false; setBusy(false);}
   }
   async function save(value: Portfolio) {
     const versionAtStart = draftVersion.current;
-    const saved = await api<SavedPortfolio>("/portfolio", "PUT", {expected_revision: data?.revision ?? null, data: value});
+    const saved = await api<SavedPortfolio>("/portfolio", "PUT",
+      {expected_revision: data?.revision ?? null, data: value}, validSavedPortfolio);
     setData(saved); setBaseline(saved.data);
     // Adopt the stored copy as the draft unless the user kept editing
     // while the save was in flight; those edits stay dirty, not lost.
@@ -154,7 +173,7 @@ function Workspace({profile, refreshProfile, onLogout}: {
   async function generate(revision?: string) {
     const target = revision ?? data?.revision;
     if (!target) return;
-    const report = await api<SavedReport>("/reports", "POST", {revision: target});
+    const report = await api<SavedReport>("/reports", "POST", {revision: target}, validSavedReport);
     await reload(); setSelected(report); setTab("reports");
   }
   async function removePortfolio() {
@@ -164,13 +183,13 @@ function Workspace({profile, refreshProfile, onLogout}: {
   }
   function select(id: string) {
     if (!id) {setSelected(null); return;}
-    void run(async () => setSelected(await api<SavedReport>(`/reports/${id}`)));
+    void run(async () => setSelected(await api<SavedReport>(`/reports/${id}`, "GET", undefined, validSavedReport)));
   }
   function start(kind: Job["kind"]) {
     if (!selected) return;
     void run(async () => {
       await api<Job>("/jobs", "POST", {kind, report_id: selected.id, intent: crypto.randomUUID()});
-      setJobs(await api<Job[]>("/jobs"));
+      setJobs(await api<Job[]>("/jobs", "GET", undefined, validJobList));
     });
   }
 
@@ -192,12 +211,17 @@ function Workspace({profile, refreshProfile, onLogout}: {
         <span className="pill"><ShieldCheck size={15}/>{profile.synthetic ? "합성 검증 환경" : "초대 전용"}</span></header>
       <main className="content">
         {error && <p role="alert" className="alert">{error}</p>}{notice && <p role="status" className="notice">{notice}</p>}
-        {!ready && tab === "portfolio" && <p role="status">저장 내역 확인 중</p>}
+        {!ready && loadFailed && <section className="card" role="alert">
+          <h2>저장 내역을 불러오지 못했습니다</h2>
+          <p>연결을 확인한 뒤 다시 시도하세요. 저장된 데이터는 그대로입니다.</p>
+          <button type="button" disabled={busy} onClick={() => void run(reload)}>다시 불러오기</button>
+        </section>}
+        {!ready && !loadFailed && tab === "portfolio" && <p role="status">저장 내역 확인 중</p>}
         {ready && tab === "portfolio" && draft && <PortfolioPanel saved={data} draft={draft}
           setDraft={updateDraft} dirty={dirty} preview={preview} setPreview={setPreview}
           save={save} generate={generate} remove={removePortfolio}/>}
         {tab === "reports" && <Reports key={selected?.id ?? "list"} profile={profile} items={items} selected={selected} jobs={jobs}
-          select={select} start={start} cancel={id => void run(async () => {await api(`/jobs/${id}`, "DELETE"); setJobs(await api<Job[]>("/jobs"));})}
+          select={select} start={start} cancel={id => void run(async () => {await api(`/jobs/${id}`, "DELETE"); setJobs(await api<Job[]>("/jobs", "GET", undefined, validJobList));})}
           remove={() => void run(async () => {if (selected) await api(`/reports/${selected.id}`, "DELETE"); await reload(); setSelected(null);})} />}
         {tab === "connections" && <Connections key={profile.account_id} account={profile.account_id}/>}
         {tab === "admin" && profile.role === "admin" && <Admin refreshProfile={refreshProfile}
@@ -210,7 +234,7 @@ function Workspace({profile, refreshProfile, onLogout}: {
               {!confirm && <button className="secondary" onClick={() => setConfirm(true)}>계정 삭제</button>}</div>
             {confirm && <div className="notice"><p>이 계정의 서버 저장물과 현재 기기의 키 보관함을 삭제합니다. 다른 기기의 보관함은 해당 기기에서 지우세요.</p>
               {hasUnsaved && <p role="alert" className="alert">{unsavedRisks.join("과 ")}도 함께 사라집니다.</p>}
-              <div className="actions"><button className="danger" onClick={() => void run(async () => {
+              <div className="actions"><button className="danger" disabled={busy} onClick={() => void run(async () => {
                 await api("/account", "DELETE");
                 new DeviceVault(profile.account_id, localStorage).remove();
                 leaving.current = true;
@@ -229,7 +253,7 @@ function App() {
   const [config, setConfig] = useState<Config>({synthetic_login: false, sign_in: "/signin-with-chatgpt", sign_out: "/signout-with-chatgpt"});
   const [failure, setFailure] = useState("");
   const refresh = useCallback(async () => {
-    try {setSession(await api<Session>("/session")); setFailure("");}
+    try {setSession(await api<Session>("/session", "GET", undefined, validSession)); setFailure("");}
     catch (error) {
       if (error instanceof ApiError && error.status === 401) setSession({state: "platform"});
       else if (error instanceof ApiError && error.status === 403) setSession({state: "denied"});
@@ -237,7 +261,10 @@ function App() {
     }
   }, []);
   useEffect(() => {
-    void fetch("/app-config", {cache: "no-store"}).then(res => res.json()).then(setConfig).catch(() => {});
+    void fetch("/app-config", {cache: "no-store"}).then(res => res.json()).then(value => {
+      if (value && typeof value === "object" && typeof value.sign_in === "string" &&
+          typeof value.sign_out === "string") setConfig(value as Config);
+    }).catch(() => {});
     void refresh();
     const timer = setInterval(() => {if (!document.hidden) void refresh();}, 25000);
     const visibility = () => {if (!document.hidden) void refresh();};
@@ -256,10 +283,12 @@ function App() {
   }
   return session.state === "authenticated" ?
     <Workspace key={session.account_id} profile={session} refreshProfile={refresh} onLogout={() => {void logout().catch(() => {});}}/> :
-    <>{failure && <p role="alert" className="alert global-alert">{failure}</p>}
+    <>{failure && <div role="alert" className="alert global-alert"><p>{failure}</p>
+        <button type="button" onClick={() => void refresh()}>세션 다시 확인</button></div>}
       <Gate session={session} config={config} authenticate={async code => {
         await api("/session", "POST", code ? {code} : {}); await refresh();
       }}/></>;
 }
 
-createRoot(document.getElementById("root")!).render(<StrictMode><App/></StrictMode>);
+createRoot(document.getElementById("root")!).render(
+  <StrictMode><ErrorBoundary label="hosted"><App/></ErrorBoundary></StrictMode>);

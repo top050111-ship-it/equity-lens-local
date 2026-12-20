@@ -50,6 +50,14 @@ class Settings:
     global_daily_micro_usd: int = 2_000_000
     global_monthly_micro_usd: int = 10_000_000
     concurrency: int = 2
+    # Hardening defaults (PR 4): bounded DB pool/timeouts, a per-account
+    # session cap, and progressive-delay attempt limiting. The delay
+    # cap is a ceiling on waiting, never a lockout.
+    db_pool_size: int = 5
+    db_pool_timeout_seconds: int = 10
+    db_statement_timeout_ms: int = 15_000
+    max_sessions_per_account: int = 5
+    attempt_delay_cap_seconds: float = 8.0
 
     @property
     def cookie_name(self) -> str:
@@ -92,4 +100,7 @@ class Settings:
                    limit("ACCOUNT_DAY_JOBS", 4, 100), limit("ACCOUNT_MONTH_JOBS", 30, 500),
                    limit("ACCOUNT_DAY_MICRO_USD", 450_000), limit("ACCOUNT_MONTH_MICRO_USD", 2_500_000),
                    limit("GLOBAL_DAY_MICRO_USD", 2_000_000), limit("GLOBAL_MONTH_MICRO_USD", 10_000_000),
-                   limit("CONCURRENCY", 2, 8))
+                   limit("CONCURRENCY", 2, 8),
+                   limit("DB_POOL_SIZE", 5, 50), limit("DB_POOL_TIMEOUT_SECONDS", 10, 120),
+                   limit("DB_STATEMENT_TIMEOUT_MS", 15_000, 300_000),
+                   limit("MAX_SESSIONS_PER_ACCOUNT", 5, 50))

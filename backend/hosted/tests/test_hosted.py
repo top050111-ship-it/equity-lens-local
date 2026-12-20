@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import os
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -17,12 +18,13 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 
 from hosted.analysis import SyntheticProvider, execute
 from hosted.app import PREFIX, create_app
-from hosted.identity import AUDIENCE
+from hosted.identity import AUDIENCE, digest
 from hosted.jobs import JOBS, USAGE, Queue
 from hosted.settings import Settings
 from hosted.public_data import FeedUnavailable, SecPublicTransport
 from hosted.market import SyntheticMarket
-from hosted.store import INVITES, PORTFOLIOS, REPORTS, Store, epoch
+from hosted.store import (INVITES, PORTFOLIOS, REPORTS, SESSIONS,
+                          AttemptLimiter, Store, epoch)
 
 KEY = "synthetic-local-testing-bridge-key-" + "x" * 24
 ISSUER = "urn:equity-lens:synthetic"
@@ -374,3 +376,142 @@ class PortfolioDateTests(unittest.TestCase):
         self.assertEqual(portfolio.as_of, kst_today)
         with self.assertRaises(ValidationError):
             Portfolio.model_validate({**SYNTH, "as_of": (kst_today + timedelta(days=1)).isoformat()})
+
+class HardeningTests(unittest.TestCase):
+    """PR 4: session cap, progressive-delay limiter, pool, read gate."""
+
+    def test_attempt_limiter_delays_progressively_without_lockout(self):
+        clock = [1000.0]
+        sleeps = []
+        limiter = AttemptLimiter(8.0, clock=lambda: clock[0],
+                                 sleep=lambda seconds: sleeps.append(seconds))
+        key = ("session", "alice@example.test")
+        self.assertEqual(limiter.wait(key), 0.0)
+        for expected in (0.5, 1.0, 2.0, 4.0, 8.0, 8.0):
+            self.assertEqual(limiter.record_failure(key), expected)
+        # The next attempt waits out the cap, then proceeds: delayed,
+        # never locked out. A success resets the progression.
+        limiter.wait(key)
+        self.assertEqual(sleeps, [8.0])
+        limiter.record_success(key)
+        self.assertEqual(limiter.wait(key), 0.0)
+        self.assertEqual(limiter.record_failure(key), 0.5)
+        # Other keys are unaffected by one key's failures.
+        self.assertEqual(limiter.wait(("session", "bob@example.test")), 0.0)
+
+    def test_attempt_limiter_serializes_forty_parallel_attempts(self):
+        # 40 simultaneous attempts for one key must not all read the
+        # same remaining delay and burst through together: slots are
+        # reserved atomically, spaced 0.5s apart, with any single
+        # wait still capped (no lockout of the correct code).
+        clock = [1000.0]
+        sleeps, sleeps_lock = [], threading.Lock()
+
+        def record(seconds):
+            with sleeps_lock:
+                sleeps.append(seconds)
+
+        limiter = AttemptLimiter(8.0, clock=lambda: clock[0], sleep=record)
+        key = ("session", "alice@example.test")
+        barrier = threading.Barrier(40)
+
+        def attempt():
+            barrier.wait(timeout=10)
+            return limiter.wait(key)
+
+        with ThreadPoolExecutor(max_workers=40) as pool:
+            waits = sorted(pool.map(lambda _: attempt(), range(40)))
+        self.assertEqual(waits[:17], [index * 0.5 for index in range(17)])
+        self.assertTrue(all(wait == 8.0 for wait in waits[17:]))
+        self.assertLessEqual(max(waits), 8.0)  # delay cap, never a lockout
+        self.assertEqual(sorted(sleeps), [wait for wait in waits if wait > 0])
+        self.assertEqual(limiter._waiters, 0)
+        # The queue horizon is clamped: after the cap passes, the key
+        # is usable again instead of staying scheduled far ahead.
+        clock[0] += 9.0
+        self.assertEqual(limiter.wait(key), 0.0)
+        # A different key was never delayed by the flood.
+        self.assertEqual(limiter.wait(("session", "bob@example.test")), 0.0)
+
+    def test_session_cap_revokes_oldest_and_prunes_expired(self):
+        temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        settings = Settings("local", "sqlite+pysqlite:///" + str(Path(temp.name) / "h.sqlite"),
+                            ISSUER, KEY, frozenset({"owner@example.test"}), "mock",
+                            max_sessions_per_account=3)
+        store = Store(settings); self.addCleanup(store.engine.dispose)
+        store.initialize()
+        app = create_app(settings, store,
+                         attempt_limiter=AttemptLimiter(sleep=lambda _: None))
+        admin = Visitor(app, "owner")
+        self.assertEqual(admin.post("/session", {}).status_code, 204)
+        invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
+        cookies = []
+        for index in range(5):
+            visitor = Visitor(app, "alice")
+            body = {"code": invite["code"]} if index == 0 else {}
+            response = visitor.post("/session", body)
+            self.assertEqual(response.status_code, 204, response.text)
+            cookies.append(visitor.client.cookies.get(settings.cookie_name))
+            # No expiry stagger: logins land in the same second and
+            # share expires_at, so the cap must revoke by creation
+            # sequence (oldest first), not by expiry or digest order.
+        with store.transaction(read_only=True) as db:
+            live = db.scalar(select(func.count()).select_from(SESSIONS).where(
+                ~SESSIONS.c.revoked, SESSIONS.c.expires_at > epoch()))
+        # 3 for alice (cap) + 1 for the admin.
+        self.assertEqual(live, 4)
+        # The newest cookie works; the oldest was revoked by the cap.
+        newest = Visitor(app, "alice")
+        newest.client.cookies.set(settings.cookie_name, cookies[-1])
+        self.assertEqual(newest.get("/session").json()["state"], "authenticated")
+        oldest = Visitor(app, "alice")
+        oldest.client.cookies.set(settings.cookie_name, cookies[0])
+        self.assertNotEqual(oldest.get("/session").json().get("state"),
+                            "authenticated")
+        second = Visitor(app, "alice")
+        second.client.cookies.set(settings.cookie_name, cookies[1])
+        self.assertNotEqual(second.get("/session").json().get("state"),
+                            "authenticated")
+        third = Visitor(app, "alice")
+        third.client.cookies.set(settings.cookie_name, cookies[2])
+        self.assertEqual(third.get("/session").json()["state"],
+                         "authenticated")
+
+    def test_failed_invite_attempts_are_delayed_not_locked(self):
+        temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        settings = Settings("local", "sqlite+pysqlite:///" + str(Path(temp.name) / "h.sqlite"),
+                            ISSUER, KEY, frozenset({"owner@example.test"}), "mock")
+        store = Store(settings); self.addCleanup(store.engine.dispose)
+        store.initialize()
+        sleeps = []
+        limiter = AttemptLimiter(8.0, sleep=sleeps.append)
+        app = create_app(settings, store, attempt_limiter=limiter)
+        admin = Visitor(app, "owner")
+        self.assertEqual(admin.post("/session", {}).status_code, 204)
+        invite = admin.post("/admin/invites", {"email": "alice@example.test"}).json()
+        alice = Visitor(app, "alice")
+        wrong = "A" * 43
+        for _ in range(3):
+            self.assertEqual(alice.post("/session", {"code": wrong}).status_code, 403)
+        # Progressive waits were slept through before later attempts...
+        self.assertTrue(sleeps and max(sleeps) <= 8.0)
+        # ...and the correct code still works: no lockout.
+        self.assertEqual(alice.post("/session", {"code": invite["code"]}).status_code, 204)
+
+    def test_pool_is_bounded_and_reads_bypass_the_write_gate(self):
+        temp = TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        settings = Settings("local", "sqlite+pysqlite:///" + str(Path(temp.name) / "h.sqlite"),
+                            ISSUER, KEY, frozenset(), "mock",
+                            db_pool_size=3, db_pool_timeout_seconds=7)
+        store = Store(settings); self.addCleanup(store.engine.dispose)
+        store.initialize()
+        self.assertEqual(store.engine.pool.size(), 3)
+        self.assertEqual(store.engine.pool.timeout(), 7)
+        # While a write transaction holds the gate, a read-only
+        # transaction still completes (separate connection).
+        with store.transaction() as writer:
+            writer.execute(select(REPORTS.c.id))
+            with store.transaction(read_only=True) as reader:
+                self.assertIsNotNone(reader.scalar(
+                    select(func.count()).select_from(REPORTS)))
+

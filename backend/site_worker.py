@@ -28,6 +28,47 @@ def collect_analysis(model, snapshot, config, output):
     return result
 
 
+STATE_NAME = 'site_worker_state.json'
+
+
+def load_last_report_at(output):
+    """Epoch of the last periodic analysis start, or None.
+
+    Persisted across restarts so a worker bounce (deploy, crash,
+    reboot) does not immediately re-run a full — potentially paid —
+    analysis. A missing/corrupt state file is treated as "never ran",
+    which schedules the first periodic run one interval out rather
+    than at startup; site-requested jobs still run at once.
+    """
+    try:
+        state = json.loads((Path(output) / STATE_NAME).read_text(encoding='utf-8'))
+        value = state.get('last_report_at') if isinstance(state, dict) else None
+        return float(value) if isinstance(value, (int, float)) and value > 0 else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def record_report_start(output, at_epoch):
+    write_private(Path(output) / STATE_NAME, {'last_report_at': float(at_epoch)})
+
+
+def initial_next_report(output, interval_seconds, *, now_epoch=None, monotonic=None):
+    """Monotonic deadline for the first periodic run after startup."""
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    monotonic = time.monotonic() if monotonic is None else monotonic
+    last = load_last_report_at(output)
+    if last is None:
+        return monotonic + interval_seconds
+    remaining = last + interval_seconds - now_epoch
+    # A future last_report_at (clock skew, restored state file) must
+    # not postpone the periodic run beyond one interval.
+    remaining = min(remaining, interval_seconds)
+    # Overdue by more than an interval (long downtime): still wait a
+    # short grace period instead of firing during startup, then run.
+    return monotonic + max(remaining, min(60.0, interval_seconds)) \
+        if remaining <= 0 else monotonic + remaining
+
+
 def site_packet(snapshot):
     # Deliberately omit cost basis, broker metadata, FX raw responses and identifiers.
     return {**{k: snapshot[k] for k in ('as_of', 'valuation_at', 'calculated_equity_value_krw', 'warnings')},
@@ -71,7 +112,10 @@ def run(config):
         except ImportError:
             snapshot.setdefault('snapshot_warnings', []).append('WebSocket 의존성 없음; REST로 계속합니다.')
     future, job_id = None, None
-    next_holdings, next_report = time.monotonic() + config['holdings_refresh_seconds'], 0
+    next_holdings = time.monotonic() + config['holdings_refresh_seconds']
+    # Restart must not immediately re-run a full analysis: the first
+    # periodic run is scheduled from the persisted last start.
+    next_report = initial_next_report(output, config['report_interval_seconds'])
     pending: dict[str, object] = {}
     failures = 0
     try:
@@ -117,6 +161,7 @@ def run(config):
                     if not future and not snapshot.get('refresh_error') and (requested_job or current >= next_report):
                         job_id = requested_job
                         future = pool.submit(collect_analysis, model, copy.deepcopy(valued), config, output)
+                        record_report_start(output, time.time())
                         next_report = time.monotonic() + config['report_interval_seconds']
                         print('분석 시작:', '사이트 요청' if job_id else '정기 분석', flush=True)
                 except Exception as exc:
