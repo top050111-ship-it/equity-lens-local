@@ -267,9 +267,29 @@ export const reportSchema=z.object({
       return parsed.success ? [parsed.data] : [];
     }).slice(0, 100), z.array(priceHistoryStatusSchema)),
   missing_items: missingItemsSchema,
-  section_status: z.object({
-    technical_analysis: z.object({status: sectionStatusSchema, reason: prose.optional()}).optional(),
+  partial_reasons: z.preprocess(value => Array.isArray(value)
+    ? value.filter((reason): reason is string => typeof reason === "string").slice(0, 100)
+      .map(reason => reason.slice(0, 10000))
+    : [], z.array(prose)),
+  preliminary: z.boolean().optional().catch(undefined),
+  usage: z.object({
+    backend: short.optional(),
+    requested_models: z.array(short).max(20).default([]),
+    response_models: z.array(short).max(20).default([]),
+    model_name_confirmed: z.boolean().optional(),
+    calls: z.number().int().nonnegative(),
+    failed_calls: z.number().int().nonnegative().default(0),
+    input_tokens: z.number().int().nonnegative().nullable().optional(),
+    output_tokens: z.number().int().nonnegative().nullable().optional(),
+    provider_cost_usd: z.string().max(100).nullable().optional(),
+    accounted_cost_usd: z.string().max(100).nullable().optional(),
+    unpriced_calls: z.number().int().nonnegative().default(0),
+    calls_with_token_counts: z.number().int().nonnegative().optional(),
+    reported_input_tokens: z.number().int().nonnegative().optional(),
+    reported_output_tokens: z.number().int().nonnegative().optional(),
   }).optional().catch(undefined),
+  section_status: z.record(z.object({status: sectionStatusSchema, reason: prose.optional()}).passthrough())
+    .optional().catch(undefined),
   diagnostics: z.object({
     missing_items: missingItemsSchema,
     notes: z.array(prose).max(100).catch([]).default([]),
@@ -387,18 +407,49 @@ export function sectionDiagnostics(report: ResearchReport): SectionDiagnostic[] 
 }
 
 export function mainReportComplete(report: ResearchReport): boolean {
-  if (report.complete) return true;
-  // Reports from the previous four-stage completion rule may have a complete
-  // main report and an incomplete technical section.
-  const technical = technicalAnalysisDiagnostic(report);
-  return !!technical && technical.status !== "completed" && researchRoles.every(key =>
-    report[key].status === "ok" && report[key].section_status === "completed" &&
-    report[key].report.findings.length > 0,
-  );
+  // The headline must not hide partial reasons: a preliminary save, any
+  // partial reason, or a non-completed section (technical analysis and
+  // price history included) means the report is not complete, even when
+  // an older saved report claims complete=true.
+  if (!report.complete || report.preliminary || report.partial_reasons.length) return false;
+  return sectionDiagnostics(report).every(row => row.status === "completed") &&
+    researchRoles.every(key => report[key].status === "ok" && report[key].report.findings.length > 0);
+}
+
+export function reportHeadline(report: ResearchReport): string {
+  if (report.preliminary) return "부분 완료 · 기술적 분석 진행 중";
+  if (mainReportComplete(report)) return "보고서 완료";
+  return researchRoles.every(key => report[key].status === "failed") ? "분석 실패" : "부분 완료";
+}
+
+/** Usage lines for display; unmeasured cost/tokens are never shown as 0. */
+export function usageLines(report: ResearchReport): string[] {
+  const usage = report.usage;
+  if (!usage || !usage.calls) return ["모델 호출 기록이 없어 사용량을 측정할 수 없습니다 (미측정)."];
+  const model = usage.response_models.length
+    ? usage.response_models.join(", ") + " (응답 기준 실제 모델)"
+    : usage.requested_models.length
+      ? usage.requested_models.join(", ") + " (요청 모델명; 실제 응답 모델명 미확인)"
+      : "미확인";
+  const tokens = (value?: number | null) => value == null ? "미측정" : value.toLocaleString("ko-KR");
+  const lines = [
+    `백엔드 ${usage.backend ?? "미확인"} · 모델 ${model}`,
+    `호출 ${usage.calls}건 (실패 ${usage.failed_calls}건) · 입력 토큰 ${tokens(usage.input_tokens)} · 출력 토큰 ${tokens(usage.output_tokens)}`,
+  ];
+  if (usage.provider_cost_usd != null) {
+    lines.push(`제공자 비용 $${usage.provider_cost_usd}` +
+      (usage.backend === "ollama" ? " (로컬 실행, 제공자 요금 없음)" : " (표준 단가×보고 사용량 추정)"));
+  } else if (usage.accounted_cost_usd != null) {
+    lines.push(`비용 미측정: 가격 확인된 호출 합계 $${usage.accounted_cost_usd}, 미가격 호출 ${usage.unpriced_calls}건은 포함되지 않음`);
+  } else {
+    lines.push(`비용 미측정 (미가격 호출 ${usage.unpriced_calls}건; 0으로 간주하지 않음)`);
+  }
+  return lines;
 }
 
 export function researchMissingItems(report: ResearchReport): string[] {
   const items = [
+    ...(report.partial_reasons ?? []),
     ...(report.missing_items ?? []),
     ...(report.diagnostics?.missing_items ?? []),
     ...researchRoles.flatMap(key => report[key].missing_items),

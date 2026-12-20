@@ -169,15 +169,29 @@ def cap_sources(bundle, limit):
 
 
 def _stage_status(stage):
-    """Normalise one legacy ``{'status': 'ok'|'failed', ...}`` stage."""
+    """Normalise one legacy ``{'status': 'ok'|'failed', ...}`` stage.
+
+    The reason is the stage's own recorded failure cause (``reason`` /
+    ``failure_code``), never ``limitations[0]``: limitations start with
+    collection context such as the holdings date, which is not a cause.
+    """
     if not isinstance(stage, dict):
         return {'status': 'failed', 'reason': 'stage missing'}
-    status = stage.get('status')
-    if status == 'ok':
+    if stage.get('section_status') == 'partial' and stage.get('status') == 'ok':
+        return {'status': 'partial',
+                'reason': str(stage.get('reason') or '일부 항목만 검토 통과')}
+    if stage.get('status') == 'ok':
         return {'status': 'completed'}
-    report = stage.get('report') or {}
-    limitations = report.get('limitations') or []
-    reason = limitations[0] if limitations else 'stage failed'
+    reason = stage.get('reason')
+    if not reason and stage.get('failure_code'):
+        reason = '단계 실패 [' + str(stage['failure_code']) + ']'
+    if not reason:
+        # Legacy stages without a recorded cause: prefer a limitation that
+        # actually describes a failure over leading context notes.
+        limitations = (stage.get('report') or {}).get('limitations') or []
+        reason = next((note for note in limitations if isinstance(note, str) and any(
+            marker in note for marker in ('실패', '통과한 주장이 없어', '완료하지 못', '보류', '출처가 없습니다'))),
+            'stage failed')
     return {'status': 'failed', 'reason': str(reason)}
 
 
@@ -211,8 +225,10 @@ def build_section_status(result, portfolio=None, macro=None):
     ``companies`` (per ticker, incl. macro linkage), ``synthesis``,
     ``technical_analysis``. A section is ``completed`` only when its own
     output is present and accepted; ``partial`` means some but not all of
-    its items completed; ``failed`` means none did. ``complete`` itself is
-    left untouched — this only explains it.
+    its items completed; ``failed`` means none did. Collection with
+    sources but gap warnings is ``partial``, not ``completed``: one
+    surviving source does not make collection complete.
+    ``record_section_status`` folds these sections into ``complete``.
     """
     sections = {}
     missing = []
@@ -222,23 +238,47 @@ def build_section_status(result, portfolio=None, macro=None):
             continue
         count = len(bundle.get('sources', []))
         attempts = bundle.get('collection_attempts', 1)
-        entry = {'status': 'completed' if count else 'failed',
+        # A retry that eventually succeeded is not a gap; every other
+        # collection warning names something that could not be collected.
+        gap_warnings = [warning for warning in bundle.get('warnings', [])
+                        if isinstance(warning, str)
+                        and '회 시도 만에 자료 확보' not in warning]
+        entry = {'status': ('failed' if not count else
+                            'partial' if gap_warnings or bundle.get('collection_error')
+                            else 'completed'),
                  'sources': count, 'attempts': attempts}
         if bundle.get('collection_error'):
             entry['reason'] = str(bundle['collection_error'])
         elif count == 0:
             entry['reason'] = '수집된 출처 없음'
+        elif gap_warnings:
+            entry['reason'] = gap_warnings[0]
         if bundle.get('warnings'):
             entry['warnings'] = list(bundle['warnings'])
         sections['collection_' + name] = entry
         if count == 0:
             missing.append({'section': 'collection_' + name,
                             'reason': entry.get('reason', '수집된 출처 없음')})
+        else:
+            for warning in gap_warnings:
+                missing.append({'section': 'collection_' + name, 'reason': warning})
 
     macro_stage = _stage_status(result.get('macro'))
+    collection_macro = sections.get('collection_macro')
+    if macro_stage['status'] == 'completed' and collection_macro \
+            and collection_macro['status'] != 'completed':
+        macro_stage = {'status': 'partial',
+                       'reason': '거시 수집이 부분 완료: ' + str(collection_macro.get('reason', '수집 경고'))}
     sections['macro'] = macro_stage
-    if macro_stage['status'] != 'completed':
-        missing.append({'section': 'macro', 'reason': macro_stage.get('reason', 'macro stage failed')})
+    if macro_stage['status'] in ('failed', 'partial'):
+        # A partial macro stage must also reach missing_items (and thus
+        # partial_reasons): otherwise the report is partial with an empty
+        # headline reason. Skip only when a collection warning already
+        # recorded above carries the same cause.
+        reason = macro_stage.get('reason', 'macro stage failed')
+        if not any(item['reason'] in reason or reason in item['reason']
+                   for item in missing):
+            missing.append({'section': 'macro', 'reason': reason})
 
     companies = []
     deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else None
@@ -255,18 +295,32 @@ def build_section_status(result, portfolio=None, macro=None):
             for topic in entry['unmet_topics']:
                 missing.append({'section': 'coverage', 'symbol': entry['symbol'],
                                 'reason': '미충족 주제: ' + topic})
-    sections['companies'] = {'status': ('completed' if companies and all(
-        c['status'] == 'completed' for c in companies)
-        else 'partial' if any(c['status'] == 'completed' for c in companies) else 'failed'),
-        'companies': companies}
+    if companies:
+        companies_status = ('completed' if all(c['status'] == 'completed' for c in companies)
+                            else 'partial' if any(c['status'] == 'completed' for c in companies)
+                            else 'failed')
+    else:
+        # Legacy (non-deep) runs have no per-company rows; the portfolio
+        # stage itself is the company section.
+        companies_status = _stage_status(result.get('portfolio'))['status']
+    companies_entry = {'status': companies_status, 'companies': companies}
+    collection_portfolio = sections.get('collection_portfolio')
+    if companies_status == 'completed' and collection_portfolio \
+            and collection_portfolio['status'] != 'completed':
+        companies_entry = {'status': 'partial', 'companies': companies,
+                           'reason': '기업 자료 수집이 부분 완료: ' +
+                                     str(collection_portfolio.get('reason', '수집 경고'))}
+    sections['companies'] = companies_entry
 
     synthesis = _stage_status(result.get('synthesis'))
     if companies:
         linked = sum(company['macro_status'] == 'completed' for company in companies)
         synthesis['status'] = ('completed' if linked == len(companies)
                                else 'partial' if linked else 'failed')
+        if synthesis['status'] == 'partial':
+            synthesis['reason'] = f'기업·거시 연결 {linked}/{len(companies)}개 종목만 검토 통과'
     sections['synthesis'] = synthesis
-    if synthesis['status'] != 'completed':
+    if synthesis['status'] == 'failed':
         missing.append({'section': 'synthesis', 'reason': synthesis.get('reason', 'synthesis stage failed')})
 
     technical = result.get('technical_analysis')
@@ -283,7 +337,10 @@ def build_section_status(result, portfolio=None, macro=None):
             missing.append({'section': 'technical_analysis', 'symbol': symbol,
                             'reason': reason or '계산에 필요한 가격 이력 부족'})
     else:
-        sections['technical_analysis'] = {'status': 'failed', 'reason': 'technical analysis not run'}
+        sections['technical_analysis'] = {'status': 'failed',
+                                          'reason': '기술적 분석이 아직 실행되지 않았습니다.'}
+        missing.append({'section': 'technical_analysis',
+                        'reason': '기술적 분석이 아직 실행되지 않았습니다.'})
 
     price_status = result.get('price_history_status')
     if isinstance(price_status, dict) and price_status:
@@ -564,9 +621,11 @@ def record_section_status(result, portfolio=None, macro=None, *, preserve_stages
             if previous[key].get('status') == 'failed':
                 status['missing_items'].append({'section': key,
                     'reason': previous[key].get('reason', '수집된 출처 없음')})
+            elif previous[key].get('status') == 'partial':
+                for warning in previous[key].get('warnings', []):
+                    if isinstance(warning, str) and '회 시도 만에 자료 확보' not in warning:
+                        status['missing_items'].append({'section': key, 'reason': warning})
     result['section_status'] = sections
-    if 'technical_analysis' not in result:
-        sections.pop('technical_analysis', None)
     for role, section_key in (('portfolio', 'companies'), ('macro', 'macro'), ('synthesis', 'synthesis')):
         if role in preserve_stages:
             continue
@@ -580,8 +639,22 @@ def record_section_status(result, portfolio=None, macro=None, *, preserve_stages
             stage['reason'] = section['reason']
         else:
             stage.pop('reason', None)
-    result['partial_reasons'] = [item['reason'] for item in status['missing_items']
-                                 if item['section'] not in ('technical_analysis', 'price_history')]
+    # Coverage-topic gaps stay in missing_items as a checklist, but every
+    # other missing item — collection warnings, stage/company/link
+    # failures, technical analysis and price history — makes the report
+    # partial. complete=True must never coexist with partial reasons.
+    # Deliberate design: an unmet coverage topic means no insight for that
+    # topic passed review, which is disclosed per topic in missing_items
+    # and the coverage checklist; it does not mean a pipeline stage is
+    # unfinished, so by itself it neither enters partial_reasons nor
+    # clears complete. Only stage/collection incompleteness does that.
+    result['partial_reasons'] = list(dict.fromkeys(
+        item['reason'] for item in status['missing_items'] if item['section'] != 'coverage'))
+    result['missing_items'] = status['missing_items']
+    result['complete'] = bool(result.get('complete')) and not result['partial_reasons'] \
+        and not result.get('preliminary') \
+        and all(section.get('status') == 'completed' for section in sections.values())
+    result['report_status'] = 'complete' if result['complete'] else 'partial'
     diagnostics = cast(dict[str, object], result.setdefault('diagnostics', {}))
     diagnostics['section_status'] = status['sections']
     diagnostics['missing_items'] = status['missing_items']
@@ -593,8 +666,44 @@ def record_section_status(result, portfolio=None, macro=None, *, preserve_stages
             research_v2['price_history_status'] = result['price_history_status']
 
 
+
+def attach_usage(result, model, calls):
+    """Record call/token/cost usage and the actual response model names.
+
+    Unpriced calls stay visible as unmeasured (never zero), and a
+    requested name such as ``default`` is not presented as the confirmed
+    response model when the provider did not report one.
+    """
+    from model_usage import usage_summary
+    backend = getattr(model, 'backend', 'fixture')
+    summary = usage_summary(calls, backend)
+    result['usage'] = summary
+    result['model'] = {'backend': backend,
+                       'model': getattr(model, 'model', 'fixture'),
+                       'response_models': summary['response_models'],
+                       'model_name_confirmed': summary['model_name_confirmed']}
+    diagnostics = result.setdefault('diagnostics', {})
+    diagnostics['usage'] = summary
+    deep = result.get('research_v2')
+    if isinstance(deep, dict):
+        deep['usage'] = summary
+    return summary
+
+
 def collect_research(model, snapshot, config, *, on_base_report=None):
     scenario = _scenario_placeholder(snapshot, config, now())
+    guard = getattr(model, 'budget_guard', None)
+    budget_preflight = None
+    if guard is not None:
+        if isinstance(config, dict) and isinstance(config.get('budget'), dict):
+            from budget_guard import load_budget_settings
+            guard.settings = load_budget_settings(config)
+        guard.begin_run()
+        # Refuse to start when the estimate already exceeds a cap; warn
+        # (and record) when caps or pricing are missing.
+        budget_preflight = guard.preflight(len(snapshot.get('positions', [])))
+        for warning in budget_preflight['warnings']:
+            print('[예산] ' + warning, flush=True)
     first_call = len(getattr(model, 'telemetry', []))
     with progress_wait('기업·거시 자료 수집'):
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -619,11 +728,17 @@ def collect_research(model, snapshot, config, *, on_base_report=None):
             del model.telemetry[:first_call]
         from model_runtime import runtime_info
         diagnostics['runtime'] = runtime_info()
-        result['model'] = {'backend': getattr(model, 'backend', 'fixture'),
-                           'model': getattr(model, 'model', 'fixture')}
+        attach_usage(result, model, calls)
+        if guard is not None:
+            diagnostics['budget'] = {**budget_preflight, **guard.status()}
+            result['budget'] = diagnostics['budget']
         if on_base_report is not None and not price_sections.done():
+            # Intermediate save: explicitly preliminary, never complete,
+            # and the comparison baseline must not advance on it.
+            result['preliminary'] = True
             record_section_status(result, portfolio, macro)
             on_base_report(result)
+            result['preliminary'] = False
         try:
             result.update(price_sections.result())
         except Exception as exc:

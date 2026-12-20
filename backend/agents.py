@@ -56,6 +56,7 @@ from model_runtime import (CLOUD_BACKENDS, CODEX_USAGE_LIMIT, ContextBudgetError
                            ModelSettingsError, codex_usage_limited, generate)
 from broker import analysis_positions
 from evidence_grounding import (observation_choices, numeric_issues, indicator_issues, interpretation_issues, financial_period_issues, evidence_scope_issues,
+                                prohibited_expression_issues, numeric_grounding_notes,
                                 review_contradicts_support, QualitativeText, followup_for)
 from remaining_fixes import (equity_fund_rate_candidate, repair_cross_citations, linkage_issues,
                              repair_synthesis, linkage_repair_instructions, linkage_repair_schema)
@@ -460,6 +461,8 @@ class Model:
             raise ValueError('LLM_BACKEND와 실제 사용 가능한 LLM_MODEL을 설정하세요.')
         if self.backend == 'openai' and not os.environ.get('OPENAI_API_KEY'):
             raise ValueError('OPENAI_API_KEY 설정이 필요합니다.')
+        from budget_guard import BudgetGuard
+        self.budget_guard = BudgetGuard.from_env(self.backend, self.model)
 
     def local_parallel(self):
         return os.environ.get('OLLAMA_PARALLEL_AGENTS', 'false').lower() == 'true'
@@ -929,7 +932,7 @@ def review_report(model, role, draft, payload):
     for item in items:
         cited=[source_map[e] for e in item['evidence_ids']]
         text=' '.join(str(item.get(k,'')) for k in ('subject','claim','portfolio_view','macro_view','assessment','counterpoint','revisit_when'))
-        checks=numeric_issues(text,cited)+indicator_issues(item.get('subject','')+' '+item.get('claim',''),cited)+financial_period_issues(text,cited)+evidence_scope_issues(text,cited)
+        checks=numeric_issues(text,cited)+indicator_issues(item.get('subject','')+' '+item.get('claim',''),cited)+financial_period_issues(text,cited)+evidence_scope_issues(text,cited)+prohibited_expression_issues(text,cited)
         checks += linkage_issues(role, item, cited)
         checks += interpretation_issues(item.get('claim','')+'\n'+item.get('counterpoint',''),cited,payload.get('asset_type'))
         counter = normalized(item.get('counterpoint',''))
@@ -992,6 +995,7 @@ def review_report(model, role, draft, payload):
         checks += indicator_issues(item.get('subject', '') + ' ' + item.get('claim', ''), cited)
         checks += financial_period_issues(factual_text,cited)
         checks += evidence_scope_issues(factual_text,cited)
+        checks += prohibited_expression_issues(factual_text,cited)
         checks += linkage_issues(role, item, cited)
         if checks:
             reason = '; '.join(checks)
@@ -1024,8 +1028,12 @@ def review_report(model, role, draft, payload):
             representative = accepted.get(d.duplicate_of)
             if representative is not None and representative['type'] == item['type']:
                 reason = '의미상 중복: ' + d.duplicate_of
-        audit.append({'item_id': key, 'accepted': not bool(reason),
-                      'reason': reason or d.reason, 'quotes': [to_dict(q) for q in d.quotes]})
+        entry = {'item_id': key, 'accepted': not bool(reason),
+                 'reason': reason or d.reason, 'quotes': [to_dict(q) for q in d.quotes]}
+        notes = numeric_grounding_notes(factual_text, cited)
+        if notes:
+            entry['numeric_grounding_notes'] = notes
+        audit.append(entry)
         if reason:
             report.limitations.append(key + ' 제외: ' + reason)
             continue
@@ -1049,7 +1057,7 @@ def review_report(model, role, draft, payload):
 
 
 def failure(reason, *, code=None):
-    result = {'status': 'failed', 'report': to_dict(cast(Any, Report)(
+    result = {'status': 'failed', 'reason': reason, 'report': to_dict(cast(Any, Report)(
         summary='분석을 완료하지 못했습니다.', findings=[], conflicts=[], watchlist=[],
         limitations=[reason]))}
     if code is not None:
@@ -1058,6 +1066,8 @@ def failure(reason, *, code=None):
 
 
 def error_code(exc):
+    if getattr(exc, 'code', None) == 'BUDGET_EXCEEDED':
+        return 'BUDGET_EXCEEDED'
     if isinstance(exc, ModelSettingsError):
         return 'MODEL_SETTINGS_INVALID'
     if isinstance(exc, ModelOutputError):
@@ -1136,7 +1146,8 @@ def safe_analyze(model, role, payload, *, source_candidate=None, allow_fund_rech
         result = {'status': status, 'report': to_dict(report), 'quality_audit': audit,
                   'diagnostic_draft': diagnostics}
         if status == 'failed':
-            report.limitations.append('통과한 주장이 없어 이 단계를 실패로 표시합니다.')
+            result['reason'] = '통과한 주장이 없어 이 단계를 실패로 표시합니다.'
+            report.limitations.append(result['reason'])
             if codex_usage_limited(model, first_call):
                 result['failure_code'] = CODEX_USAGE_LIMIT
             elif role == 'synthesis' and not diagnostics['report']['findings']:

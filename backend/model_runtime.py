@@ -53,6 +53,7 @@ def codex_usage_limited(model, since):
 
 
 def safe_code(exc):
+    if getattr(exc,'code',None)=='BUDGET_EXCEEDED':return 'BUDGET_EXCEEDED'
     if isinstance(exc,ModelSettingsError):return 'MODEL_SETTINGS_INVALID'
     if isinstance(exc, ContextBudgetError):return 'MODEL_CONTEXT_BUDGET'
     if isinstance(exc, ValidationError):return 'MODEL_SCHEMA_INVALID'
@@ -238,6 +239,9 @@ def validated_review_output(raw, output_type, schema, wire, event):
 
 
 def generate(model, system, payload, output_type: type[Output], role, request_fn, schema_override=None) -> Output:
+    guard=getattr(model,'budget_guard',None)
+    if guard is not None:
+        guard.before_call()
     event={'call_id':uuid.uuid4().hex[:16],'role':role,'at':now(),'status':'started',
            'schema':output_type.__name__,'backend':model.backend,'model':model.model}
     if not hasattr(model,'telemetry'):model.telemetry=[]
@@ -335,6 +339,8 @@ def generate(model, system, payload, output_type: type[Output], role, request_fn
             event['validation_errors']=[{'path':list(e['loc']),'type':e['type']} for e in exc.errors(include_input=False,include_url=False)[:12]]
         raise
     finally:
+        if guard is not None:
+            guard.after_call(event)
         event['elapsed_seconds']=round(time.monotonic()-started,3)
         if isinstance(response,dict):
             usage=response.get('usage')

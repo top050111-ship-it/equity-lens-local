@@ -39,6 +39,9 @@ def site_packet(snapshot):
 
 
 def run(config):
+    # The worker loop is unattended repetition: same budget gate as --watch.
+    from budget_guard import load_budget_settings, require_watch_caps
+    require_watch_caps(os.getenv('LLM_BACKEND', 'ollama'), load_budget_settings(config))
     parsed = urlsplit(os.environ.get('EQUITY_LENS_URL', ''))
     token = os.environ.get('EQUITY_LENS_TOKEN', '')
     if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ('', '/'):

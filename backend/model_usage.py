@@ -75,7 +75,19 @@ def usage_summary(events, backend):
     charges = [e.get('cost_usd') for e in events if e.get('cost_usd') is not None]
     measured = sum(map(Decimal,charges),Decimal(0))
     local = backend == 'ollama'
-    return dict(calls=len(events), failed_calls=sum(e.get('status')!='validated' for e in events),
+    # Record which model actually answered when the provider reports it.
+    # A requested name like LLM_MODEL=default is kept separately and never
+    # presented as the confirmed response model.
+    requested = list(dict.fromkeys(str(e['model']) for e in events if e.get('model')))
+    responded = list(dict.fromkeys(str(e['response_model']) for e in events if e.get('response_model')))
+    cost_statuses = {}
+    for event in events:
+        status = event.get('cost_status')
+        if status:
+            cost_statuses[status] = cost_statuses.get(status, 0) + 1
+    return dict(backend=backend, requested_models=requested, response_models=responded,
+                model_name_confirmed=bool(responded), cost_statuses=cost_statuses,
+                calls=len(events), failed_calls=sum(e.get('status')!='validated' for e in events),
                 input_tokens=total('input_tokens'),output_tokens=total('output_tokens'),
                 cached_input_tokens=total('cached_input_tokens'),reasoning_tokens=total('reasoning_tokens'),
                 cache_write_tokens=total('cache_write_tokens'),
@@ -87,3 +99,44 @@ def usage_summary(events, backend):
                 calls_with_token_counts=sum(count(e.get('input_tokens')) is not None and
                                            count(e.get('output_tokens')) is not None for e in events),
                 cost_basis='local_provider_fee_only' if local else 'standard_rates_times_reported_usage')
+
+
+def _measured(value, suffix=''):
+    return '미측정' if value is None else f'{value:,}{suffix}' if isinstance(value, int) else str(value) + suffix
+
+
+def usage_lines(summary, model_info=None):
+    """Human-readable usage lines; unmeasured is never rendered as zero."""
+    if not isinstance(summary, dict) or not summary.get('calls'):
+        return ['모델 호출 기록이 없어 사용량을 측정할 수 없습니다 (미측정).']
+    model_info = model_info if isinstance(model_info, dict) else {}
+    backend = summary.get('backend') or model_info.get('backend') or '미확인'
+    requested = summary.get('requested_models') or (
+        [model_info['model']] if model_info.get('model') else [])
+    responded = summary.get('response_models') or model_info.get('response_models') or []
+    if responded:
+        model_text = ', '.join(responded) + ' (응답 기준 실제 모델)'
+        if requested and set(requested) != set(responded):
+            model_text += '; 요청 모델 ' + ', '.join(requested)
+    elif requested:
+        model_text = ', '.join(requested) + ' (요청 모델명; 실제 응답 모델명 미확인)'
+    else:
+        model_text = '미확인'
+    lines = [f'백엔드 {backend} · 모델 {model_text}',
+             f"호출 {summary['calls']}건 (실패 {summary.get('failed_calls', 0)}건) · "
+             f"입력 토큰 {_measured(summary.get('input_tokens'))} · "
+             f"출력 토큰 {_measured(summary.get('output_tokens'))}"]
+    if summary.get('input_tokens') is None and summary.get('calls_with_token_counts'):
+        lines.append(f"토큰 수가 보고된 호출 {summary['calls_with_token_counts']}/{summary['calls']}건"
+                     f" (보고분 입력 {summary.get('reported_input_tokens', 0):,} · "
+                     f"출력 {summary.get('reported_output_tokens', 0):,}); 나머지는 미측정")
+    unpriced = summary.get('unpriced_calls') or 0
+    cost = summary.get('provider_cost_usd')
+    if cost is not None:
+        lines.append(f'제공자 비용 ${cost}' + (' (로컬 실행, 제공자 요금 없음)' if backend == 'ollama' else ' (표준 단가×보고 사용량 추정)'))
+    elif summary.get('accounted_cost_usd') is not None:
+        lines.append(f"비용 미측정: 가격 확인된 호출 합계 ${summary['accounted_cost_usd']}, "
+                     f'미가격 호출 {unpriced}건은 비용에 포함되지 않음')
+    else:
+        lines.append(f'비용 미측정 (미가격 호출 {unpriced}건; 0으로 간주하지 않음)')
+    return lines

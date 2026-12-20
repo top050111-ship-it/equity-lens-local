@@ -23,7 +23,7 @@ def main():
     required = ['app.py', 'agents.py', 'broker.py', 'holdings_cache.py', 'research_runtime.py',
                 'collectors.py', 'common.py', 'server.py', 'site_worker.py', 'official_sources.py',
                 'financials.py', 'deep_research.py', 'research_render.py', 'research_tools.py',
-                'model_runtime.py','evidence_grounding.py','diagnostics.py','config.json']
+                'model_runtime.py','model_usage.py','budget_guard.py','evidence_grounding.py','diagnostics.py','config.json']
     for name in required:
         path = ROOT / name
         try:
