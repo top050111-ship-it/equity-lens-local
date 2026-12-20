@@ -400,7 +400,7 @@ test("stage 1.5 admin remote user management is wired", () => {
                         "계보 로그아웃", "계보 차단", "쿼터 저장",
                         "강제 로그아웃", "계정 차단", "차단 해제",
                         "reason_code"]) {
-    assert.match(admin, new RegExp(marker.replace(/[{}]/g, "\\$&")), marker);
+    assert.match(admin, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), marker);
   }
   // Period filter + usage sorting controls exist.
   for (const marker of ["오늘", "이번 달", "전체", "비용 순", "토큰 순"]) {
