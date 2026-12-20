@@ -333,15 +333,27 @@ class HostedTests(unittest.TestCase):
         contact = "service@example.test"
         with self.assertRaisesRegex(FeedUnavailable, "sec_disabled"):
             SecPublicTransport(self.store, contact, transport=request).get(url)
-        first = SecPublicTransport(self.store, contact, approved=True, transport=request)
-        separate_worker = SecPublicTransport(Store(self.settings), contact, approved=True, transport=request)
+        sleeps = []
+        first = SecPublicTransport(self.store, contact, approved=True,
+                                   transport=request,
+                                   sleep=sleeps.append)
+        separate_worker = SecPublicTransport(
+            Store(self.settings), contact, approved=True,
+            transport=request, sleep=sleeps.append)
         self.addCleanup(separate_worker.store.engine.dispose)
         with self.assertRaisesRegex(FeedUnavailable, "sec_unapproved_route"):
             first.get("https://unrelated.example/submissions/CIK0000000001.json")
         self.assertEqual(first.get(url), {"filings": {}})
-        with self.assertRaisesRegex(FeedUnavailable, "sec_rate_limit"):
-            separate_worker.get(url)
+        # Shared cache: the same document from another worker is a
+        # cache hit, not a second live request.
+        self.assertEqual(separate_worker.get(url), {"filings": {}})
         request.assert_called_once()
+        # A different document waits for the deployment-wide fair
+        # access slot (250ms) instead of bursting or failing.
+        other = "https://data.sec.gov/submissions/CIK0000000002.json"
+        self.assertEqual(separate_worker.get(other), {"filings": {}})
+        self.assertEqual(request.call_count, 2)
+        self.assertTrue(sleeps and 0 < sleeps[-1] <= 0.25)
         self.assertEqual(request.call_args.kwargs["headers"]["User-Agent"], "Equity Lens research " + contact)
 
     def test_personal_keys_cannot_enable_production_models(self):
@@ -651,7 +663,7 @@ class Stage1Tests(unittest.TestCase):
         with self.store.transaction(read_only=True) as db:
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
-        self.assertEqual(versions, [1, 2, 3])
+        self.assertEqual(versions, [1, 2, 3, 4])
         self.store.initialize()  # second run: no-op, still ready
         # Simulate a pre-stage-1 deployment: drop stage-1 tables and
         # their version row, then migrate again in place.
@@ -665,7 +677,7 @@ class Stage1Tests(unittest.TestCase):
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
             self.assertEqual(db.scalar(select(func.count()).select_from(AUDIT_LOG)), 0)
-        self.assertEqual(versions, [1, 2, 3])
+        self.assertEqual(versions, [1, 2, 3, 4])
 
     def test_data_rights_entry_after_session_expiry_without_consent(self):
         alice = self.member("alice")
@@ -1110,7 +1122,7 @@ class Stage15Tests(unittest.TestCase):
         with self.store.transaction(read_only=True) as db:
             versions = sorted(db.execute(
                 select(SCHEMA_MIGRATIONS.c.version)).scalars())
-        self.assertEqual(versions, [1, 2, 3])
+        self.assertEqual(versions, [1, 2, 3, 4])
 
 
     def test_admin_lineage_survives_over_200_invites(self):

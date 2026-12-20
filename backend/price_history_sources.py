@@ -23,7 +23,7 @@ NASDAQ = 'Nasdaq'
 # them: a still-open session's partial bar is never adopted as a close.
 PROVIDER_TIMEZONES = {NAVER_KR: SEOUL, NAVER_US: NEW_YORK, NASDAQ: NEW_YORK}
 
-_BROWSER_HEADERS = {
+BROWSER_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
                   'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Accept': 'application/json',
@@ -88,11 +88,19 @@ def read_import(path, through, partial_day=None):
                         for row in rows), '%Y-%m-%d', through, partial_day)
 
 
-def fetch_naver(yahoo_symbol, timeout, now=None):
+def naver_kr_url(yahoo_symbol):
+    return 'https://fchart.stock.naver.com/sise.nhn?' + urlencode(
+        dict(symbol=yahoo_symbol.split('.')[0], timeframe='day',
+             count=270, requestType=0))
+
+
+def parse_naver_kr(payload, yahoo_symbol, now=None):
+    """Pure parser shared by the local fetcher and hosted collection.
+
+    Identity must be present and exact, and only completed
+    sessions are adopted (see ``_series``).
+    """
     ticker = yahoo_symbol.split('.')[0]
-    url = 'https://fchart.stock.naver.com/sise.nhn?' + urlencode(
-        dict(symbol=ticker, timeframe='day', count=270, requestType=0))
-    payload = request(url, raw=True, timeout=timeout, attempts=1, max_bytes=750_000)
     try:
         xml = payload.decode('utf-8-sig')
     except UnicodeDecodeError:
@@ -113,36 +121,61 @@ def fetch_naver(yahoo_symbol, timeout, now=None):
     return series
 
 
+def fetch_naver(yahoo_symbol, timeout, now=None):
+    payload = request(naver_kr_url(yahoo_symbol), raw=True,
+                      timeout=timeout, attempts=1, max_bytes=750_000)
+    return parse_naver_kr(payload, yahoo_symbol, now)
+
+
+def nasdaq_url(ticker, asset_class, today):
+    return ('https://api.nasdaq.com/api/quote/' + quote(ticker, safe='')
+            + '/historical?' + urlencode(dict(
+                assetclass=asset_class, limit=300,
+                fromdate=(today - timedelta(days=370)).isoformat(),
+                todate=today.isoformat())))
+
+
+NASDAQ_HEADERS = {**BROWSER_HEADERS,
+                  'Accept-Language': 'en-US,en;q=0.9',
+                  'Referer': 'https://www.nasdaq.com/'}
+NAVER_US_HEADERS = {**BROWSER_HEADERS,
+                    'Referer': 'https://m.stock.naver.com/'}
+
+
+def parse_nasdaq(reply, ticker, now=None):
+    """Series or None (identity mismatch / no rows); parse errors raise."""
+    through = last_completed_session(NEW_YORK, now)
+    partial_day = current_session(NEW_YORK, now)
+    data = reply.get('data') if isinstance(reply, dict) else None
+    if not isinstance(data, dict) or str(data.get('symbol') or '').upper() != ticker.upper():
+        return None
+    table = data.get('tradesTable')
+    rows = table.get('rows') if isinstance(table, dict) else None
+    if isinstance(rows, list) and rows:
+        series = _series(((row.get('date'), row.get('close'), row.get('volume'))
+                          for row in rows if isinstance(row, dict)), '%m/%d/%Y',
+                         through, partial_day)
+        series['currency'] = 'USD'
+        return series
+    return None
+
+
 def fetch_nasdaq(ticker, asset_type, timeout, now=None):
     today = local_now(NEW_YORK, now).date()
     # US regular close is 16:00 America/New_York; the request window may
     # include today, but only completed sessions are adopted.
-    through = last_completed_session(NEW_YORK, now)
-    partial_day = current_session(NEW_YORK, now)
     asset_classes = ('etf', 'stocks') if asset_type == 'fund' else ('stocks', 'etf')
-    base = 'https://api.nasdaq.com/api/quote/' + quote(ticker, safe='') + '/historical?'
-    headers = {**_BROWSER_HEADERS, 'Accept-Language': 'en-US,en;q=0.9',
-               'Referer': 'https://www.nasdaq.com/'}
     for asset_class in asset_classes:
-        url = base + urlencode(dict(assetclass=asset_class, limit=300,
-                                    fromdate=(today - timedelta(days=370)).isoformat(),
-                                    todate=today.isoformat()))
         try:
-            reply = request(url, headers=headers, timeout=timeout, attempts=1, max_bytes=750_000)
+            reply = request(nasdaq_url(ticker, asset_class, today),
+                            headers=NASDAQ_HEADERS, timeout=timeout,
+                            attempts=1, max_bytes=750_000)
         except NetworkError as exc:
             if exc.status not in (400, 404):
                 raise
             continue
-        data = reply.get('data') if isinstance(reply, dict) else None
-        if not isinstance(data, dict) or str(data.get('symbol') or '').upper() != ticker.upper():
-            continue
-        table = data.get('tradesTable')
-        rows = table.get('rows') if isinstance(table, dict) else None
-        if isinstance(rows, list) and rows:
-            series = _series(((row.get('date'), row.get('close'), row.get('volume'))
-                              for row in rows if isinstance(row, dict)), '%m/%d/%Y',
-                             through, partial_day)
-            series['currency'] = 'USD'
+        series = parse_nasdaq(reply, ticker, now)
+        if series is not None:
             return series
     raise ValueError('종목이 일치하는 Nasdaq 가격 이력이 없습니다.')
 
@@ -177,44 +210,59 @@ def _naver_us_acceptable_codes(symbol, market):
     return ticker, ticker + '.K', ticker + '.O', ticker + '.N', ticker + '.A'
 
 
+def naver_us_url(code, now=None):
+    through = last_completed_session(NEW_YORK, now)
+    start = through - timedelta(days=370)
+    # Ask through today so a partial bar, when present, is seen and
+    # explicitly excluded instead of silently absent.
+    today = local_now(NEW_YORK, now).date()
+    query = urlencode(dict(startDateTime=f'{start:%Y%m%d}0000',
+                           endDateTime=f'{today:%Y%m%d}2359'))
+    return ('https://api.stock.naver.com/chart/foreign/item/'
+            + quote(code, safe='') + '/day?' + query)
+
+
+def parse_naver_us(rows, codes, now=None):
+    """Series or None (identity mismatch / invalid / stale rows)."""
+    if not isinstance(rows, list) or not rows:
+        return None
+    # Identity fields, when the payload carries them, must name an
+    # acceptable code for this listing (NYSE/AMEX suffix included).
+    named = {str(row[key]) for row in rows if isinstance(row, dict)
+             for key in ('reutersCode', 'itemCode', 'symbol') if row.get(key)}
+    if named and not named <= set(codes):
+        return None
+    through = last_completed_session(NEW_YORK, now)
+    try:
+        series = _series(((row.get('localDate'), row.get('closePrice'),
+                           row.get('accumulatedTradingVolume'))
+                          for row in rows if isinstance(row, dict)), '%Y%m%d',
+                         through, current_session(NEW_YORK, now))
+    except ValueError:
+        return None
+    if series['dates'][-1] < (through - timedelta(days=7)).isoformat():
+        return None
+    series['currency'] = 'USD'
+    return series
+
+
 def fetch_naver_us(symbol, market, timeout, now=None):
     """Read the overseas daily chart using Naver's listing-specific code."""
     codes = _naver_us_acceptable_codes(symbol, market)
     # Same completed-session policy as every other provider: US regular
     # close 16:00 America/New_York (this replaces the old hour<16 rule,
     # which also let a weekend date through as the bound).
-    through = last_completed_session(NEW_YORK, now)
-    start = through - timedelta(days=370)
-    recent_session = (through - timedelta(days=7)).isoformat()
-    # Ask through today so a partial bar, when present, is seen and
-    # explicitly excluded instead of silently absent.
-    today = local_now(NEW_YORK, now).date()
-    query = urlencode(dict(startDateTime=f'{start:%Y%m%d}0000', endDateTime=f'{today:%Y%m%d}2359'))
-    headers = {**_BROWSER_HEADERS, 'Referer': 'https://m.stock.naver.com/'}
     for code in codes:
-        url = 'https://api.stock.naver.com/chart/foreign/item/' + quote(code, safe='') + '/day?' + query
         try:
-            rows = request(url, headers=headers, timeout=timeout, attempts=1, max_bytes=750_000)
+            rows = request(naver_us_url(code, now),
+                           headers=NAVER_US_HEADERS, timeout=timeout,
+                           attempts=1, max_bytes=750_000)
         except NetworkError as exc:
             if exc.status in (400, 404):
                 continue
             raise
-        if not isinstance(rows, list) or not rows:
-            continue
-        # Identity fields, when the payload carries them, must name an
-        # acceptable code for this listing (NYSE/AMEX suffix included).
-        named = {str(row[key]) for row in rows if isinstance(row, dict)
-                 for key in ('reutersCode', 'itemCode', 'symbol') if row.get(key)}
-        if named and not named <= set(codes):
-            continue
-        try:
-            series = _series(((row.get('localDate'), row.get('closePrice'), row.get('accumulatedTradingVolume'))
-                              for row in rows if isinstance(row, dict)), '%Y%m%d',
-                             through, current_session(NEW_YORK, now))
-        except ValueError:
-            continue
-        if series['dates'][-1] >= recent_session:
-            series['currency'] = 'USD'
+        series = parse_naver_us(rows, codes, now)
+        if series is not None:
             return series
     raise ValueError('네이버 해외 일봉에 해당 종목의 유효한 종가가 없습니다.')
 
@@ -254,7 +302,7 @@ def fetch_naver_quote(yahoo_symbol, timeout=5, market=None):
                                    for code in _naver_us_codes(symbol, known)))
     currency = 'KRW' if domestic else 'USD'
     expected_exchange = {'KS': 'KOSPI', 'KQ': 'KOSDAQ'}.get(yahoo_symbol.rsplit('.', 1)[-1])
-    headers = {**_BROWSER_HEADERS, 'Referer': 'https://m.stock.naver.com/'}
+    headers = {**BROWSER_HEADERS, 'Referer': 'https://m.stock.naver.com/'}
     for code in codes:
         encoded = quote(code, safe='')
         try:

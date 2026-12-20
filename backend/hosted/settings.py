@@ -33,10 +33,31 @@ POLICIES = {
     # ($0.75/$4.50 per 1M) with the 10% regional-endpoint uplift is
     # 4_224 micro-USD; 4_500 keeps headroom without loosening quotas.
     "summary": JobLimits(1, 2048, 512, 4_500, 30),
+    # Stage 3: no owner-supplied local real-report cost/time
+    # measurements exist yet, so the pre-existing conservative deep
+    # ceilings are kept unchanged (never raised on a guess; the
+    # measurement procedure and the quality/quota trade-off table
+    # are in the runbook). At gpt-5.4-mini list rates the token
+    # ceilings alone would price to 201_000 micro-USD, so the
+    # 150_000 reservation is the binding hard cap: per-call quotes
+    # must fit the remaining hold, and a breach disables AI.
     "deep": JobLimits(36, 160_000, 18_000, 150_000, 180),
 }
 DEEP_SYMBOLS = 8
 DEEP_SOURCES = 40
+# Stage 3 price sources the operator may explicitly enable. Yahoo
+# and Naver publish no automated-collection/redistribution grant
+# for this use (see runbook), so price fetching stays off until
+# the operator turns it on and accepts that terms risk; Nasdaq is
+# the same class of unofficial endpoint. SEC/DART are official
+# APIs with their own activation below.
+PRICE_PROVIDERS = frozenset({"yahoo", "naver", "nasdaq"})
+# OpenDART documents a request limit that generally trips at
+# 20_000 requests/day (status 020); the hosted default stops well
+# before it so one operator key shared by every account cannot be
+# exhausted by invitees. The operator may raise it in settings
+# after confirming their key's actual limit.
+DART_DAILY_LIMIT_DEFAULT = 5_000
 # Stage 2: exactly one real provider/model pair is approved, so its
 # pricing, tokenizer and retention terms are the ones in the runbook.
 # The key is read only from platform secret settings, never the repo
@@ -77,11 +98,36 @@ class Settings:
     db_statement_timeout_ms: int = 15_000
     max_sessions_per_account: int = 5
     attempt_delay_cap_seconds: float = 8.0
-    # Stage 2 real provider (summary only). The key is excluded from
-    # reprs; an empty key means the provider gate stays closed.
+    # Stage 2 real provider. The key is excluded from reprs; an
+    # empty key means the provider gate stays closed.
     provider_model: str = ""
     provider_api_key: str = field(default="", repr=False)
     provider_base_url: str = "https://api.openai.com"
+    # Stage 3 deep + real-data gates. Every one defaults closed:
+    # configuring the summary provider never enables deep analysis
+    # or any external data source by itself. Deep on the real
+    # provider additionally needs the per-account deep_allowed
+    # permission and the owner AI switch (selective opening).
+    deep_provider_enabled: bool = False
+    sec_enabled: bool = False
+    sec_contact: str = field(default="", repr=False)
+    dart_enabled: bool = False
+    dart_api_key: str = field(default="", repr=False)
+    dart_daily_limit: int = DART_DAILY_LIMIT_DEFAULT
+    price_enabled: bool = False
+    price_providers: frozenset[str] = frozenset()
+
+    @property
+    def sec_configured(self) -> bool:
+        return self.sec_enabled and bool(self.sec_contact)
+
+    @property
+    def dart_configured(self) -> bool:
+        return self.dart_enabled and bool(self.dart_api_key)
+
+    @property
+    def price_configured(self) -> bool:
+        return self.price_enabled and bool(self.price_providers)
 
     @property
     def provider_configured(self) -> bool:
@@ -147,6 +193,56 @@ class Settings:
             provider_model = provider_key = ""
             provider_base_url = "https://api.openai.com"
 
+        def flag(name):
+            value = os.getenv("EQUITY_HOSTED_" + name, "").strip().lower()
+            if value in ("", "0", "false", "no"):
+                return False
+            if value in ("1", "true", "yes"):
+                return True
+            raise ValueError("invalid hosted flag " + name)
+
+        # Stage 3 gates, each explicit and default-closed. Local
+        # synthetic mode may not reach real data sources either:
+        # its accounts and fixtures must never trigger live SEC,
+        # DART or price requests.
+        deep_provider_enabled = flag("DEEP_PROVIDER_ENABLED")
+        sec_enabled = flag("SEC_ENABLED")
+        dart_enabled = flag("DART_ENABLED")
+        price_enabled = flag("PRICE_ENABLED")
+        if environment == "local" and (sec_enabled or dart_enabled
+                                       or price_enabled):
+            raise ValueError(
+                "local synthetic mode cannot use real data sources")
+        if deep_provider_enabled and provider != "openai":
+            # Deep on the mock is already synthetic-only; the flag
+            # exists solely to open deep on the real provider, so
+            # setting it without that provider is a configuration
+            # error worth surfacing, not silently ignoring.
+            raise ValueError(
+                "deep provider gate requires the real provider")
+        sec_contact = os.getenv("EQUITY_HOSTED_SEC_CONTACT", "").strip()
+        if sec_enabled:
+            # SEC fair access requires a declared User-Agent with a
+            # real contact email; without one requests get 403.
+            sec_contact = email_address(sec_contact)
+        else:
+            sec_contact = ""
+        dart_key = os.getenv("EQUITY_HOSTED_DART_API_KEY", "").strip()
+        if dart_enabled:
+            if not dart_key or any(char.isspace() for char in dart_key):
+                raise ValueError("DART operator key is not configured")
+        else:
+            dart_key = ""
+        price_providers = frozenset(
+            value.strip().lower() for value in os.getenv(
+                "EQUITY_HOSTED_PRICE_PROVIDERS", "").split(",")
+            if value.strip())
+        if price_enabled:
+            if not price_providers or not price_providers <= PRICE_PROVIDERS:
+                raise ValueError("price providers are not configured")
+        else:
+            price_providers = frozenset()
+
         def limit(name, default, maximum=100_000_000):
             value = int(os.getenv("EQUITY_HOSTED_" + name, str(default)))
             if not 1 <= value <= maximum:
@@ -165,4 +261,11 @@ class Settings:
                    limit("MAX_SESSIONS_PER_ACCOUNT", 5, 50),
                    provider_model=provider_model,
                    provider_api_key=provider_key,
-                   provider_base_url=provider_base_url)
+                   provider_base_url=provider_base_url,
+                   deep_provider_enabled=deep_provider_enabled,
+                   sec_enabled=sec_enabled, sec_contact=sec_contact,
+                   dart_enabled=dart_enabled, dart_api_key=dart_key,
+                   dart_daily_limit=limit(
+                       "DART_DAILY_LIMIT", DART_DAILY_LIMIT_DEFAULT, 20_000),
+                   price_enabled=price_enabled,
+                   price_providers=price_providers)

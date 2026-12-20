@@ -34,6 +34,9 @@ type AdminState = {
   global_caps: {day: Cap; month: Cap};
   provider: string; provider_configured: boolean;
   provider_model: string | null; ai_enabled: boolean;
+  deep_provider_enabled?: boolean;
+  data_sources?: {sec: boolean; dart: boolean; dart_daily_limit: number;
+    price: boolean; price_providers: string[]};
   usage: {kind: string; jobs: number; spent_micro_usd: number; held_micro_usd: number}[];
   queue: Record<string, number>; audit: AuditRow[];
 };
@@ -271,14 +274,20 @@ export function Admin({refreshProfile, invite, setInvite}: {
     {state && <section className="card">
       <div className="card-title"><h2>서비스 상태와 월 사용량</h2><span className="tag">{state.ai_enabled ? "AI 켜짐" : "AI 꺼짐"}</span></div>
       <p>대기 {state.queue.queued ?? 0}건 · 실행 {state.queue.running ?? 0}건</p>
-      <p>제공자 {state.provider === "openai" ? `실모델 요약 (${state.provider_model ?? "모델 미설정"})`
-        : state.provider === "mock" ? "모의 (합성 검증 전용)" : "없음 (비활성)"}
+      <p>제공자 {state.provider === "openai"
+          ? `실모델 (${state.provider_model ?? "모델 미설정"}) · 심층 ${state.deep_provider_enabled ? "열림(계정별 권한 필요)" : "닫힘"}`
+          : state.provider === "mock" ? "모의 (합성 검증 전용)" : "없음 (비활성)"}
         {state.provider !== "disabled" && !state.provider_configured
           ? " · 설정 미완료라 켤 수 없음" : ""}</p>
+      {state.data_sources && <p>실데이터 출처 SEC {state.data_sources.sec ? "켜짐" : "꺼짐"}
+        {" · "}DART {state.data_sources.dart
+          ? `켜짐(일일 상한 ${state.data_sources.dart_daily_limit}건)` : "꺼짐"}
+        {" · "}시세 {state.data_sources.price
+          ? `켜짐(${state.data_sources.price_providers.join(", ")})` : "꺼짐"}</p>}
       <ul className="sources">{state.usage.map(row => <li key={row.kind}>{row.kind === "summary" ? "요약" : "심층"} {row.jobs}건
         · 정산 {usd(row.spent_micro_usd)} · 예약 {usd(row.held_micro_usd)}</li>)}</ul>
       <button disabled={busy || !state.provider_configured} onClick={() => void run(() => api("/admin/ai", "PUT", {enabled: !state.ai_enabled}))}>
-        {state.ai_enabled ? "AI 중지" : state.provider === "openai" ? "실모델 요약 AI 시작" : "모의 AI 시작"}</button>
+        {state.ai_enabled ? "AI 중지" : state.provider === "openai" ? "실모델 AI 시작" : "모의 AI 시작"}</button>
     </section>}
 
     {state && <section className="card"><h2>감사 로그</h2>

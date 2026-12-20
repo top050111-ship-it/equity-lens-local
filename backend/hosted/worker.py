@@ -8,8 +8,9 @@ import sys
 import time
 
 from .analysis import SyntheticProvider, execute
+from .market import market_for
 from .provider import OpenAIProvider
-from .jobs import Queue
+from .jobs import FINISH_GRACE_SECONDS, Queue
 from .settings import Settings
 from .store import Store
 
@@ -40,13 +41,16 @@ def main():
     elif args.command == "reconcile-confirmed-charge":
         queue.reconcile_unknown(args.job, args.extra_micro_usd)
     elif args.command == "execute":
+        market = market_for(config, store)
         if config.provider == "mock":
-            execute(queue, args.job, args.lease)
+            execute(queue, args.job, args.lease, market=market)
         elif config.provider == "openai" and config.provider_configured:
-            # Summary-only adapter; deep jobs never reach it (the
-            # queue refuses to dispatch them to a real provider).
+            # Deep jobs reach the real adapter only through the
+            # queue's stage 3 gates (operator deep gate +
+            # per-account permission + AI switch).
             execute(queue, args.job, args.lease,
-                    provider_factory=lambda mode: OpenAIProvider(config))
+                    provider_factory=lambda mode: OpenAIProvider(config),
+                    market=market)
     else:
         last_cleanup = 0
         while True:
@@ -57,8 +61,11 @@ def main():
             if claim:
                 job_id, lease, seconds = claim
                 try:
+                    # Lease seconds bound model authorization; the
+                    # grace only lets an already-built partial
+                    # packet be saved (jobs.FINISH_GRACE_SECONDS).
                     result = subprocess.run([sys.executable, "-m", "hosted.worker", "execute", job_id, lease],
-                                            check=False, timeout=seconds, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                            check=False, timeout=seconds + FINISH_GRACE_SECONDS, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     if result.returncode:
                         queue.finish(job_id, lease, "failed", reason="worker_interrupted")
                 except subprocess.TimeoutExpired:

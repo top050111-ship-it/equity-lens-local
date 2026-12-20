@@ -152,15 +152,49 @@ class ProviderUnitTests(unittest.TestCase):
         self.assertLessEqual(ceiling, POLICIES["summary"].input_tokens)
         self.assertLessEqual(maximum, POLICIES["summary"].maximum_micro_usd)
 
-    def test_deep_role_is_refused_without_a_request(self):
+    def test_deep_roles_connected_and_unknown_role_refused(self):
+        # Stage 3: issuer/macro/synthesis/review roles reach the
+        # adapter with role instructions and per-role output caps;
+        # unknown roles are refused before any request.
         calls = []
+
+        def deep_transport(url, headers, payload, seconds):
+            calls.append((url, headers, payload, seconds))
+            return 200, {
+                "status": "completed", "model": "gpt-5.4-mini",
+                "service_tier": "default",
+                "usage": {"input_tokens": 1000, "output_tokens": 200,
+                          "input_tokens_details": {"cached_tokens": 0}},
+                "output": [{"type": "message", "content": [
+                    {"type": "output_text",
+                     "text": json.dumps({"insights": []})}]}],
+            }
+
+        from deep_research import ResearchDraft
+        reply = provider(calls, deep_transport).complete(
+            "issuer", {"positions": [], "sources": []},
+            ResearchDraft.model_json_schema(), 1800, 20)
+        self.assertEqual(reply.data, {"insights": []})
+        payload = calls[0][2]
+        self.assertEqual(payload["max_output_tokens"], 1800)
+        self.assertEqual(payload["text"]["format"]["name"], "issuer")
+        self.assertIn("한국어", payload["instructions"])
+        self.assertIn("비중이나 금액을 추정", payload["instructions"])
+        self.assertFalse(payload["store"])
+        # Per-role output ceiling is enforced by the adapter itself.
         with self.assertRaises(StopWork) as refused:
-            provider(calls).complete("issuer", METRICS,
-                                     Summary.model_json_schema(), 512, 20)
-        self.assertEqual(refused.exception.args, ("summary_only_provider",))
-        self.assertEqual(calls, [])
-        # The distinct label reaches the job detail via execute(),
-        # not a collapsed analysis_interrupted.
+            provider(calls, deep_transport).complete(
+                "issuer", {"positions": [], "sources": []},
+                ResearchDraft.model_json_schema(), 1801, 20)
+        self.assertEqual(refused.exception.args, ("output_limit",))
+        # Unknown role: refused, no request, distinct label.
+        with self.assertRaises(StopWork) as refused:
+            provider(calls, deep_transport).complete(
+                "trading", METRICS, Summary.model_json_schema(), 512, 20)
+        self.assertEqual(refused.exception.args, ("unsupported_role",))
+        self.assertEqual(len(calls), 1)
+        # A summary-only adapter still fails deep distinctly via
+        # execute(), not as a collapsed analysis_interrupted.
         finished = []
 
         class FakeQueue:
@@ -171,10 +205,12 @@ class ProviderUnitTests(unittest.TestCase):
                        reason=None):
                 finished.append((status, reason))
 
+        class SummaryOnly:
+            summary_only = True
+
         execute(FakeQueue(), "job", "lease",
-                provider_factory=lambda mode: provider(calls))
+                provider_factory=lambda mode: SummaryOnly())
         self.assertEqual(finished, [("failed", "summary_only_provider")])
-        self.assertEqual(calls, [])
 
     def test_unknowable_charges_stay_uncertain(self):
         cases = [
@@ -352,7 +388,7 @@ class ProviderIntegrationTests(unittest.TestCase):
             return dict(db.execute(select(USAGE).where(
                 USAGE.c.job_id == job_id)).mappings().one())
 
-    def test_double_gate_summary_settlement_and_deep_refusal(self):
+    def test_double_gate_summary_settlement_and_deep_gate_refusal(self):
         alice, report = self.member("alice")
         # Configured provider, owner switch off: AI stays off.
         state = self.admin.get("/admin").json()
@@ -361,7 +397,8 @@ class ProviderIntegrationTests(unittest.TestCase):
         self.assertFalse(state["ai_enabled"])
         self.assertEqual(self.enqueue(alice, report).status_code, 403)
         self.enable()
-        # Deep is refused on the real provider even when allowed.
+        # Deep is refused on the real provider while the operator
+        # deep gate is off, even with the account permission.
         alice_id = alice.get("/session").json()["account_id"]
         self.admin.request("PUT", f"/admin/members/{alice_id}/deep",
                            {"enabled": True})

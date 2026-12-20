@@ -70,8 +70,16 @@ def _positive_number(value):
             and math.isfinite(value) and value > 0)
 
 
-def parse_yahoo_chart(payload) -> dict:
+def parse_yahoo_chart(payload, expected_zone=None) -> dict:
     """Parse Yahoo v8 chart JSON into daily series aligned in exchange time.
+
+    ``expected_zone`` is the listing-bound exchange zone (see
+    ``trusted_exchange_timezone``). When given, it -- never the
+    provider-reported ``exchangeTimezoneName`` -- converts bar
+    timestamps to session dates and is reported as
+    ``exchange_timezone``: a mismatched reported zone (for example
+    Pacific/Kiritimati on a US symbol) would otherwise shift every
+    bar date by a day before the completed-session bound is applied.
 
     Pure function: no network, clock, or disk. Raises ``ValueError`` with
     a short reason when the payload is malformed or carries no usable
@@ -121,6 +129,10 @@ def parse_yahoo_chart(payload) -> dict:
 
     meta = result["meta"] if isinstance(result.get("meta"), dict) else {}
     zone_name = meta.get("exchangeTimezoneName")
+    if isinstance(expected_zone, str) and expected_zone:
+        # The caller bound this listing to its exchange zone; the
+        # reported zone is not consulted for dates or provenance.
+        zone_name = expected_zone
     try:
         zone = ZoneInfo(zone_name) if isinstance(zone_name, str) else timezone.utc
     except (ZoneInfoNotFoundError, ValueError):
@@ -200,8 +212,37 @@ def _inferred_timezone(yahoo_symbol: str, market=None) -> str:
     return NEW_YORK
 
 
+def expected_exchange_timezone(provider, yahoo_symbol: str, market=None) -> str:
+    """The only zone allowed to set a listing's completed-session bound.
+
+    Shared by the local collector and the hosted market so the two
+    cannot drift: an alternate provider's own zone (Naver KR/US,
+    Nasdaq), else the zone inferred from the market/symbol suffix
+    (KR = Asia/Seoul, US = America/New_York).
+    """
+    return (PROVIDER_TIMEZONES.get(provider)
+            or _inferred_timezone(yahoo_symbol, market))
+
+
+def trusted_exchange_timezone(zone, provider, yahoo_symbol: str, market=None) -> str:
+    """A reported/cached zone, trusted only when it matches the listing.
+
+    The completed-session bound is bound to the listing, never to a
+    reported zone on its own: Asia/Seoul or UTC on a US symbol is
+    already past its close while New York is still intraday, so
+    trusting it would adopt a still-open session's partial bar as a
+    final close (and cache it). A mismatched zone is replaced by the
+    expected one; UTC is therefore never trusted for the bound.
+    Normal Yahoo responses (New York for US, Seoul for .KS/.KQ)
+    agree by construction.
+    """
+    expected = expected_exchange_timezone(provider, yahoo_symbol, market)
+    return zone if zone == expected else expected
+
+
 def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
-                ttl: int, now_epoch: float, *, require_current: bool = True):
+                ttl: int, now_epoch: float, *, require_current: bool = True,
+                market=None):
     """Read the series and its provenance.
 
     A record is current only while no session has completed since it
@@ -209,7 +250,13 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
     series fetched intraday (partial bar excluded) must be replaced by
     the final close, not served from cache until the TTL expires. The
     stale-fallback read passes ``require_current=False`` because there
-    an older completed-session series is exactly what is wanted.
+    an older completed-session series is exactly what is wanted. That
+    relaxation never extends to completeness: a record whose
+    ``complete_through`` or last bar passes the listing-bound last
+    completed session (judged in the expected zone, never the cached
+    ``exchange_timezone``) is a miss on both reads, so a poisoned or
+    pre-fix record cannot serve a still-open session's partial bar --
+    not even as the stale fallback.
     """
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
@@ -244,12 +291,12 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
         provider = record.get("provider", YAHOO_SOURCE)
         if provider not in (YAHOO_SOURCE, NAVER_KR, NAVER_US, NASDAQ):
             return None
-        if require_current:
-            zone_name = (record.get("exchange_timezone") or PROVIDER_TIMEZONES.get(provider)
-                         or _inferred_timezone(yahoo_symbol))
-            bound = last_completed_session(zone_name, now_epoch).isoformat()
-            if bound > complete_through and dates[-1] < bound:
-                return None  # a session completed since the fetch; refetch its final close
+        zone_name = expected_exchange_timezone(provider, yahoo_symbol, market)
+        bound = last_completed_session(zone_name, now_epoch).isoformat()
+        if complete_through > bound or dates[-1] > bound:
+            return None  # claims a session that has not completed: never serve it
+        if require_current and bound > complete_through and dates[-1] < bound:
+            return None  # a session completed since the fetch; refetch its final close
         adjusted = record.get("adjusted_closes")
         if (not isinstance(adjusted, list) or len(adjusted) != len(closes)
                 or any(c is not None and not _positive_number(c) for c in adjusted)):
@@ -257,7 +304,7 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
         partial = record.get("partial_session_excluded")
         return {"dates": list(dates), "closes": [float(c) for c in closes], "provider": provider,
                 "adjusted_closes": adjusted, "currency": record.get("currency"),
-                "instrument_type": record.get("instrument_type"), "exchange_timezone": record.get("exchange_timezone"),
+                "instrument_type": record.get("instrument_type"), "exchange_timezone": zone_name,
                 "complete_through": complete_through,
                 "partial_session_excluded": partial if isinstance(partial, str) else None,
                 "volumes": [float(v) for v in volumes] if volumes is not None else None}
@@ -430,7 +477,7 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
         path = _cache_path(directory, yahoo_sym, chart_range)
         now_epoch = time.time() if now is None else float(now)
         today = datetime.fromtimestamp(now_epoch, timezone.utc).date()
-        cached = _read_cache(path, yahoo_sym, chart_range, ttl, now_epoch)
+        cached = _read_cache(path, yahoo_sym, chart_range, ttl, now_epoch, market=market)
         if cached is not None and _recent(cached, today, STALE_SERIES_DAYS):
             try:
                 _check_identity(cached, symbol, yahoo_sym, market)
@@ -443,9 +490,12 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             fetch or _default_fetch, yahoo_sym, chart_range, timeout, attempts, sleep or time.sleep)
         if error is None:
             try:
-                parsed = parse_yahoo_chart(payload)
+                expected_zone = _inferred_timezone(yahoo_sym, market)
+                parsed = parse_yahoo_chart(payload, expected_zone=expected_zone)
                 _check_identity(parsed, symbol, yahoo_sym, market)
-                zone_name = parsed.get("exchange_timezone") or _inferred_timezone(yahoo_sym, market)
+                zone_name = trusted_exchange_timezone(
+                    parsed.get("exchange_timezone"), YAHOO_SOURCE, yahoo_sym, market)
+                parsed["exchange_timezone"] = zone_name
                 parsed, partial = truncate_incomplete(parsed, zone_name, now_epoch)
                 if not parsed["dates"]:
                     raise ValueError('완료된 세션의 종가가 없습니다 (미완성 당일 봉만 있음)')
@@ -501,7 +551,7 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
                                     note='공개 조회 실패로 사용자가 저장한 종가를 사용했습니다.')
 
         cached = _read_cache(path, yahoo_sym, chart_range, FALLBACK_CACHE_DAYS * 86400, now_epoch,
-                             require_current=False)
+                             require_current=False, market=market)
         if _recent(cached, today):
             return _history(symbol, yahoo_sym, cached, cached['provider'], attempts_used, chart_range, cached=True,
                             note='공개 조회 실패로 최근에 저장한 종가를 사용했습니다.')

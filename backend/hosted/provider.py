@@ -1,7 +1,11 @@
-"""Stage 2 real summary provider: OpenAI Responses API, operator key.
+"""Real provider adapter: OpenAI Responses API, operator key.
 
-Summary only. Deep analysis stays on the synthetic provider until
-stage 3; this adapter refuses every other role before any request.
+Stage 2 connected the summary role; stage 3 connects the deep
+roles (issuer, macro, synthesis and their evidence reviews) with
+the same safety contract. Deep dispatch is additionally gated in
+settings/jobs (operator deep gate + per-account permission + AI
+switch), so configuring this adapter never enables deep by itself.
+Unknown roles are refused before any request.
 
 Safety contract:
 - The API key comes from platform secret settings only (Settings),
@@ -60,6 +64,47 @@ INSTRUCTIONS = (
     "buy/sell recommendation."
 )
 
+# Deep role ceilings. The job policy (settings.POLICIES["deep"])
+# still bounds total calls/tokens/money/time across the whole job;
+# these per-call caps stop one call from consuming the budget or
+# producing an unbounded response. They are conservative and
+# unmeasured: re-price them only from recorded real-report
+# measurements (runbook procedure), never by guess.
+DEEP_CALL_INPUT_TOKENS = 40_000
+ROLE_OUTPUT_LIMITS = {
+    "summary": POLICIES["summary"].output_tokens,
+    "issuer": 1_800,
+    "macro": 1_400,
+    "synthesis": 1_400,
+    "portfolio": 1_400,
+    "issuer_review": 1_200,
+    "macro_review": 1_200,
+    "synthesis_review": 1_200,
+    "portfolio_review": 1_200,
+}
+# Hosted payloads carry no quantity, value or weight (see
+# analysis._safe_input); say so explicitly so the shared local
+# prompts cannot invite weight commentary the data cannot support.
+_HOSTED_NOTE = (
+    "\n호스팅 입력에는 보유 수량·평가액·비중이 제공되지 않는다. "
+    "비중이나 금액을 추정하거나 언급하지 않는다. "
+    "매수·매도 추천, 목표주가, 투자의견을 쓰지 않는다."
+)
+
+
+def _instructions(role):
+    if role == "summary":
+        return INSTRUCTIONS
+    # Imported lazily: the local prompt modules are heavy and the
+    # summary path must stay usable without them.
+    from agents import COMMON, PROMPTS, REVIEW_PROMPT
+    if role == "issuer":
+        from deep_research import RESEARCH_PROMPT
+        return RESEARCH_PROMPT + _HOSTED_NOTE
+    if role.endswith("_review"):
+        return REVIEW_PROMPT + _HOSTED_NOTE
+    return COMMON + "\n" + PROMPTS[role] + _HOSTED_NOTE
+
 
 class BillingUncertain(Exception):
     """The provider may have charged; keep the manual settlement path."""
@@ -84,9 +129,9 @@ def _micro_usd(amount: Decimal) -> int:
 
 
 class OpenAIProvider:
-    """One summary call per job; transport and encoder are injectable."""
+    """Summary and deep calls; transport and encoder are injectable."""
 
-    summary_only = True
+    summary_only = False
 
     def __init__(self, settings, transport=None, encoder=None):
         self.settings = settings
@@ -95,13 +140,13 @@ class OpenAIProvider:
         self._encoder = encoder
 
     # -- request construction -------------------------------------
-    def _payload(self, body, schema, output_limit):
+    def _payload(self, role, body, schema, output_limit):
         return {
             "model": self.model,
-            "instructions": INSTRUCTIONS,
+            "instructions": _instructions(role),
             "input": json.dumps(body, ensure_ascii=False, allow_nan=False,
                                 separators=(",", ":"), sort_keys=True),
-            "text": {"format": {"type": "json_schema", "name": "summary",
+            "text": {"format": {"type": "json_schema", "name": role,
                                 "strict": True, "schema": schema}},
             "max_output_tokens": output_limit,
             "store": False,
@@ -141,28 +186,33 @@ class OpenAIProvider:
                            + output_tokens * rate_out) / 1_000_000)
 
     @staticmethod
-    def _check_output_limit(output_limit):
-        # The adapter itself enforces the summary policy ceiling
-        # (512), not just the queue: a direct caller must not be
-        # able to price or send a larger max_output_tokens than
-        # the reservation policy was sized for.
+    def _check_output_limit(role, output_limit):
+        # The adapter itself enforces each role's ceiling, not just
+        # the queue: a direct caller must not be able to price or
+        # send a larger max_output_tokens than the reservation
+        # policy was sized for. Unknown roles are refused here too.
+        ceiling = ROLE_OUTPUT_LIMITS.get(role)
+        if ceiling is None:
+            raise StopWork("unsupported_role")
         if (type(output_limit) is not int
-                or not 1 <= output_limit <= POLICIES["summary"].output_tokens):
+                or not 1 <= output_limit <= ceiling):
             raise StopWork("output_limit")
 
     def quote(self, role, body, schema, output_limit):
         """(input ceiling, maximum micro-USD) for queue reservation.
 
-        Raises StopWork before any reservation when the role is not
-        summary, the output limit exceeds the policy ceiling, or
-        the tokenizer count exceeds the policy ceiling.
+        Raises StopWork before any reservation when the role is
+        unknown, the output limit exceeds the role ceiling, or the
+        tokenizer count exceeds the input ceiling (summary policy
+        total for summary, per-call cap for deep roles; the queue
+        additionally enforces the deep job totals).
         """
-        if role != "summary":
-            raise StopWork("summary_only_provider")
-        self._check_output_limit(output_limit)
-        payload = self._payload(body, schema, output_limit)
+        self._check_output_limit(role, output_limit)
+        payload = self._payload(role, body, schema, output_limit)
         ceiling = self._input_ceiling(payload)
-        if ceiling > POLICIES["summary"].input_tokens:
+        limit = (POLICIES["summary"].input_tokens if role == "summary"
+                 else DEEP_CALL_INPUT_TOKENS)
+        if ceiling > limit:
             raise StopWork("input_limit")
         # Worst case: nothing cached.
         maximum = self._price(ceiling, 0, output_limit)
@@ -202,11 +252,11 @@ class OpenAIProvider:
         # Enforce the output ceiling here as well as in quote(),
         # then re-quote so direct callers cannot bypass the
         # tokenizer ceiling either; quote() itself sends nothing.
-        self._check_output_limit(output_limit)
+        self._check_output_limit(role, output_limit)
         self.quote(role, body, schema, output_limit)
         if not self.settings.provider_api_key:
             raise StopWork("provider_not_configured")
-        payload = self._payload(body, schema, output_limit)
+        payload = self._payload(role, body, schema, output_limit)
         url = self.settings.provider_base_url + "/v1/responses"
         headers = {"Authorization": "Bearer " + self.settings.provider_api_key}
         status, response = self._transport(url, headers, payload, seconds)

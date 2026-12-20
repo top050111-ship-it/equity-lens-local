@@ -18,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .identity import Identity, digest, verify_assertion
 from .jobs import Queue, periods, show_job, usage_in
-from .market import MarketData, SyntheticMarket
+from .market import market_for
 from .portfolio import Portfolio, StrictModel, basic_report, render_report
 from .settings import DEEP_SYMBOLS, POLICIES, SESSION_TTL, Settings, email_address
 from .store import (ACCOUNTS, AUDIT_LOG, CONTROL, INVITES, JOBS, PORTFOLIOS, REPORTS,
@@ -177,8 +177,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     storage = store or Store(config)
     limiter = attempt_limiter or AttemptLimiter(config.attempt_delay_cap_seconds)
     rate = rate_limiter or SlidingWindowLimiter()
-    queue = Queue(storage)
-    market = SyntheticMarket() if config.environment in {"local", "staging"} else MarketData()
+    queue = Queue(storage, config)
+    market = market_for(config, storage)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LimitedBody)
     app.state.storage = storage
@@ -297,7 +297,14 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             return {"state": "authenticated", "account_id": member["id"], "role": member["role"],
                     "email": member["email"], "synthetic": market.synthetic, "deep_allowed": member["deep_allowed"],
                     "terms_version": TERMS_VERSION, "backup_retention_days": BACKUP_RETENTION_DAYS,
-                    "ai_enabled": allowance["enabled"], "quota": {key: allowance[key] for key in ("day_jobs", "month_jobs")},
+                    "ai_enabled": allowance["enabled"],
+                    # Deep availability is distinct from the account
+                    # permission: on the real provider the operator
+                    # deep gate must also be on (stage 3).
+                    "deep_enabled": config.provider == "mock" or (
+                        config.provider == "openai"
+                        and config.deep_provider_enabled),
+                    "quota": {key: allowance[key] for key in ("day_jobs", "month_jobs")},
                     "analysis_limits": {"deep_symbols": DEEP_SYMBOLS, "summary_calls": POLICIES["summary"].calls,
                                         "deep_calls": POLICIES["deep"].calls}}
 
@@ -695,6 +702,14 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 "provider": config.provider,
                 "provider_configured": config.provider_configured,
                 "provider_model": config.provider_model or None,
+                "deep_provider_enabled": config.deep_provider_enabled,
+                "data_sources": {
+                    "sec": config.sec_configured,
+                    "dart": config.dart_configured,
+                    "dart_daily_limit": config.dart_daily_limit,
+                    "price": config.price_configured,
+                    "price_providers": sorted(config.price_providers),
+                },
                 "audit": audit,
                 "queue": {status: count for status, count in statuses},
             }

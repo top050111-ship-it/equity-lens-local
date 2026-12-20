@@ -19,9 +19,9 @@ import time
 from uuid import uuid4
 
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, Column, ForeignKey, Index, Integer, MetaData, String,
-    Table, UniqueConstraint, create_engine, delete, event, func, insert, inspect,
-    select, text, update,
+    JSON, BigInteger, Boolean, Column, ForeignKey, Index, Integer, LargeBinary,
+    MetaData, String, Table, UniqueConstraint, create_engine, delete, event,
+    func, insert, inspect, select, text, update,
 )
 
 from .identity import Identity, digest
@@ -39,6 +39,26 @@ CONTROL = Table("service_control", metadata,
     Column("global_month_micro_usd", BigInteger))
 PUBLIC_RATE = Table("public_rate", metadata,
     Column("provider", String(24), primary_key=True), Column("next_ms", BigInteger, nullable=False))
+# Stage 3 shared public-data cache. Rows hold only the public
+# original payload, when it was collected, and its (credential-free)
+# source: there is deliberately no owner/account column, so one
+# user's deep result can never be served to another from here --
+# only the underlying public filing/price payload is shared, and
+# every account's analysis is generated and stored separately.
+PUBLIC_CACHE = Table("public_cache", metadata,
+    Column("cache_key", String(64), primary_key=True),
+    Column("provider", String(24), nullable=False, index=True),
+    Column("source", String(1024), nullable=False),
+    Column("fetched_at", BigInteger, nullable=False),
+    Column("expires_at", BigInteger, nullable=False, index=True),
+    Column("payload", LargeBinary, nullable=False))
+# Per-provider daily live-request counter (DART operator-key daily
+# limit). Cache hits never increment it; only requests that leave
+# the service count, matching how the provider counts.
+PUBLIC_USAGE = Table("public_usage", metadata,
+    Column("provider", String(24), primary_key=True),
+    Column("day", String(10), primary_key=True),
+    Column("requests", Integer, nullable=False))
 ACCOUNTS = Table("accounts", metadata,
     Column("id", String(36), primary_key=True), Column("subject", String(180), unique=True, nullable=False),
     Column("email", String(254), unique=True, nullable=False), Column("role", String(12), nullable=False),
@@ -407,7 +427,7 @@ class Store:
     # Sequential schema migrations. Each step is idempotent DDL so a
     # pre-migration deployment (tables exist, no version rows) upgrades
     # in place; applied versions are recorded in schema_migrations.
-    MIGRATIONS = (1, 2, 3)
+    MIGRATIONS = (1, 2, 3, 4)
     BASELINE_TABLES = (CONTROL, PUBLIC_RATE, ACCOUNTS, INVITES, SESSIONS,
                        PORTFOLIOS, REPORTS, JOBS, USAGE)
 
@@ -486,6 +506,12 @@ class Store:
         connection.execute(update(INVITES).where(
             INVITES.c.issued_at.is_(None))
             .values(issued_at=INVITES.c.expires_at - INVITE_TTL))
+
+    def _migrate_4(self, connection):
+        # Stage 3: shared public-data cache and daily provider
+        # request counters. Neither table carries an account id.
+        PUBLIC_CACHE.create(connection, checkfirst=True)
+        PUBLIC_USAGE.create(connection, checkfirst=True)
 
     def initialize(self):
         """Initialize/migrate the schema as a deployment step, outside API requests."""

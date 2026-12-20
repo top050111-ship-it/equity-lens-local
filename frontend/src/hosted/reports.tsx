@@ -32,7 +32,7 @@ export type SavedReport = {
 };
 export const DISCLAIMER = "이 보고서와 분석은 정보 제공과 개인 리서치 기록을 위한 것이며, 투자 자문이나 특정 종목의 매수·매도 추천이 아닙니다. 자료가 부족한 부분은 partial(부분 완료)로 표시됩니다.";
 export type Capability = {
-  account_id: string; role: "admin" | "member"; email: string; synthetic: boolean; deep_allowed: boolean;
+  account_id: string; role: "admin" | "member"; email: string; synthetic: boolean; deep_allowed: boolean; deep_enabled?: boolean;
   terms_version: string; backup_retention_days: number;
   ai_enabled: boolean; quota: {day_jobs: number; month_jobs: number};
   analysis_limits: {deep_symbols: number; summary_calls: number; deep_calls: number};
@@ -202,12 +202,13 @@ export function Reports({items, selected, jobs, profile, select, start, cancel, 
       <div className="actions">
         <button className="secondary" disabled={busy || !canStart || Boolean(selected.summary) || selectedJobs.some(job => job.kind === "summary" && activeJob(job))}
           onClick={() => guard(() => start("summary"))}>소형 모델 요약</button>
-        <button disabled={busy || !canStart || !profile.deep_allowed || selected.deep?.status === "completed" || base.position_count > profile.analysis_limits.deep_symbols
+        <button disabled={busy || !canStart || !profile.deep_allowed || profile.deep_enabled === false || selected.deep?.status === "completed" || base.position_count > profile.analysis_limits.deep_symbols
                 || selectedJobs.some(job => job.kind === "deep" && activeJob(job))}
           onClick={() => guard(() => start("deep"))}>심층 분석 실행</button>
       </div>
       <p className="muted">요약 호출 {profile.analysis_limits.summary_calls}회 · 심층 종목 최대 {profile.analysis_limits.deep_symbols}개, 모델 호출 최대 {profile.analysis_limits.deep_calls}회
-        {profile.deep_allowed ? "" : " · 심층 접근 권한 없음"}</p>
+        {!profile.deep_allowed ? " · 심층 접근 권한 없음"
+          : profile.deep_enabled === false ? " · 심층 분석이 아직 열리지 않음" : ""}</p>
       {selectedJobs.length > 0 && <ul className="report-list">{selectedJobs.map(job => <li key={job.id}>
         <div><strong>{job.kind === "summary" ? "소형 모델 요약" : "심층 분석"} · {job.cancel_requested && activeJob(job) ? "취소 요청됨" : statusLabel[job.status]}</strong>
           {job.reason && <small>{reasonLabel(job.reason)}</small>}</div>

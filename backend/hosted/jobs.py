@@ -10,10 +10,28 @@ from .store import ACCOUNTS, CONTROL, INVITES, JOBS, REPORTS, SESSIONS, USAGE, R
 
 ACTIVE = ("queued", "running")
 MAX_QUEUE_AGE = 3600
+# After lease_until no new model call may start (begin_call still
+# enforces the original lease), but a partial packet already built
+# may still be saved for this long so slow collection does not
+# discard the collected sources and partial reasons. This is not
+# an extension of the cost/call/time authorization: completed
+# results after the lease still fail as deadline, and the worker
+# subprocess is killed after lease+grace.
+FINISH_GRACE_SECONDS = 30
 
 
 class StopWork(Exception):
-    """The queue can no longer authorize another model call."""
+    """The queue can no longer authorize another model call.
+
+    ``code`` mirrors the stable machine reason (``deadline_partial``,
+    ``call_limit``, ...) so generic stage handlers that cannot import
+    this class can still preserve the exact refusal cause in the
+    saved partial reasons instead of the bare type name.
+    """
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 def periods(at):
@@ -45,9 +63,13 @@ def show_job(job):
 
 
 class Queue:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, settings=None):
         self.store = store
-        self.settings = store.settings
+        # One Settings object governs a process: the app passes its
+        # config explicitly so enqueue gates cannot diverge from
+        # the profile/admin view of the same gates.
+        self.settings = settings if settings is not None \
+            else store.settings
 
     def _ai_enabled(self, connection):
         # AI double gate: a configured provider (approved model +
@@ -65,9 +87,15 @@ class Queue:
                 ~ACCOUNTS.c.blocked,
                 SESSIONS.c.digest == job["session_digest"], ~SESSIONS.c.revoked,
                 SESSIONS.c.expires_at > now)).first()
-        # Stage 2 real provider is summary-only: a deep job queued
-        # before the provider flip must not dispatch to it.
-        if job["kind"] == "deep" and self.settings.provider == "openai":
+        # Stage 3 deep gate: on the real provider a deep job
+        # dispatches only when the operator explicitly enabled
+        # deep (settings) -- a job queued before that flip, or
+        # after it is turned back off, must not dispatch. The
+        # per-account deep_allowed check below and the owner AI
+        # switch remain separate, selective-opening gates.
+        if (job["kind"] == "deep"
+                and self.settings.provider == "openai"
+                and not self.settings.deep_provider_enabled):
             return False
         return account is not None and job["report_id"] is not None and (job["kind"] != "deep" or account[0])
 
@@ -89,9 +117,12 @@ class Queue:
                 raise Rejected(409, "intent_conflict")
             return show_job(existing)
         if (not self._ai_enabled(connection)
-                or kind == "deep" and (not owner["deep_allowed"]
-                                       or self.settings.provider == "openai")):
-            # Deep stays synthetic-only until stage 3 re-prices it.
+                or kind == "deep" and (
+                    not owner["deep_allowed"]
+                    or self.settings.provider == "openai"
+                    and not self.settings.deep_provider_enabled)):
+            # Selective opening: deep needs the account permission
+            # and, on the real provider, the operator deep gate.
             raise Rejected(403, "analysis_unavailable")
         if kind == "deep" and len(report["snapshot"]["positions"]) > DEEP_SYMBOLS:
             raise Rejected(422, "deep_symbol_limit")
@@ -237,6 +268,9 @@ class Queue:
         expired = connection.execute(select(JOBS).where(JOBS.c.status == "running",
                                                          JOBS.c.lease_until <= now)).mappings().all()
         for job in expired:
+            if (job["kind"] == "deep"
+                    and job["lease_until"] + FINISH_GRACE_SECONDS > now):
+                continue  # partial-save grace; no new call may start
             if job["calls"] == 0 and now - job["created_at"] < MAX_QUEUE_AGE and self.can_dispatch(connection, job, now):
                 connection.execute(delete(USAGE).where(USAGE.c.job_id == job["id"]))
                 connection.execute(update(JOBS).where(JOBS.c.id == job["id"]).values(
@@ -302,6 +336,10 @@ class Queue:
             report = self.store.owned(connection, REPORTS, job["owner_id"], job["report_id"])
             return job["kind"], report["snapshot"], report["basic"]
 
+    def lease_until(self, job_id, lease):
+        with self.store.transaction(read_only=True) as connection:
+            return self._leased(connection, job_id, lease)["lease_until"]
+
     def begin_call(self, job_id, lease, input_ceiling, output_ceiling, maximum_micro_usd):
         with self.store.transaction() as connection:
             job = self._leased(connection, job_id, lease)
@@ -365,7 +403,10 @@ class Queue:
                     # that breached is a failure, not a cancellation.
                     status = "cancelled"
                     reason = reason or job["reason"] or "analysis_unavailable"
-            if now >= job["lease_until"] and status in {"completed", "partial"}:
+            if now >= job["lease_until"] and status == "completed":
+                status, payload, reason = "failed", None, "deadline"
+            elif (now >= job["lease_until"] + FINISH_GRACE_SECONDS
+                    and status == "partial"):
                 status, payload, reason = "failed", None, "deadline"
             if payload is not None and status in {"completed", "partial"}:
                 connection.execute(update(REPORTS).where(REPORTS.c.id == job["report_id"],
@@ -388,6 +429,10 @@ class Queue:
                 self.store.cancel_jobs(connection, JOBS.c.id.is_not(None), "provider_budget_breach")
 
     def cleanup(self):
+        # Expired shared public-cache rows and stale daily counters
+        # (stage 3); neither carries account data.
+        from .public_data import SharedPublicCache
+        SharedPublicCache(self.store).cleanup()
         with self.store.transaction() as connection:
             now = epoch()
             self._reap(connection, now)
