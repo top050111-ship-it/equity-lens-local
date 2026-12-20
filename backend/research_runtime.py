@@ -4,6 +4,7 @@
 from __future__ import annotations
 import copy
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import cast
@@ -20,6 +21,10 @@ from portfolio_scenarios import FX_SYMBOL, calculate_scenarios, position_history
 # failures are usually transient (network / upstream 429 / 503), while a
 # second failure is treated as a real gap and recorded, not retried forever.
 COLLECTION_ATTEMPTS = 2
+# Backoff before the empty-bundle retry: an empty bundle usually means
+# a rate limit or outage, and an immediate retry just hits it again
+# (and can extend a provider's 429 cooldown).
+COLLECTION_RETRY_BACKOFF_SECONDS = 10.0
 
 
 def refresh_public_prices(snapshot, config):
@@ -33,7 +38,7 @@ def refresh_public_prices(snapshot, config):
         for p in result['positions']:
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
-                tasks[pool.submit(yahoo, symbol, 0, allow_naver=naver_matches_position(p, symbol))] = p
+                tasks[pool.submit(yahoo, symbol, 0, allow_naver=naver_matches_position(p, symbol), market=p.get('market'))] = p
             except ValueError:
                 notes.append(p['symbol'] + ': 공개 시세 심볼 매핑 없음; 저장 가격 유지.')
         fx_task = pool.submit(yahoo, 'KRW=X', 0) if any(p['currency'] == 'USD' for p in result['positions']) else None
@@ -120,7 +125,8 @@ def _bundle_is_empty(bundle):
     return not isinstance(bundle, dict) or not bundle.get('sources')
 
 
-def _collect_with_retry(collector, *args, attempts=COLLECTION_ATTEMPTS):
+def _collect_with_retry(collector, *args, attempts=COLLECTION_ATTEMPTS, sleep=None,
+                        backoff_seconds=COLLECTION_RETRY_BACKOFF_SECONDS):
     """Run a collection bundle, retrying once on empty/exceptional results.
 
     Bounded: at most ``attempts`` tries (default 2). The returned bundle
@@ -150,7 +156,9 @@ def _collect_with_retry(collector, *args, attempts=COLLECTION_ATTEMPTS):
             # (e.g. the Stub collectors in test_transfer.py); never let the
             # retry log itself crash the collection.
             collector_name = getattr(collector, "__name__", None) or type(collector).__name__
-            print(f'[수집 재시도] {collector_name} · {attempt}/{max(1, attempts)} · 빈 결과; 1회 더 시도합니다.', flush=True)
+            print(f'[수집 재시도] {collector_name} · {attempt}/{max(1, attempts)} · 빈 결과; '
+                  f'{backoff_seconds:g}초 백오프 후 1회 더 시도합니다.', flush=True)
+            (sleep or time.sleep)(backoff_seconds * attempt)
     assert best is not None
     best['collection_attempts'] = max(1, attempts)
     best['collection_error'] = last_error
@@ -426,6 +434,10 @@ def _price_history_status_entry(history):
         entry['partial_session_excluded'] = str(history['partial_session_excluded'])
     if history.get('complete_through'):
         entry['complete_through'] = str(history['complete_through'])
+    if history.get('currency'):
+        entry['currency'] = str(history['currency'])
+    if history.get('price_basis'):
+        entry['price_basis'] = str(history['price_basis'])
     return entry
 
 
@@ -476,7 +488,10 @@ def run_technical_agent(snapshot, sources, config=None, price_history_fn=None, *
                                             'data_points': len(closes),
                                             'as_of': dates[-1] if dates else None,
                                             'cached': False, 'attempts': 0,
+                                            'currency': positions.get(symbol, {}).get('currency'),
+                                            'price_basis': '종가(조정 여부 미확인)',
                                             'source': 'snapshot/source price_history'}
+            collected = {}
         else:
             try:
                 collected = price_history_fn(symbol, yahoo_symbol=yahoo_sym)
@@ -505,7 +520,12 @@ def run_technical_agent(snapshot, sources, config=None, price_history_fn=None, *
             history = (closes, volumes, dates)
         closes, volumes, dates = history
         try:
-            technical[symbol] = analyze_technical(symbol, closes, volumes, dates)
+            technical[symbol] = analyze_technical(
+                symbol, closes, volumes, dates,
+                price_basis=price_history_status[symbol].get('price_basis'),
+                currency=(price_history_status[symbol].get('currency')
+                          or positions.get(symbol, {}).get('currency')),
+                adjusted_closes=collected.get('adjusted_closes') if isinstance(collected, dict) else None)
         except Exception as exc:
             technical[symbol] = {'status': 'missing',
                                  'reason': type(exc).__name__ + ': ' + str(exc)[:120]}

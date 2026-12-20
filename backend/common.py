@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import ssl
 import tempfile
 import shlex
 import math
+import threading
 from contextlib import contextmanager
 from functools import lru_cache
 try:
@@ -71,10 +73,89 @@ def plain(value, limit=900):
     return re.sub(r'\s+', ' ', html.unescape(re.sub('<[^>]+>', '', str(value or '')))).strip()[:limit]
 
 
-def canonical_url(value):
+def _literal_ip(hostname):
+    """Parse a literal IP host, including inet_aton-style encodings.
+
+    ``2130706433``, ``0x7f000001``, ``0177.0.0.1`` and ``127.1`` all name
+    127.0.0.1 to many resolvers, so a dotted-quad-only check would let a
+    configured URL reach loopback by spelling it differently.
+    """
+    host = hostname.rstrip('.')
+    try:
+        return ipaddress.ip_address(host.split('%')[0])
+    except ValueError:
+        pass
+    def part(text):
+        try:
+            if re.fullmatch(r'0[xX][0-9a-fA-F]+', text):
+                return int(text, 16)
+            if re.fullmatch(r'0[0-7]+', text):
+                return int(text, 8)
+            if re.fullmatch(r'[0-9]+', text):
+                return int(text, 10)
+        except ValueError:
+            return None
+        return None
+    pieces = host.split('.')
+    if not 1 <= len(pieces) <= 4:
+        return None
+    values = [part(piece) for piece in pieces]
+    if any(value is None for value in values):
+        return None
+    # inet_aton: the last part fills the remaining bytes.
+    head, last = values[:-1], values[-1]
+    if any(value > 255 for value in head) or last >= 256 ** (5 - len(values)):
+        return None
+    packed = bytes(head) + last.to_bytes(5 - len(values), 'big')
+    return ipaddress.IPv4Address(packed)
+
+
+def _blocked_host(hostname):
+    """True for non-global literal hosts and local-only names.
+
+    The test is ``not address.is_global`` rather than an enumeration of
+    private/loopback/link-local/reserved flags: the shared address
+    space 100.64.0.0/10 (CGNAT, RFC 6598) is none of those flags in
+    ``ipaddress`` yet is not a public destination, and the same holds
+    for documentation/benchmarking ranges. Multicast is excluded
+    explicitly because ``is_global`` is True for some multicast
+    addresses. Known limitation (no behaviour beyond this): DNS names
+    are not resolved here (canonicalisation stays pure and offline),
+    so a public name that resolves to a private address (DNS
+    rebinding) is not caught by this check; only literal spellings
+    are. Fetchers that need stronger guarantees must pin the resolved
+    address themselves."""
+    if not hostname:
+        return True
+    host = hostname.rstrip('.').lower()
+    if host in ('localhost',) or host.endswith(('.localhost', '.local', '.internal', '.home.arpa')):
+        return True
+    address = _literal_ip(host)
+    if address is None:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return bool(not address.is_global or address.is_multicast)
+
+
+def assert_public_http_url(value):
+    """Reject configured/source URLs that point at non-public hosts (SSRF).
+
+    Applies to URLs that come from configuration or collected content
+    (macro feeds, user-specified official documents, evidence links).
+    It is deliberately not applied to the local model endpoint
+    (127.0.0.1 Ollama), which never goes through ``public_only``.
+    """
     p = urlsplit(str(value))
     if p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password:
         raise ValueError('invalid source URL')
+    if _blocked_host(p.hostname):
+        raise ValueError('source URL host is not public')
+    return p
+
+
+def canonical_url(value):
+    p = assert_public_http_url(value)
     query = [(k, v) for k, v in parse_qsl(p.query) if not k.startswith('utm_') and k not in ('guccounter', 'guce_referrer')]
     return urlunsplit((p.scheme, p.netloc, p.path, urlencode(query), ''))
 
@@ -90,10 +171,11 @@ def evidence(provider, title, url, content, observed_at=None, kind='news', *, st
 
 
 class NetworkError(RuntimeError):
-    def __init__(self, status=0, *, detail=None, category=None):
+    def __init__(self, status=0, *, detail=None, category=None, retry_after=None):
         self.status = status
         self.detail=detail
         self.category=category
+        self.retry_after=retry_after
         super().__init__(f'network request failed (status={status})')
 
 
@@ -111,55 +193,253 @@ def verified_ssl_context():
     return context
 
 
+def _open_url(req, timeout):
+    """Single transport seam: no redirects, verified TLS, bounded by caller.
+
+    Every collector (Yahoo/RSS/FRED, SEC/DART, Naver/Nasdaq) and the
+    credentialled clients share this opener through ``request`` below, so
+    redirect and size policy cannot drift between modules. Tests patch
+    this function with synthetic responses; no test needs the network.
+    """
+    opener = build_opener(NoRedirect(), HTTPSHandler(context=verified_ssl_context()))
+    return opener.open(req, timeout=timeout)
+
+
+# --- Process-wide provider rate limit + circuit breaker -------------------
+# One gate for the whole process: parallel collectors must not each apply
+# their own spacing and collectively burst a provider. Intervals are
+# minimum seconds between request *starts* per provider. SEC/DART keep
+# the spacing official_sources used before (fair-access); the others are
+# conservative defaults for public endpoints without a published quota.
+_PROVIDER_INTERVALS = {
+    'yahoo': 0.35, 'naver': 0.35, 'nasdaq': 0.5, 'sec': 0.4,
+    'dart': 0.6, 'fred': 0.35, 'toss': 0.4,
+}
+_DEFAULT_PROVIDER_INTERVAL = 0.25
+# After a 429 the provider rests: new requests fail fast (callers fall
+# back to another provider) instead of queueing behind a long cooldown.
+# An explicit provider Retry-After is honoured in full (no upper cap
+# truncating it): resting longer only fails fast to a fallback, while
+# retrying before the provider-specified time can extend a SEC/DART
+# block. The gate is process-wide only — separate processes (the Yahoo
+# worker subprocess, a second server) each keep their own gate and are
+# not coordinated with each other.
+_CIRCUIT_DEFAULT_SECONDS = 60.0
+_CIRCUIT_WAIT_SECONDS = 2.0
+
+
+def provider_for_url(url):
+    """Rate-limit bucket for a known data provider, else None.
+
+    Unknown hosts are not gated here: model APIs and the Sites gateway
+    have their own retry/budget handling, and resting them after one
+    429 would fail a whole report. ``request(public_only=True)`` (feeds,
+    official documents) still buckets by host, since those are the
+    configured-URL fetches the gate exists for.
+    """
+    host = (urlsplit(str(url)).hostname or '').lower().rstrip('.')
+    if not host or _blocked_host(host):
+        return None
+    for suffix, provider in (
+            ('finance.yahoo.com', 'yahoo'), ('stock.naver.com', 'naver'),
+            ('nasdaq.com', 'nasdaq'), ('sec.gov', 'sec'),
+            ('fss.or.kr', 'dart'), ('stlouisfed.org', 'fred'),
+            ('tossinvest.com', 'toss')):
+        if host == suffix or host.endswith('.' + suffix):
+            return provider
+    return None
+
+
+class ProviderGate:
+    """Minimum-interval spacing plus a 429 circuit breaker, per provider."""
+
+    def __init__(self, intervals=None):
+        self._intervals = dict(_PROVIDER_INTERVALS if intervals is None else intervals)
+        self._lock = threading.Lock()
+        self._last_start = {}
+        self._cooldown_until = {}
+
+    def interval(self, provider):
+        return self._intervals.get(provider, _DEFAULT_PROVIDER_INTERVAL)
+
+    def cooldown_remaining(self, provider, *, clock=time.monotonic):
+        with self._lock:
+            return max(0.0, self._cooldown_until.get(provider, 0.0) - clock())
+
+    def note_rate_limited(self, provider, retry_after=None, *, clock=time.monotonic):
+        if provider is None:
+            return
+        wait = _CIRCUIT_DEFAULT_SECONDS if retry_after is None else float(retry_after)
+        wait = max(wait, 1.0)
+        with self._lock:
+            self._cooldown_until[provider] = max(
+                self._cooldown_until.get(provider, 0.0), clock() + wait)
+
+    def note_success(self, provider):
+        if provider is None:
+            return
+        with self._lock:
+            self._cooldown_until.pop(provider, None)
+
+    def acquire(self, provider, *, sleep=time.sleep, clock=time.monotonic, is_retry=False):
+        """Reserve the next start slot, sleeping outside the lock.
+
+        A fresh request during a 429 cooldown fails fast with
+        ``NetworkError(429, category='circuit_open')`` so the caller can
+        use a fallback provider at once. A retry of the request that was
+        rate-limited already waited its backoff, so it only re-applies
+        the minimum interval instead of tripping its own circuit.
+        """
+        if provider is None:
+            return
+        with self._lock:
+            moment = clock()
+            remaining = self._cooldown_until.get(provider, 0.0) - moment
+            if remaining > _CIRCUIT_WAIT_SECONDS and not is_retry:
+                raise NetworkError(429, category='circuit_open', retry_after=remaining)
+            start = max(moment, self._last_start.get(provider, 0.0) + self.interval(provider))
+            if remaining > 0 and not is_retry:
+                start = max(start, self._cooldown_until[provider])
+            self._last_start[provider] = start
+            wait = start - moment
+        if wait > 0:
+            sleep(wait)
+
+
+provider_gate = ProviderGate()
+
+
+def reset_provider_gate():
+    """Clear spacing/cooldown state (tests; a fresh process starts clear)."""
+    with provider_gate._lock:
+        provider_gate._last_start.clear()
+        provider_gate._cooldown_until.clear()
+
+
+def _retry_after_seconds(headers):
+    """Retry-After as seconds (delta or HTTP-date), or None when unusable."""
+    try:
+        raw = headers.get('Retry-After') if headers is not None else None
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+        return value if value >= 0 else None
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(str(raw))
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, attempts=3,
-            max_bytes=8_000_000, capture_error=False):
+            max_bytes=8_000_000, capture_error=False, public_only=False,
+            sleep=None, max_retry_delay=30.0):
+    """Unified bounded transport for every outbound HTTP call.
+
+    Policy, identical for collectors, official sources and credentialled
+    clients: redirects are never followed (a 3xx is an error, so a
+    configured URL cannot bounce the fetcher to a private host or leak
+    credentials to another origin), responses are capped at
+    ``max_bytes``, 429/5xx and connection failures retry with backoff
+    honouring Retry-After — never before the provider-specified time:
+    a Retry-After longer than ``max_retry_delay`` (the longest wait
+    this call may sleep) abandons the retry instead of truncating the
+    wait, and the provider gate rests the provider for the full
+    Retry-After so callers fall back to another source or partial
+    collection. The process-wide provider gate spaces
+    request starts and rests a provider after a 429. ``public_only``
+    additionally rejects non-public literal hosts before any socket is
+    opened; it is for configured/collected URLs, not the local model
+    endpoint. Failure causes stay distinguishable on the raised
+    ``NetworkError``: ``status`` for HTTP (429 vs 400 vs 3xx redirect),
+    ``category`` in {timeout, connection, proxy tunnel, circuit_open}.
+    """
+    if public_only:
+        assert_public_http_url(url)
     headers = {'User-Agent': 'PersonalStockResearch/0.1', **(headers or {})}
     data = None
     if body is not None:
         data = (urlencode(body) if form else json.dumps(body, ensure_ascii=False)).encode()
         headers['Content-Type'] = 'application/x-www-form-urlencoded' if form else 'application/json'
-    
-    # Never follow redirects carrying account or model credentials.
-    opener = build_opener(NoRedirect(), HTTPSHandler(context=verified_ssl_context()))
-
     if not isinstance(attempts, int) or not 1 <= attempts <= 3:
         raise ValueError('attempts must be between 1 and 3')
+    sleep_fn = sleep or time.sleep
+    provider = provider_for_url(url)
+    if provider is None and public_only:
+        provider = (urlsplit(str(url)).hostname or '').lower().rstrip('.') or None
     for attempt in range(attempts):
         try:
+            provider_gate.acquire(provider, sleep=sleep_fn, is_retry=attempt > 0)
             req = Request(url, data=data, headers=headers)
-            with opener.open(req, timeout=timeout) as r:
+            with _open_url(req, timeout=timeout) as r:
                 text = r.read(max_bytes + 1)
                 if len(text) > max_bytes:
                     raise ValueError('response too large')
-                return text if raw else json.loads(text)
+                result = text if raw else json.loads(text)
+            provider_gate.note_success(provider)
+            return result
         except HTTPError as exc:
+            retry_after = _retry_after_seconds(exc.headers)
+            if exc.code == 429:
+                provider_gate.note_rate_limited(provider, retry_after)
             if exc.code in (429, 500, 502, 503, 504) and attempt < attempts - 1:
+                if retry_after is not None and retry_after > max_retry_delay:
+                    # Never retry before the provider-specified time:
+                    # truncating the wait to max_retry_delay would
+                    # re-hit a rate-limited provider early (and can
+                    # extend a SEC/DART block). Give up this call,
+                    # rest the provider for the full Retry-After, and
+                    # let the caller use a fallback source / partial.
+                    provider_gate.note_rate_limited(provider, retry_after)
+                else:
+                    delay = (max(1.0, retry_after)
+                             if retry_after is not None else float(2 ** attempt))
+                    sleep_fn(delay)
+                    continue
+            detail=None
+            if capture_error:
                 try:
-                    retry_header = exc.headers.get('Retry-After')
-                    delay = max(1.0, min(30.0, float(retry_header))) if retry_header is not None else float(2 ** attempt)
-                except (ValueError, TypeError):
-                    delay = float(2 ** attempt)
-                time.sleep(delay)
-            else:
-                detail=None
-                if capture_error:
-                    try:
-                        problem=json.loads(exc.read(4096))
-                        if isinstance(problem,dict):
-                            error = problem.get('error')
-                            if isinstance(error,str):
-                                detail = error[:2000]
-                            elif isinstance(error,dict):
-                                fields = [error.get(k) for k in ('code','param')]
-                                detail = ' / '.join(v for v in fields if isinstance(v,str) and
-                                                    re.fullmatch(r'[A-Za-z0-9_.\[\]-]{1,100}',v)) or None
-                    except (OSError,ValueError,TypeError):pass
-                raise NetworkError(exc.code,detail=detail) from None
+                    problem=json.loads(exc.read(4096))
+                    if isinstance(problem,dict):
+                        error = problem.get('error')
+                        if isinstance(error,str):
+                            detail = error[:2000]
+                        elif isinstance(error,dict):
+                            fields = [error.get(k) for k in ('code','param')]
+                            detail = ' / '.join(v for v in fields if isinstance(v,str) and
+                                                re.fullmatch(r'[A-Za-z0-9_.\[\]-]{1,100}',v)) or None
+                except (OSError,ValueError,TypeError):pass
+            category = 'redirect' if 300 <= exc.code < 400 else None
+            raise NetworkError(exc.code, detail=detail, category=category,
+                               retry_after=retry_after) from None
+        except NetworkError:
+            raise  # circuit_open from the gate: fail fast, do not retry here
         except (URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, 'reason', exc)
+            proxy = re.fullmatch(r'Tunnel connection failed: (\d{3})(?: [^\n]*)?',
+                                 str(reason)) if isinstance(exc, URLError) else None
+            if proxy:
+                status = int(proxy[1])
+                if status == 429:
+                    provider_gate.note_rate_limited(provider)
+                if status < 500 or attempt == attempts - 1:
+                    raise NetworkError(status, category='proxy tunnel') from None
+                sleep_fn(float(2 ** attempt))
+                continue
             if attempt == attempts - 1:
-                reason=getattr(exc,'reason',exc)
-                raise NetworkError(0,category='timeout' if isinstance(reason,TimeoutError) else 'connection') from None
-            time.sleep(2 ** attempt)
+                category = 'timeout' if isinstance(reason, TimeoutError) else 'connection'
+                raise NetworkError(0, category=category) from None
+            sleep_fn(float(2 ** attempt))
 
 
 def write_private(path, value):

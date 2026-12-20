@@ -30,8 +30,10 @@ try {
    warnings: Array.from({length: 310}, (_, index) => `경고 ${index}`),
    technical_analysis: {
      RKLB: {status:"insufficient_data",reason:"관측 부족",data_points:12},
-     VOO: {status:"ok",data_points:220,as_of:"2026-11-16",indicators:{rsi_14:52}},
+     VOO: {status:"ok",data_points:220,as_of:"2026-11-16",price_basis:"원시 종가(배당·분할 미조정)",currency:"USD",
+           indicators:{rsi_14:52,support_resistance:{support:90,resistance:110,window_sessions:60,basis:"종가 극값"}}},
    },
+   price_history_status: {VOO:{status:"ok",symbol:"VOO",currency:"USD",price_basis:"원시 종가(배당·분할 미조정)"}},
    diagnostics: {missing_items:[{section:"technical_analysis",symbol:"RKLB",reason:"관측 부족"}]},
  });
  assert.deepEqual(technical.technical_analysis.map(row=>[row.symbol,row.status]),[
@@ -40,6 +42,10 @@ try {
  assert.deepEqual(technical.diagnostics.missing_items, ["RKLB: 관측 부족"]);
  assert.equal(technical.warnings.length, 300);
  assert.equal(technical.technical_analysis[1].as_of, "2026-11-16");
+ assert.equal(technical.technical_analysis[1].price_basis, "원시 종가(배당·분할 미조정)");
+ assert.equal(technical.technical_analysis[1].currency, "USD");
+ assert.equal(technical.technical_analysis[1].indicators.support_resistance.window_sessions, 60);
+ assert.equal(technical.price_history_status[0].price_basis, "원시 종가(배당·분할 미조정)");
  assert.deepEqual(agentRoles, ["portfolio", "macro", "synthesis", "technical_analysis"]);
  assert.equal(sectionDiagnostics(technical).find(item=>item.key==="technical_analysis").status, "partial");
  const completedStage = {

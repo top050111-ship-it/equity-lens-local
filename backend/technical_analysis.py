@@ -17,6 +17,17 @@ Thresholds (all explicit, all in the code below):
   (observation), <= 0.5 is subdued volume (observation).
 - Support/resistance: lowest/highest close over the last 60 sessions
   (fewer when less history is supplied); within 1% of a level is "near".
+  Wording always states the actual window length and that the levels
+  are closing-price extremes, not intraday highs/lows.
+
+Price basis: indicators are computed from the closes as supplied and
+the basis/currency are recorded on the output. Raw closes keep
+ex-dividend/split drops as apparent price moves; when adjusted closes
+are also supplied and the raw-vs-adjusted daily return gap exceeds
+``ADJUSTMENT_GAP_WARNING`` on any session, a warning names the largest
+gap instead of silently presenting distorted momentum. Switching the
+indicator basis to adjusted closes wholesale is a separate decision
+(adjustment conventions differ per provider), so it is not done here.
 """
 from __future__ import annotations
 
@@ -41,6 +52,9 @@ VOLUME_SUBDUED_RATIO = 0.5
 BANDWIDTH_NARROW_RATIO = 0.8
 LEVEL_PROXIMITY = 0.01
 SUPPORT_RESISTANCE_LOOKBACK = 60
+# Raw-vs-adjusted daily return gap (fraction) above which dividend/
+# split distortion is warned about: 1 percentage point in one session.
+ADJUSTMENT_GAP_WARNING = 0.01
 MIN_CLOSES = RSI_PERIOD + 1  # 15 closes: the shortest series that yields an RSI.
 
 DISCLAIMER = "observed signals only, not a buy/sell recommendation"
@@ -161,6 +175,21 @@ def _validate(closes, volumes, dates):
     return None
 
 
+def _adjustment_gap(closes, adjusted_closes):
+    """Largest |raw return - adjusted return| over aligned sessions."""
+    if not isinstance(adjusted_closes, list) or len(adjusted_closes) != len(closes):
+        return None
+    gap = None
+    for i in range(1, len(closes)):
+        raw_prev, adj_prev, adj = closes[i - 1], adjusted_closes[i - 1], adjusted_closes[i]
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                   and math.isfinite(v) and v > 0 for v in (raw_prev, adj_prev, adj)):
+            continue
+        diff = abs((closes[i] / raw_prev - 1) - (adj / adj_prev - 1))
+        gap = diff if gap is None else max(gap, diff)
+    return gap
+
+
 def _empty_indicators():
     return {
         "rsi_14": None,
@@ -169,12 +198,15 @@ def _empty_indicators():
         "bollinger": {"upper": None, "middle": None, "lower": None, "bandwidth": None},
         "volume": {"avg_volume_20": None, "volume_ratio": None},
         "trend": {"ma_alignment": None, "price_vs_ma200": None, "trend_label": "unknown"},
-        "support_resistance": {"support": None, "resistance": None},
+        "support_resistance": {"support": None, "resistance": None,
+                               "window_sessions": 0, "basis": "종가 극값"},
     }
 
 
 def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | None = None,
-                      dates: list[str] | None = None, *, last_bar_partial: bool = False) -> dict:
+                      dates: list[str] | None = None, *, last_bar_partial: bool = False,
+                      price_basis: str | None = None, currency: str | None = None,
+                      adjusted_closes: list[float] | None = None) -> dict:
     """Compute technical indicators from price history.
 
     Returns {"symbol", "indicators", "signals", "as_of", "data_points",
@@ -195,6 +227,9 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
         "as_of": dates[-1] if dates else None,
         "data_points": len(closes) if isinstance(closes, list) else 0,
         "disclaimer": DISCLAIMER,
+        # Recorded, never assumed: which closes these indicators used.
+        "price_basis": price_basis or "종가(조정 여부 미확인)",
+        "currency": currency,
     }
     if reason is not None:
         return {**base, "status": "insufficient_data", "reason": reason,
@@ -208,6 +243,12 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
     ma20, ma50, ma200 = (_sma(closes, p) for p in (MA_SHORT, MA_MID, MA_LONG))
     upper, middle, lower, bandwidth, pct_b, prev_bandwidth = _bollinger(closes)
     support, resistance = _support_resistance(closes)
+    level_window = min(len(closes), SUPPORT_RESISTANCE_LOOKBACK)
+    gap = _adjustment_gap(closes, adjusted_closes)
+    if gap is not None and gap > ADJUSTMENT_GAP_WARNING:
+        warnings.append(
+            f"원시 종가와 배당·분할 조정 종가의 일간 수익률 차이가 최대 {gap * 100:.2f}%포인트로, "
+            "배당락·분할에 의한 왜곡이 지표에 포함될 수 있습니다. 지표는 기록된 가격 기준의 종가로 계산했습니다.")
 
     if last_bar_partial:
         warnings.append("마지막 봉이 장중 미완성 부분봉이라 종가가 아니며, "
@@ -254,7 +295,8 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
         "volume": {"avg_volume_20": _round(avg_volume), "volume_ratio": _round(volume_ratio)},
         "trend": {"ma_alignment": alignment, "price_vs_ma200": price_vs_ma200,
                   "trend_label": trend_label},
-        "support_resistance": {"support": _round(support), "resistance": _round(resistance)},
+        "support_resistance": {"support": _round(support), "resistance": _round(resistance),
+                               "window_sessions": level_window, "basis": "종가 극값"},
     }
 
     signals = []
@@ -309,11 +351,13 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
             "medium", "20/50/200일")
     if support is not None and resistance is not None:
         if abs(last - support) / support <= LEVEL_PROXIMITY:
-            add("support_resistance", "종가가 최근 60거래일 지지선에 근접함(관측)",
-                "종가와 지지선 차이 <= 1%", "low", "60일")
+            add("support_resistance",
+                f"종가가 최근 {level_window}거래일 종가 최저(지지선)에 근접함(관측)",
+                "종가와 지지선(종가 극값) 차이 <= 1%", "low", f"{level_window}일")
         if abs(last - resistance) / resistance <= LEVEL_PROXIMITY:
-            add("support_resistance", "종가가 최근 60거래일 저항선에 근접함(관측)",
-                "종가와 저항선 차이 <= 1%", "low", "60일")
+            add("support_resistance",
+                f"종가가 최근 {level_window}거래일 종가 최고(저항선)에 근접함(관측)",
+                "종가와 저항선(종가 극값) 차이 <= 1%", "low", f"{level_window}일")
 
     return {**base, "status": "ok", "indicators": indicators,
             "signals": signals, "warnings": warnings}

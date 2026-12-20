@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
-from common import NetworkError, evidence
+from common import NetworkError, evidence, reset_provider_gate
 from diagnostics import summarize_report
 from evidence_grounding import causal_scope_issues, citation_issues, interpretation_issues
 from price_history import get_price_history
@@ -16,6 +16,11 @@ from technical_analysis import analyze_technical
 
 
 class ReportUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        # The provider gate is process-wide; a synthetic 429 in one test
+        # must not rest Yahoo for the next.
+        reset_provider_gate()
+        self.addCleanup(reset_provider_gate)
     def test_financial_periods_can_be_compared_but_amounts_must_stay_with_their_period(self):
         sources = [
             evidence('SEC', basis, 'https://example.com/filing', {
@@ -61,8 +66,8 @@ class ReportUpgradeTests(unittest.TestCase):
         }]}}
         fetch = Mock(return_value=chart)
         with TemporaryDirectory() as path:
-            result = get_price_history('RKLB', cache_dir=path, fetch=fetch)
-            cached = get_price_history('RKLB', cache_dir=path, fetch=fetch)
+            result = get_price_history('RKLB', cache_dir=path, fetch=fetch, now=epoch(6, 22))
+            cached = get_price_history('RKLB', cache_dir=path, fetch=fetch, now=epoch(6, 22))
         self.assertEqual(result['dates'], ['2025-01-02', '2025-01-03'])
         self.assertEqual(result['closes'], [100, 105])
         self.assertIsNone(result['volumes'])
@@ -71,7 +76,7 @@ class ReportUpgradeTests(unittest.TestCase):
         fetch.assert_called_once()
 
     def test_proxy_denial_is_reported_without_repeating_the_request(self):
-        with TemporaryDirectory() as path, patch('collectors.urlopen') as urlopen:
+        with TemporaryDirectory() as path, patch('common._open_url') as urlopen:
             urlopen.side_effect = URLError(OSError('Tunnel connection failed: 403 Forbidden'))
             result = get_price_history('KRW=X', cache_dir=path, sleep=Mock())
         self.assertEqual(result['status'], 'missing')
@@ -85,7 +90,7 @@ class ReportUpgradeTests(unittest.TestCase):
                  f'<item data="{day:%Y%m%d}|70000|72000|69000|71000|34567"/>'
                  '</chartdata></protocol>').encode('cp949')
         with TemporaryDirectory() as path, \
-             patch('collectors.urlopen', side_effect=HTTPError('https://example.com', 429, '', {}, None)) as yahoo, \
+             patch('common._open_url', side_effect=HTTPError('https://example.com', 429, '', {}, None)) as yahoo, \
              patch('price_history_sources.request', return_value=naver) as other:
             result = get_price_history('005930', yahoo_symbol='005930.KS', cache_dir=path)
             cached = get_price_history('005930', yahoo_symbol='005930.KS', cache_dir=path)
@@ -107,7 +112,7 @@ class ReportUpgradeTests(unittest.TestCase):
             {'date': previous.strftime('%m/%d/%Y'), 'close': '$28.20', 'volume': '1,100'},
         ]}}}
         with TemporaryDirectory() as path, \
-             patch('collectors.urlopen', side_effect=HTTPError('https://example.com', 429, '', {}, None)), \
+             patch('common._open_url', side_effect=HTTPError('https://example.com', 429, '', {}, None)), \
              patch('price_history_sources.request', side_effect=[NetworkError(403), nasdaq]) as other:
             result = get_price_history('SCHD', cache_dir=path, asset_type='fund')
         self.assertEqual(result['source'], 'Nasdaq')
@@ -135,8 +140,9 @@ class ReportUpgradeTests(unittest.TestCase):
             ('URA', 'AMEX', ['URA']),
             ('BRK.B', 'NYSE', ['BRKb']),
         ]:
+            reset_provider_gate()
             with self.subTest(symbol=symbol), TemporaryDirectory() as path, \
-                 patch('collectors.urlopen', side_effect=HTTPError('https://example.com', 429, '', {}, None)) as yahoo, \
+                 patch('common._open_url', side_effect=HTTPError('https://example.com', 429, '', {}, None)) as yahoo, \
                  patch('price_history_sources.request', side_effect=[[]] * (len(codes) - 1) + [naver]) as other:
                 result = get_price_history(symbol, yahoo_symbol=symbol.replace('.', '-'), cache_dir=path, market=market)
                 cached = get_price_history(symbol, yahoo_symbol=symbol.replace('.', '-'), cache_dir=path, market=market)
@@ -174,7 +180,7 @@ class ReportUpgradeTests(unittest.TestCase):
 
     def test_price_history_failure_names_the_alternate_source(self):
         with TemporaryDirectory() as path, \
-             patch('collectors.urlopen', side_effect=HTTPError('https://example.com', 429, '', {}, None)), \
+             patch('common._open_url', side_effect=HTTPError('https://example.com', 429, '', {}, None)), \
              patch('price_history_sources.request', side_effect=NetworkError(403)):
             result = get_price_history('RKLB', cache_dir=path, import_dir=path)
         self.assertEqual(result['status'], 'missing')

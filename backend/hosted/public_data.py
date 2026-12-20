@@ -3,7 +3,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import insert, select, text, update
 
-from common import request
+from common import NetworkError, request
 from .settings import email_address
 from .store import PUBLIC_RATE, Store
 
@@ -41,5 +41,12 @@ class SecPublicTransport:
             else:
                 db.execute(update(PUBLIC_RATE).where(PUBLIC_RATE.c.provider == "SEC")
                            .values(next_ms=current_ms + SEC_MINIMUM_GAP_MS))
-        return self.transport(url, headers={"User-Agent": self.service_agent, "Accept-Encoding": "identity"},
-                              attempts=1, timeout=8, raw=raw, max_bytes=2_000_000)
+        try:
+            return self.transport(url, headers={"User-Agent": self.service_agent, "Accept-Encoding": "identity"},
+                                  attempts=1, timeout=8, raw=raw, max_bytes=2_000_000)
+        except NetworkError as exc:
+            # The process-wide provider gate rests SEC after a 429; surface
+            # that as the same rate-limit outcome as the DB-backed clock.
+            if exc.status == 429 or exc.category == "circuit_open":
+                raise FeedUnavailable("sec_rate_limit") from None
+            raise
