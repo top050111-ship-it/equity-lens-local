@@ -1274,7 +1274,7 @@ class Store:
     def set_byok_key(self, connection, owner_id, provider, api_key):
         if not self.keyring.enabled:
             raise Rejected(503, "data_unavailable")
-        from hashlib import sha256 as _sha256
+        from hashlib import pbkdf2_hmac as _pbkdf2
         existing = self.byok_status(connection, owner_id)
         values = {
             "provider": provider,
@@ -1286,8 +1286,11 @@ class Store:
             # leaked row could be rainbow-checked against alone.
             # (Rows written before this keep their old fingerprint
             # until the key is re-registered.)
-            "fingerprint": _sha256(
-                f"{owner_id}:{api_key}".encode()).hexdigest()[:8],
+            # PBKDF2, not a bare fast hash: a leaked fingerprint
+            # row must not be cheap to dictionary-check.
+            "fingerprint": _pbkdf2(
+                "sha256", api_key.encode(),
+                f"byok:{owner_id}".encode(), 100_000).hex()[:8],
             "updated_at": epoch(),
         }
         if existing is None:
@@ -1349,7 +1352,7 @@ class Store:
         if not self.keyring.enabled:
             # Same policy as model BYOK: no encryption, no storage.
             raise Rejected(503, "data_unavailable")
-        from hashlib import sha256 as _sha256
+        from hashlib import pbkdf2_hmac as _pbkdf2
         existing = self.data_key_statuses(
             connection, owner_id)[provider]
         values = {
@@ -1359,9 +1362,10 @@ class Store:
             # same key registered by two accounts (or for both
             # providers) shows different fingerprints, and the
             # stored value is not a bare hash of the key.
-            "fingerprint": _sha256(
-                f"{owner_id}:{provider}:{api_key}".encode()
-            ).hexdigest()[:8],
+            "fingerprint": _pbkdf2(
+                "sha256", api_key.encode(),
+                f"data_key:{owner_id}:{provider}".encode(),
+                100_000).hex()[:8],
             "updated_at": epoch(),
         }
         if existing is None:

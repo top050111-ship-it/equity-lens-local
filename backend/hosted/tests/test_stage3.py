@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import urlsplit
 from uuid import uuid4
 import unittest
 from zipfile import ZipFile
@@ -445,9 +446,11 @@ class PriceTests(Stage3Case):
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
             calls.append(url)
-            if "yahoo.com" in url:
+            if urlsplit(url).hostname == "query1.finance.yahoo.com":
                 raise NetworkError(403)
-            if "naver.com" in url:
+            if urlsplit(url).hostname in (
+                    "fchart.stock.naver.com",
+                    "api.stock.naver.com"):
                 rows = []
                 day = last_completed_session("America/New_York")
                 while len(rows) < 80:
@@ -497,7 +500,7 @@ class PriceTests(Stage3Case):
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
             calls.append(url)
-            if "yahoo.com" in url:
+            if urlsplit(url).hostname == "query1.finance.yahoo.com":
                 raise NetworkError(403)
             rows = []
             day = last_completed_session("America/New_York")
@@ -840,7 +843,7 @@ class DeepIntegrationTests(Stage3Case):
 
         def transport(url, headers=None, attempts=1, timeout=20,
                       raw=False, max_bytes=0):
-            if "yahoo.com" in url:
+            if urlsplit(url).hostname == "query1.finance.yahoo.com":
                 calls.append(url)
                 return yahoo_payload()
             return sec(url, headers=headers, attempts=attempts,
@@ -1153,7 +1156,10 @@ class Stage3FixTests(Stage3Case):
                     "CORPCODE.xml",
                     "<result><list><corp_code>00000001</corp_code>"
                     "<stock_code>005930</stock_code></list></result>")
-            if "yahoo.com" in url or "naver.com" in url:
+            if urlsplit(url).hostname in (
+                    "query1.finance.yahoo.com",
+                    "fchart.stock.naver.com",
+                    "api.stock.naver.com"):
                 raise NetworkError(403)
             raise NetworkError(0, category="timeout")
 
