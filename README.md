@@ -47,7 +47,7 @@ v2.0에서는 기술적 분석 에이전트를 추가하고, 로컬·클라우�
 - **로컬·클라우드 분석 환경:** Ollama 기반 로컬 추론을 유지하면서 Codex CLI 및 OpenAI Responses API를 통한 외부 모델 분석을 지원합니다. 클라우드 추론은 로컬 하드웨어의 모델 실행 부담을 낮추고 더 높은 성능의 모델과 확장된 문맥을 활용할 수 있는 기반을 제공합니다.
 - **근거 전달 개선:** 첫 종합 분석에서 기업 분석의 채택 논점에 포함되지 않았던 종목별 공식 공시도 금리 관측과 함께 검토할 수 있도록 개선했습니다.
 - **부분 완료 대응:** URA와 삼성전자에서 발생한 사례를 재현해 수정 경로를 확인했으며, 인용과 의미 검사를 통과한 논점을 반영합니다. Codex 사용량 제한이 발생하면 남은 호출을 보류하며, 저장 보고서에서 미완료 기업과 거시 연결을 선택해 다시 검토할 수 있습니다.
-- **검증 범위 확대:** 이번 작업 기록 기준 백엔드 테스트 **347개**, 프런트엔드 검사 **13개**를 통과했습니다.
+- **검증 범위 확대:** 2026년 12월 20일 재검증 기준 백엔드 테스트 **376개**, 프런트엔드 데이터 계약 검사 **18개**, 호스팅·Sites 계약 테스트 **5개**를 통과했고, `doctor.py` 진단과 프런트엔드 타입 검사·로컬/공개 빌드도 통과했습니다.
 
 자동 테스트는 실제 모델의 분석 정확성이나 모든 외부 서비스에서의 성공을 보증하지 않습니다. 실제 모델을 사용한 새 보고서의 품질과 실행 안정성은 후속 검증 대상으로 관리합니다.
 
@@ -213,6 +213,8 @@ flowchart TD
 python3 -m venv .venv
 source .venv/bin/activate
 python3 -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+# 오프라인 회귀 검사를 재현할 때는 검증에 사용한 직접 의존성 조합을 함께 고정합니다.
+python3 -m pip install -r backend/requirements-tested.txt
 ```
 
 `.env`가 없는 새 설치에서만 예제 파일을 복사합니다. 기존 인증정보 파일을 덮어쓰지 마세요.
@@ -275,6 +277,7 @@ cd frontend
 npx --yes pnpm@11.25.0 install --frozen-lockfile
 npm run typecheck
 npm run test:contracts
+node --experimental-transform-types --test tests/hosted-contracts.mjs ../deployment/sites/tests.mjs
 npm run build
 cd ..
 ```
