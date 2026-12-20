@@ -1,0 +1,4 @@
+dist/
+.openai/hosting.json
+.local/
+.browser-test-*/
