@@ -7,7 +7,8 @@ import subprocess
 import sys
 import time
 
-from .analysis import execute
+from .analysis import SyntheticProvider, execute
+from .provider import OpenAIProvider
 from .jobs import Queue
 from .settings import Settings
 from .store import Store
@@ -41,6 +42,11 @@ def main():
     elif args.command == "execute":
         if config.provider == "mock":
             execute(queue, args.job, args.lease)
+        elif config.provider == "openai" and config.provider_configured:
+            # Summary-only adapter; deep jobs never reach it (the
+            # queue refuses to dispatch them to a real provider).
+            execute(queue, args.job, args.lease,
+                    provider_factory=lambda mode: OpenAIProvider(config))
     else:
         last_cleanup = 0
         while True:

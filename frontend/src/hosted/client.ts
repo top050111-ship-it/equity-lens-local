@@ -13,7 +13,12 @@ const errors: Record<string, string> = {
   quota_exhausted: "사용 가능 횟수 또는 예산에 도달했습니다.",
   queue_full: "대기 중인 작업이 많습니다. 잠시 후 다시 요청해 주세요.",
   intent_conflict: "분석 요청이 이미 등록되어 있습니다.",
-  billing_unknown: "청구 내역이 확인될 때까지 이 분석을 다시 실행할 수 없습니다.",
+  billing_unknown: "청구 내역이 확인될 때까지 새 AI 분석을 실행할 수 없습니다. 운영자 정산 후 다시 시도해 주세요.",
+  input_limit: "입력 길이가 정책 상한을 초과해 분석을 시작하지 않았습니다.",
+  tokenizer_unavailable: "입력 길이를 확인할 수 없어 분석을 시작하지 않았습니다.",
+  summary_only_provider: "현재 제공자는 소형 모델 요약만 지원해 이 분석을 실행할 수 없습니다.",
+  output_limit: "출력 길이가 정책 상한을 초과해 분석을 시작하지 않았습니다.",
+  summary_incomplete: "요약 지표 일부가 누락되어 결과를 저장하지 않았습니다.",
   service_unavailable: "서비스 연결을 확인하고 다시 시도해 주세요.",
   report_limit: "보고서는 최대 100개 저장할 수 있습니다.",
   deadline: "작업 시간 한도에 도달했습니다.",
@@ -35,7 +40,22 @@ export class ApiError extends Error {
   }
 }
 export const describe = (error: unknown) => error instanceof Error ? error.message : "요청을 완료할 수 없습니다.";
-export const reasonLabel = (reason: string) => errors[reason] ?? reason;
+const metricLabels: Record<string, string> = {
+  position_count: "보유 종목 수",
+  top_weight_pct: "최대 비중",
+  top_three_weight_pct: "상위 3종목 합산 비중",
+};
+// Job reasons may carry a detail suffix ("summary_incomplete:<metrics>");
+// show the base label plus the named missing metrics, never raw codes.
+export const reasonLabel = (reason: string) => {
+  const [base, detail] = reason.split(":", 2);
+  const label = errors[base] ?? reason;
+  if (base === "summary_incomplete" && detail) {
+    const missing = detail.split(",").map(name => metricLabels[name] ?? name);
+    return `${label} 누락: ${missing.join(", ")}`;
+  }
+  return label;
+};
 export const apiUrl = (route: string) => "/api/hosted" + route;
 
 // Minimal response validation: the hosted API is same-origin, but a
@@ -83,7 +103,10 @@ export const validAdminState = (value: unknown) => isRecord(value) &&
   Array.isArray(value.invites) && Array.isArray(value.recent_members) &&
   isRecord(value.global_caps) && isRecord(value.global_caps.day) &&
   isRecord(value.global_caps.month) &&
-  Array.isArray(value.usage) && isRecord(value.queue) && Array.isArray(value.audit);
+  Array.isArray(value.usage) && isRecord(value.queue) && Array.isArray(value.audit) &&
+  isString(value.provider) && typeof value.provider_configured === "boolean" &&
+  (value.provider_model === null || isString(value.provider_model)) &&
+  typeof value.ai_enabled === "boolean";
 export type Terms = {version: string; draft: boolean; notice: string;
   backup_retention_days: number; disclaimer: string;
   sections: {title: string; body: string}[]};

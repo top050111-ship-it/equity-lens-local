@@ -2,7 +2,8 @@
 
 ## 현재 기준선 · 2026년 12월 20일 KST 실측
 
-아래 수치는 2026-12-20 심층 분석 후속 수정(PR 1~5 묶음)과 초대 단계 1·1.5를 적용한
+아래 수치는 2026-12-20 심층 분석 후속 수정(PR 1~5 묶음)과 초대 단계 1·1.5·2
+(단계 2 실모델 요약 어댑터는 합성 전송으로만 검증)를 적용한
 작업 트리에서 합성 데이터만으로 실측한 현재 기준선입니다. 이 문서의
 그 아래 기록(v2.0 이하)은 당시 수치의 역사 기록이며 현재 개수가
 아닙니다.
@@ -10,7 +11,7 @@
 | 검증 | 결과 |
 |---|---|
 | 백엔드 회귀 검사 | 490개 통과 (`cd backend && python -m unittest discover -s tests`) |
-| 호스팅 백엔드 검사 | 40개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
+| 호스팅 백엔드 검사 | 54개 통과 (`python -m unittest discover -s hosted/tests -t .`, 합성 SQLite) |
 | 프런트엔드 계약 검사 | 28개 단언 통과 (`node frontend/tests/contracts.mjs`) |
 | 호스팅·Sites 계약 검사 | 19개 통과 (`node --experimental-transform-types --test frontend/tests/hosted-contracts.mjs deployment/sites/tests.mjs`) |
 | 타입 검사 | 로컬·호스팅 모두 통과 (`tsc --noEmit`, `tsc --noEmit -p tsconfig.hosted.json`) |
@@ -18,8 +19,9 @@
 | doctor | 파일 31개·의존성 7개 점검 통과 (`python backend/doctor.py`). httpx는 테스트 전용, yfinance는 미사용이라 요구하지 않습니다 |
 
 자동 테스트는 실제 모델 호출, 실제 계좌, 외부 제공자의 실시간 응답을
-포함하지 않습니다. 실모델 어댑터와 실데이터 수집 연결, 실배포는 아직
-없으며 합성·모의 경로만 검증됐습니다.
+포함하지 않습니다. 단계 2 실모델 요약 어댑터(OpenAI, 요약 전용)는
+구현됐지만 합성 전송으로만 검증됐고 실호출은 미검증입니다. 심층
+분석은 아직 합성 전용이며, 실데이터 수집 연결과 실배포는 없습니다.
 
 ## v2.0 (역사 기록)
 

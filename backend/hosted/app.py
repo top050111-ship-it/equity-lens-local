@@ -692,7 +692,10 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 },
                 "usage": [dict(row) for row in usage],
                 "ai_enabled": queue.allowance(db, None)["enabled"],
-                "provider": config.provider, "audit": audit,
+                "provider": config.provider,
+                "provider_configured": config.provider_configured,
+                "provider_model": config.provider_model or None,
+                "audit": audit,
                 "queue": {status: count for status, count in statuses},
             }
 
@@ -844,7 +847,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def switch_ai(body: Toggle, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction() as db:
             admin = owner(db, request, principal, admin=True)
-            if body.enabled and config.provider == "disabled":
+            if body.enabled and not config.provider_configured:
+                # Owner switch is only the second half of the gate:
+                # without a configured provider it cannot enable AI.
                 raise Rejected(403, "analysis_unavailable")
             db.execute(update(CONTROL).values(ai_enabled=body.enabled))
             storage.audit(db, admin["id"], None, "ai_switch",
