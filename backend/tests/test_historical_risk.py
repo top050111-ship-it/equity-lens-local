@@ -64,6 +64,53 @@ class HistoricalRiskTests(unittest.TestCase):
         self.assertAlmostEqual(long['worst_month_return'], -.5)
         self.assertIsNone(long['annualized_volatility'])
 
+    def test_drawdown_attribution_uses_drifted_peak_weights_and_fx(self):
+        dates = month_ends(3)
+        valued = snapshot(('ACME', 'USD', 50, 1), ('005930', 'KRW', 50, 1))
+        prices = {'ACME': daily_history(dates, [100, 200, 150, 150], currency='USD', ticker='ACME'),
+                  '005930': daily_history(dates, [100, 100, 110, 110])}
+        fx = daily_history(dates, [1000, 1000, 800, 800], fx=True, ticker=FX_SYMBOL)
+        short, row = self.calculate(valued, prices, fx)['historical_risk']
+        # The 3m path is 100 -> 150 -> 115 -> 115. Both assets gained over
+        # the full period, yet one caused a large KRW loss after the peak.
+        self.assertNotIn('drawdown', short)
+        self.assertAlmostEqual(row['cumulative_return'], .15)
+        self.assertAlmostEqual(row['max_drawdown'], -35 / 150)
+        self.assertEqual((row['peak_month'], row['trough_month']), ('2024-11', '2024-12'))
+        self.assertIsNone(row['drawdown']['recovery_month'])
+        holdings = row['drawdown']['holdings']
+        kr, us = holdings
+        self.assertEqual((kr['symbol'], us['symbol']), ('005930', 'ACME'))
+        self.assertAlmostEqual(us['peak_weight'], 2 / 3)
+        self.assertAlmostEqual(us['krw_return'], -.4)
+        self.assertAlmostEqual(us['contribution'], -40 / 150)
+        self.assertAlmostEqual(kr['peak_weight'], 1 / 3)
+        self.assertAlmostEqual(kr['krw_return'], .1)
+        self.assertAlmostEqual(kr['contribution'], 5 / 150)
+        self.assertAlmostEqual(sum(h['peak_weight'] for h in holdings), 1)
+        self.assertAlmostEqual(sum(h['contribution'] for h in holdings), row['max_drawdown'])
+        self.assertEqual(set(us), {'symbol', 'peak_weight', 'krw_return', 'contribution'})
+
+    def test_first_recovery_belongs_to_the_selected_episode(self):
+        dates = month_ends(6)
+        # A high or drawdown repeated within floating-point tolerance counts
+        # as equal. A recovery can occur even if the path ends below the peak.
+        almost = math.nextafter(120, 0)
+        for path, peak, trough, recovery in (
+            ([100, 125, 100, 130, math.nextafter(104, 0), 104, 104], 1, 2, 3),
+            ([100, 120, almost, 90, 90, math.nextafter(almost, 0), 119], 2, 3, 5),
+            ([100, 110, 99, 111, 80, 99, 100], 3, 4, None),
+        ):
+            with self.subTest(path=path):
+                history = daily_history(dates, path)
+                row = self.calculate(snapshot(), {'005930': history})['historical_risk'][-1]
+                self.assertEqual(row['peak_month'], dates[peak][:7])
+                self.assertEqual(row['trough_month'], dates[trough][:7])
+                self.assertEqual(row['drawdown']['recovery_month'],
+                                 dates[recovery][:7] if recovery is not None else None)
+                self.assertAlmostEqual(row['max_drawdown'], path[trough] / path[peak] - 1)
+                self.assertAlmostEqual(row['drawdown']['holdings'][0]['contribution'], row['max_drawdown'])
+
     def test_volatility_uses_sample_estimator_and_full_year_minimum(self):
         prices = daily_history(month_ends(12), [100, 80] + [100] * 11)
         rows = self.calculate(snapshot(), {'005930': prices})['historical_risk']
@@ -89,6 +136,7 @@ class HistoricalRiskTests(unittest.TestCase):
             self.assertEqual(row['max_drawdown'], 0)
             self.assertIsNone(row['peak_month'])
             self.assertIsNone(row['trough_month'])
+            self.assertNotIn('drawdown', row)
             if row['months'] >= 12:
                 self.assertAlmostEqual(row['annualized_volatility'], 0)
 

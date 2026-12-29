@@ -8,13 +8,16 @@ import argparse
 import copy
 import hashlib
 import json
+from math import isclose
 import os
 from pathlib import Path
 
-from agents import Model, Report, failure, rebuild_summary, review_report, safe_analyze, to_dict
+from agents import (Finding, Model, Report, failure, finding_review_digest, rebuild_summary,
+                    review_report, safe_analyze, to_dict)
 from broker import analysis_positions
-from common import now, load_env, write_private
-from deep_research import Insight, aggregate, analyze_issuer, as_finding, research_settings, validate_deep_result
+from common import decimal, now, load_env, stamp, write_private
+from deep_research import (Insight, aggregate, analyze_issuer, as_finding, research_settings,
+                           synthesis_evidence, validate_deep_result)
 from remaining_fixes import linkage_issues, repair_synthesis
 from model_runtime import CODEX_USAGE_LIMIT, codex_usage_limited, runtime_info
 from research_runtime import record_section_status
@@ -43,6 +46,85 @@ def _issuer_dossier(company):
     return dossier
 
 
+def _held_symbols(snapshot):
+    # A selected model-input stub has no holdings timestamp or full denominator.
+    if snapshot is None or 'as_of' not in snapshot:
+        return None
+    return {p['symbol'] for p in snapshot['positions']
+            if not (p.get('quantity') is not None and decimal(p['quantity']) == 0
+                    and decimal(p.get('value_krw', 0)) == 0)}
+
+
+def _same_scenario_weights(scenario, snapshot, review):
+    """Only retain a saved path if every window confirms the same allocation."""
+    if review['status'] != 'ok' or not scenario.get('historical_risk'):
+        return False
+    if stamp(scenario.get('snapshot_as_of')) != stamp(snapshot['as_of']):
+        return False
+    try:
+        total = snapshot.get('total_portfolio_value_krw')
+        if total is not None and decimal(total) != decimal(snapshot['calculated_equity_value_krw']):
+            return False
+        weights = {(p['symbol'], p['currency']): p['weight_pct'] / 100 for p in review['holdings']}
+        for window in scenario['historical_risk']:
+            rows = window['holdings']
+            saved = {(p['symbol'], p['currency']): p['weight'] for p in rows}
+            if (len(saved) != len(rows) or saved.keys() != weights.keys()
+                    or not all(isclose(saved[key], weight, rel_tol=1e-12) for key, weight in weights.items())):
+                return False
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+    return True
+
+
+def _reconcile_scope(result, snapshot, held, known):
+    """A successful repair of all old dossiers can still leave current holdings uncovered."""
+    deep = result['research_v2']
+    repair = deep['link_repair']
+    review = deep['portfolio_review']
+    repair['source_holdings_as_of'] = (result.get('portfolio_context') or {}).get('holdings_as_of')
+    result['portfolio_context'] = {
+        'holdings_as_of': snapshot['as_of'], 'holdings_source': snapshot.get('holdings_source', 'research'),
+        'account_checked_at': snapshot.get('account_checked_at'), 'fallback_reason': snapshot.get('fallback_reason')}
+    scenario = result.get('portfolio_scenarios')
+    if scenario and scenario.get('status') != 'disabled' and not _same_scenario_weights(scenario, snapshot, review):
+        result.pop('portfolio_scenarios')
+        warning = '보유 기준일·종목·비중 일치를 확인할 수 없어 이전 수익 경로와 시나리오를 제외했습니다.'
+        result.setdefault('warnings', []).append(warning)
+        if review['status'] == 'ok':
+            review['notes'].append(warning)
+
+    # record_section_status shares these containers with diagnostics and research_v2.
+    sections = result['section_status']
+    missing = result['missing_items']
+    reasons = result['partial_reasons']
+    if review['status'] != 'ok':
+        reasons.append(review['reason'])
+        missing.append({'section': 'portfolio_review', 'reason': review['reason']})
+    added = sorted(held - known)
+    if added:
+        repair['unreviewed_symbols'] = added
+        reason = '저장 보고서에 없어 종목·거시 연결을 검토하지 못했습니다.'
+        reasons.append(', '.join(added) + ' · ' + reason)
+        missing.extend({'section': 'company', 'symbol': symbol, 'reason': reason} for symbol in added)
+        for section, stage in (('companies', 'portfolio'), ('synthesis', 'synthesis')):
+            if sections[section]['status'] == 'completed':
+                sections[section].update(status='partial', missing_symbols=added, reason=reason)
+                result[stage].update(section_status='partial', reason=reason)
+
+    technical = sections['technical_analysis']
+    absent = sorted(held - set(technical.get('completed_symbols', [])) - set(technical.get('missing_symbols', [])))
+    if absent:
+        reason = '저장한 기술적 분석에 종목별 결과가 없습니다.'
+        reasons.append(', '.join(absent) + ' · ' + reason)
+        missing.extend({'section': 'technical_analysis', 'symbol': symbol, 'reason': reason} for symbol in absent)
+        technical.setdefault('missing_symbols', []).extend(absent)
+        if technical['status'] == 'completed':
+            technical.update(status='partial', reason=reason)
+    if reasons:
+        result.update(complete=False, report_status='partial')
+
+
 def repair_result(previous, model, *, symbols=None, snapshot=None):
     """Re-run only incomplete stages. Use saved evidence and verified macro findings."""
     original = copy.deepcopy(previous)
@@ -57,6 +139,9 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
         raise ValueError('보고서에 없는 종목을 요청했습니다.')
     if result['macro']['status'] != 'ok':
         raise ValueError('이 도구는 정상 거시 분석이 있는 보고서의 연결 단계만 복구합니다.')
+    held = _held_symbols(snapshot)
+    if held is not None and not known <= held:
+        raise ValueError('저장 보고서의 종목을 모두 포함하는 보유 파일이 필요합니다.')
     start_call = len(getattr(model, 'telemetry', []))
     positions = {p['symbol']: p for p in analysis_positions(snapshot)} if snapshot is not None else {}
     settings = research_settings(model, {})
@@ -82,23 +167,30 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
                         company[field] = updated[field]
                 repaired_issuers.add(symbol)
         existing = company.get('macro_links', [])
-        errors = [reason for f in existing for reason in _issues(f, sources)]
+        issues = [_issues(f, sources) for f in existing]
+        errors = [reason for row in issues for reason in row]
         needs_repair = company.get('macro_status') != 'ok' or bool(errors)
         if symbol not in selected or not needs_repair or company['status'] != 'ok' or usage_limited:
             stages.append(_saved_link_stage(company))
             continue
-        links = 4 if settings['profile'] == 'openai' else 2
-        issuer = [to_dict(as_finding(Insight.model_validate(i), symbol)) for i in company['insights'][:links]]
-        macro = result['macro']['report']['findings'][:links]
-        p_ids = {e for f in issuer for e in f['evidence_ids']}
-        m_ids = {e for f in macro for e in f['evidence_ids']}
+        issuer = [to_dict(as_finding(Insight.model_validate(i), symbol)) for i in company['insights']]
+        macro = result['macro']['report']['findings']
+        broken = [f for f, problems in zip(existing, issues) if problems]
+        if broken:
+            # Keep whole reviewed findings. Bring sources of an erroneous link
+            # to the front even if they fell outside the first model batch.
+            focus = {eid for f in broken for eid in f['evidence_ids']}
+            def priority(finding):
+                return -len(focus.intersection(finding['evidence_ids']))
+            issuer.sort(key=priority)
+            macro = sorted(macro, key=priority)
+        evidence = synthesis_evidence(issuer, macro, result['sources'], settings)
         payload = {
-            'as_of': now(), 'portfolio_as_of': result.get('portfolio_context', {}).get('holdings_as_of'),
+            'as_of': now(), 'portfolio_as_of': (snapshot['as_of'] if held is not None else
+                                                result.get('portfolio_context', {}).get('holdings_as_of')),
             'positions': [positions.get(symbol, {'symbol': symbol, 'price_quality': '저장한 근거 재검토'})],
             'asset_type': company.get('asset_type', 'company'),
-            'compact_contract': True, 'portfolio_agent': {'findings': issuer}, 'macro_agent': {'findings': macro},
-            'sources': [copy.deepcopy(s) for s in result['sources'] if s['id'] in p_ids | m_ids],
-            'source_groups': {'portfolio': sorted(p_ids), 'macro': sorted(m_ids)}, 'warnings': [],
+            'compact_contract': True, **copy.deepcopy(evidence),
             'scope': '이 종목의 실패·인과 오류 연결만 복구. 기업·독립 거시 분석과 원자료는 보존.',
         }
         if company.get('macro_status') != 'ok':
@@ -111,11 +203,13 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
             ):
                 payload['prior_empty_link'] = True
         print('[저장 보고서 연결 복구] ' + company['symbol'], flush=True)
-        if not p_ids or not m_ids:
-            stage = failure('기업·거시의 검토 통과 근거 부족')
-        elif existing and errors:
+        selected_ids = {s['id'] for s in payload['sources']}
+        scoped = [f for f in broken if set(f['evidence_ids']) <= selected_ids]
+        if not all(payload['source_groups'].values()) or (broken and not scoped):
+            stage = failure('문맥 예산 내에서 기업·거시의 검토 통과 근거를 모두 확보하지 못했습니다.')
+        elif scoped:
             try:
-                draft = Report(summary='', findings=[f for f in existing if _issues(f, sources)],
+                draft = Report(summary='', findings=scoped,
                                conflicts=[], watchlist=[], limitations=[])
                 diagnostic_draft = to_dict(draft)
                 draft = repair_synthesis(model, 'synthesis', draft, payload)
@@ -128,7 +222,7 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
             stage = safe_analyze(model, 'synthesis', payload)
         usage_limited = stage.get('failure_code') == CODEX_USAGE_LIMIT or codex_usage_limited(model, start_call)
         # Healthy linkages are not sent to the model again.
-        healthy = [f for f in existing if not _issues(f, sources)]
+        healthy = [f for f, problems in zip(existing, issues) if not problems]
         reviewed_links = stage['report']['findings']
         if healthy:
             stage['report']['findings'] = copy.deepcopy(healthy) + reviewed_links
@@ -137,8 +231,13 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
         before = {key: copy.deepcopy(company.get(key)) for key in LINK_FIELDS}
         company['macro_status'] = stage['status']
         company['macro_links'] = copy.deepcopy(stage['report']['findings'])
-        healthy_ids = {'F' + str(index) for index, f in enumerate(existing) if not _issues(f, sources)}
-        kept_audit = [copy.deepcopy(a) for a in company.get('macro_audit', []) if a.get('item_id') in healthy_ids]
+        # Review IDs refer to the original batch, before rejections and earlier repairs.
+        healthy_digests = {finding_review_digest(Finding.model_validate(f)) for f in healthy}
+        legacy_ids = {'F' + str(index) for index, problems in enumerate(issues) if not problems}
+        kept_audit = [copy.deepcopy(a) for a in company.get('macro_audit', [])
+                      if a.get('accepted') is True and
+                      (a['finding_digest'] in healthy_digests if 'finding_digest' in a
+                       else a.get('item_id') in legacy_ids)]
         for audit in stage.get('quality_audit', []):
             kept_audit.append({**copy.deepcopy(audit), 'item_id': 'REPAIR_' + audit['item_id']})
         company['macro_audit'] = kept_audit
@@ -195,12 +294,17 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
             raise ValueError('보존해야 하는 기업 분석이 변경되었습니다.')
     if original['macro'] != result['macro'] or original['sources'] != result['sources']:
         raise ValueError('보존해야 하는 거시 분석 또는 원자료가 변경되었습니다.')
-    record_section_status(result, preserve_stages=('macro',) if repaired_issuers else ('macro', 'portfolio'))
+    # Recompute the previous repair's scope diagnostic against this snapshot.
+    prior_gap = previous['research_v2'].get('link_repair', {}).get('unreviewed_symbols')
+    refresh_portfolio = repaired_issuers or (held is not None and prior_gap)
+    record_section_status(result, preserve_stages=('macro',) if refresh_portfolio else ('macro', 'portfolio'))
     # Never carry over pre-repair coverage or apply old scenario weights to a new snapshot.
     from portfolio_review import attach_portfolio_review
     deep.pop('portfolio_review', None)
     if snapshot is not None:
         attach_portfolio_review(result, snapshot)
+        if held is not None:
+            _reconcile_scope(result, snapshot, held, known)
     validate_deep_result(deep, set(sources))
     return result
 

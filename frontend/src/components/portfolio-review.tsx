@@ -77,12 +77,13 @@ export function HistoricalRisk({rows}: {rows:PortfolioScenarios["historical_risk
     <p>{rows[0].end} 월말 기준 · 각 구간 시작에 보고서 비중으로 투자해 리밸런싱 없이 보유한 가상 결과입니다.
       실제 계좌 수익률이나 예측이 아닙니다.</p>
     <div className="review-scroll"><table>
-      <thead><tr><th>기간</th><th>누적 수익률</th><th>연환산 변동성</th><th>최대 낙폭</th><th>고점 → 저점</th><th>최저 수익 월</th></tr></thead>
+      <thead><tr><th>기간</th><th>누적 수익률</th><th>연환산 변동성</th><th>최대 낙폭</th><th>고점 → 저점</th><th>최저 수익 월</th><th>고점 회복</th></tr></thead>
       <tbody>{rows.map(row=><tr key={row.months}>
         <th>{row.months}개월</th><td>{fraction(row.cumulative_return)}</td>
         <td>{row.annualized_volatility === null ? "—" : fraction(row.annualized_volatility)}</td>
         <td>{fraction(row.max_drawdown)}</td><td>{row.peak_month ? row.peak_month+" → "+row.trough_month : "—"}</td>
         <td>{row.worst_month} ({fraction(row.worst_month_return)})</td>
+        <td>{row.drawdown ? row.drawdown.recovery_month ?? "종료 월말까지 미회복" : "—"}</td>
       </tr>)}</tbody>
     </table></div>
     <p>월말 조정종가와 환율을 사용해 월중 낙폭은 보이지 않습니다. 12개월 이상 월수익률의 표본 표준편차에 √12를 곱해 연환산했습니다.</p>
@@ -96,6 +97,16 @@ export function HistoricalRisk({rows}: {rows:PortfolioScenarios["historical_risk
           <td>{h.currency==="USD"?fraction(h.fx_return):"—"}</td><td>{fraction(h.krw_return)}</td><td>{points(h.contribution)}</td>
         </tr>)}</tbody>
       </table></div>
+      {row.drawdown && <>
+        <h4>{row.peak_month}~{row.trough_month} 최대 낙폭 기여도</h4>
+        <p>고점 당시 비중 × 고점~저점 원화 수익률. 양의 기여도는 같은 기간의 손실을 줄인 효과입니다.</p>
+        <div className="review-scroll"><table>
+          <thead><tr><th>종목</th><th>고점 비중</th><th>고점~저점 원화 수익률</th><th>낙폭 기여도</th></tr></thead>
+          <tbody>{[...row.drawdown.holdings].sort((a,b)=>a.contribution-b.contribution).map(h=><tr key={h.symbol}>
+            <th>{h.symbol}</th><td>{fraction(h.peak_weight)}</td><td>{fraction(h.krw_return)}</td><td>{points(h.contribution)}</td>
+          </tr>)}</tbody>
+        </table></div>
+      </>}
     </details>)}
   </section>;
 }

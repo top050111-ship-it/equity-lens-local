@@ -30,7 +30,7 @@ def main():
                 'model_usage.py', 'official_sources.py', 'portfolio_scenarios.py',
                 'portfolio_review.py',
                 'price_history.py', 'price_history_sources.py',
-                'remaining_fixes.py', 'repair_saved_links.py', 'research_render.py',
+                'remaining_fixes.py', 'repair_saved_links.py', 'research_cross_review.py', 'research_render.py',
                 'research_runtime.py', 'research_tools.py', 'retention.py',
                 'server.py', 'site_worker.py', 'technical_analysis.py',
                 'config.json']

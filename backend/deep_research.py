@@ -109,6 +109,15 @@ ETF/펀드는 상품 구조와 노출 경로를 다루며, 운용사의 기업 �
 '''
 
 
+def _evidence_byte_limit(profile, char_limit):
+    import os
+    if profile in ('ollama', 'shared'):
+        context = int(os.getenv('OLLAMA_NUM_CTX', '16384'))
+        output = int(os.getenv('OLLAMA_NUM_PREDICT', '4800'))
+        return max(5000, (context - output - 5000) * 2)
+    return char_limit * 4
+
+
 def source_budget(sources,limit=24,char_limit=15000,*,profile=None):
     """Round-robin by evidence class, not a newest-first slice dominated by quotes."""
     groups={k:[] for k in ('financial_summary','financial','calculation','filing_excerpt','news','indicator','quote','filing_index')}
@@ -128,11 +137,7 @@ def source_budget(sources,limit=24,char_limit=15000,*,profile=None):
         if has_body and s.get('kind')=='filing_index':
             continue
         groups.setdefault(s.get('kind','news'),[]).append(s)
-    byte_limit = char_limit*4
-    if profile in ('ollama','shared'):
-        ctx = int(os.getenv('OLLAMA_NUM_CTX','16384'))
-        predicted = int(os.getenv('OLLAMA_NUM_PREDICT','4800'))
-        byte_limit = max(5000,(ctx-predicted-5000)*2)
+    byte_limit = _evidence_byte_limit(profile, char_limit)
     selected=[];used=0;used_bytes=0;seen=set()
     while any(groups.values()) and len(selected)<limit:
         order=['financial_summary','financial_summary','financial_summary']+[k for k in groups if k not in ('financial_summary','indicator')]+['indicator','indicator','indicator']
@@ -176,12 +181,16 @@ def coverage(dossier,insights):
 
 
 def review_draft(model,draft,payload):
-    from agents import Report, review_report, to_dict
+    from agents import Report, finding_review_key, normalized, rebuild_summary, review_report, to_dict
     symbol=payload['positions'][0]['symbol']
     draft=ResearchDraft.model_validate(to_dict(draft))
     source_map={s['id']:s for s in payload['sources']}
     pairs=[];numeric_audit=[]
     for index,insight in enumerate(draft.insights[:5]):
+        if not insight.evidence_ids or not set(insight.evidence_ids) <= source_map.keys():
+            numeric_audit.append({'item_id': f'REF{index}', 'accepted': False,
+                                  'reason': '유효하지 않거나 누락된 출처를 가진 논점', 'quotes': []})
+            continue
         cited=[source_map[e] for e in insight.evidence_ids if e in source_map]
         problems = numeric_issues(insight.observation, cited)
         problems += interpretation_issues(' '.join((insight.title,insight.observation))+'\n'+
@@ -197,16 +206,23 @@ def review_draft(model,draft,payload):
                 'reason':'관측 수치·기간 검증 미통과: '+'; '.join(problems), 'quotes':[]})
         else:pairs.append((insight,as_finding(insight,symbol)))
     report=Report(summary='',findings=[f for _,f in pairs],conflicts=[],watchlist=[],limitations=[])
-    checked,audit=review_report(model,'portfolio',report,payload)
-    signatures={(f.subject,f.claim) for f in checked.findings}
-    kept=[];seen_signatures=set()
-    for i,f in pairs:
-        signature=(f.subject,f.claim)
-        # Duplicate insights share one signature; adopt the first
-        # reviewed copy only, never both.
-        if signature in signatures and signature not in seen_signatures:
-            seen_signatures.add(signature)
-            kept.append(i.model_dump())
+    checked,audit=review_report(model,'portfolio',report,payload,preserve_finding_variants=True)
+    original = {}
+    for insight, finding in pairs:
+        original.setdefault(finding_review_key(finding), insight)
+    kept, published, seen = [], [], set()
+    for finding in checked.findings:
+        insight = original[finding_review_key(finding)]
+        signature = (normalized(finding.subject), normalized(finding.claim))
+        if signature in seen:
+            continue
+        seen.add(signature)
+        published.append(finding)
+        kept.append(insight.model_copy(update={'evidence_ids': finding.evidence_ids}).model_dump())
+    if len(published) != len(checked.findings):
+        checked.limitations.append('같은 관측·해석 본문을 가진 검토 통과 논점은 첫 항목을 표시합니다.')
+        checked.findings = published
+        rebuild_summary(checked)
     return kept,numeric_audit+audit,checked
 
 
@@ -299,7 +315,76 @@ def research_settings(model, config):
     return settings
 
 
-def analyze_synthesis(model, payload, issuer_sources, macro_sources):
+def _evidence_sizes(source):
+    serialized = json.dumps(source, ensure_ascii=False)
+    return len(serialized), len(serialized.encode('utf-8'))
+
+
+def _link_budget(settings):
+    char_limit = int(settings.get('link_char_budget', 22000))
+    return char_limit, _evidence_byte_limit(settings['profile'], char_limit)
+
+
+def _within_link_budget(sizes, budget):
+    characters, utf8_bytes = budget
+    return (len(sizes) <= 28 and sum(char for char, _ in sizes) <= characters
+            and sum(size for _, size in sizes) <= utf8_bytes)
+
+
+def synthesis_evidence(issuer_findings, macro_findings, sources, settings):
+    """Budget complete reviewed claims with separately attributable sources."""
+    keys = ('portfolio', 'macro')
+    sides = dict(zip(keys, (issuer_findings, macro_findings)))
+    by_id = {source['id']: source for source in sources}
+    candidates = {
+        key: [(finding, set(finding['evidence_ids'])) for finding in findings
+              if finding['evidence_ids'] and set(finding['evidence_ids']) <= by_id.keys()]
+        for key, findings in sides.items()
+    }
+    cited = [{eid for finding in sides[key] for eid in finding['evidence_ids']} for key in keys]
+    shared = cited[0] & cited[1]
+    sizes = {eid: _evidence_sizes(by_id[eid]) for eid in (cited[0] | cited[1]) & by_id.keys()}
+    budget = _link_budget(settings)
+    limit_per_side = 4 if settings['profile'] == 'openai' else 2
+
+    def fits(left, right):
+        return (bool(left - shared) and bool(right - shared)
+                and _within_link_budget([sizes[eid] for eid in left | right], budget))
+
+    pair = next(((i, j)
+                 for i, (_, left) in enumerate(candidates['portfolio'])
+                 for j, (_, right) in enumerate(candidates['macro']) if fits(left, right)), None)
+    selected = {key: set() for key in keys}
+    retained = {key: set() for key in keys}
+    if pair is not None:
+        for key, index in zip(keys, pair):
+            selected[key].add(index)
+            retained[key] = candidates[key][index][1]
+        # Round-robin additional whole claims to keep both perspectives.
+        for index in range(max(map(len, candidates.values()))):
+            for key, other in (keys, keys[::-1]):
+                if index >= len(candidates[key]) or index in selected[key] or len(selected[key]) >= limit_per_side:
+                    continue
+                expanded = retained[key] | candidates[key][index][1]
+                if fits(expanded, retained[other]):
+                    selected[key].add(index)
+                    retained[key] = expanded
+
+    fields = ('subject', 'claim', 'kind', 'evidence_ids', 'counterpoint', 'revisit_when')
+    return {
+        **{key + '_agent': {'findings': [{field: candidates[key][i][0][field] for field in fields}
+                                        for i in sorted(selected[key])]} for key in keys},
+        'sources': [source for source in sources if source['id'] in retained['portfolio'] | retained['macro']],
+        # Shared documents remain available as context. They cannot serve
+        # as the separately attributable observation of either side.
+        'source_groups': {key: sorted(retained[key] - shared) for key in keys},
+        'warnings': [f"문맥 예산과 출처 범위를 충족한 이전 논점은 기업 {len(selected['portfolio'])}/{len(issuer_findings)}개, "
+                     f"거시 {len(selected['macro'])}/{len(macro_findings)}개입니다."]
+                    if any(len(selected[key]) != len(sides[key]) for key in keys) else [],
+    }
+
+
+def analyze_synthesis(model, payload, issuer_sources, macro_sources, *, settings=None):
     """Review directly documented exposures before asking the model to infer a link."""
     from agents import failure, safe_analyze
 
@@ -308,6 +393,7 @@ def analyze_synthesis(model, payload, issuer_sources, macro_sources):
                 and s.get('kind') in ('filing_excerpt', 'fund_document') and symbol in s.get('symbols', [])]
     indicators = [s for s in macro_sources if s.get('provider') == 'FRED' and s.get('kind') == 'indicator']
     direct = {**payload, 'sources': [*official, *indicators],
+              'portfolio_agent': {'findings': []}, 'macro_agent': {'findings': []},
               'source_groups': {'portfolio': [s['id'] for s in official], 'macro': [s['id'] for s in indicators]}}
     candidate = equity_fund_rate_candidate(direct)
     method = 'equity_fund_rate_candidate'
@@ -318,7 +404,9 @@ def analyze_synthesis(model, payload, issuer_sources, macro_sources):
         original = failure('문맥 예산 내 기업·거시 양쪽 근거 확보 불가')
     else:
         original = None
-    if candidate is None:
+    settings = settings or research_settings(model, {})
+    if candidate is None or not _within_link_budget(
+            [_evidence_sizes(source) for source in candidate[1]['sources']], _link_budget(settings)):
         return original if original is not None else safe_analyze(model, 'synthesis', payload)
 
     _, scoped = candidate
@@ -337,7 +425,6 @@ def analyze_synthesis(model, payload, issuer_sources, macro_sources):
 def run_deep_research(model,snapshot,portfolio,macro):
     from agents import checked_sources, safe_analyze, failure
     settings = research_settings(model, portfolio.get('research_settings', {}))
-    link_count = 4 if settings['profile']=='openai' else 2
     positions=sorted(analysis_positions(snapshot),key=lambda p:p['weight_pct'],reverse=True)
     sources=checked_sources(portfolio['sources']+macro['sources'])
     # Macro input intentionally contains no holdings, company dossiers or account fields.
@@ -347,7 +434,6 @@ def run_deep_research(model,snapshot,portfolio,macro):
     first_call = len(getattr(model, 'telemetry', [])) if getattr(model, 'backend', None) == 'codex' else 0
     second=safe_analyze(model,'macro',macro_payload)
     usage_limited = second.get('failure_code') == CODEX_USAGE_LIMIT or codex_usage_limited(model, first_call)
-    m_ids={eid for f in second['report']['findings'] for eid in f['evidence_ids']}
     warnings=list(dict.fromkeys(portfolio.get('warnings',[])+macro.get('warnings',[])))
     if macro_budget['omitted']:warnings.append(f"거시 문맥 예산으로 {macro_budget['omitted']}개 출처를 AI 입력에서 제외")
     dossiers=portfolio.get('dossiers',{})
@@ -359,24 +445,13 @@ def run_deep_research(model,snapshot,portfolio,macro):
         company_stages.append(stage)
         usage_limited = (usage_limited or stage.get('failure_code') == CODEX_USAGE_LIMIT
                          or codex_usage_limited(model, first_call))
-        company_links = stage['report']['findings'][:link_count]
-        macro_links = second['report']['findings'][:link_count]
-        p_ids={eid for f in company_links for eid in f['evidence_ids']}
-        link_m_ids={eid for f in macro_links for eid in f['evidence_ids']}
         if usage_limited:
             final = failure('Codex 사용량 제한으로 기업·거시 연결을 보류했습니다.', code=CODEX_USAGE_LIMIT)
-        elif stage['status']=='ok' and second['status']=='ok' and p_ids and m_ids:
+        elif stage['status']=='ok' and second['status']=='ok':
             payload={'as_of':settings.get('analysis_as_of') or now(),'portfolio_as_of':snapshot['as_of'],'asset_type':dossier.get('asset_type','company'),'positions':[p],'compact_contract':True,
-                     'portfolio_agent':{'findings':[{k:f[k] for k in ('subject','claim','kind','evidence_ids','counterpoint','revisit_when')} for f in company_links]},
-                     'macro_agent':{'findings':[{k:f[k] for k in ('subject','claim','kind','evidence_ids','counterpoint','revisit_when')} for f in macro_links]},
-                     'sources':[s for s in sources if s['id'] in p_ids|link_m_ids],
-                     'source_groups':{'portfolio':sorted(p_ids),'macro':sorted(link_m_ids)},'warnings':[],
+                     **synthesis_evidence(stage['report']['findings'], second['report']['findings'], sources, settings),
                      'scope':'한 보유 종목만 분석; 양쪽 근거가 실제로 연결되는 최대 2개 논점. 연결 불가 시 빈 findings.'}
-            # Even linkage runs have a bounded context. Select valid groups from retained sources.
-            payload['sources'],link_budget=source_budget(payload['sources'],28,int(settings.get('link_char_budget',22000)),profile=settings.get('profile'))
-            retained={s['id'] for s in payload['sources']}
-            payload['source_groups']={k:[eid for eid in ids if eid in retained] for k,ids in payload['source_groups'].items()}
-            final = analyze_synthesis(model, payload, portfolio['sources'], macro['sources'])
+            final = analyze_synthesis(model, payload, portfolio['sources'], macro['sources'], settings=settings)
         else:
             final=failure('해당 종목 또는 독립 거시 분석의 검토 통과 자료 부족; 기업 분석은 별도 보존')
         usage_limited = (usage_limited or final.get('failure_code') == CODEX_USAGE_LIMIT
@@ -390,8 +465,6 @@ def run_deep_research(model,snapshot,portfolio,macro):
         if diagnostic.get('method'):
             detail['macro_review_method'] = diagnostic['method']
         detail['macro_warnings'] = list(final['report'].get('limitations', []))
-        if len(stage['report']['findings']) > link_count or len(second['report']['findings']) > link_count:
-            detail['macro_warnings'].append(f'연결 단계는 기업·거시 각각 앞선 대표 논점 최대 {link_count}개를 사용했습니다. 나머지 검토 결과는 개별 분석에 보존합니다.')
         details.append(detail);synthesis_stages.append(final)
     first=aggregate(company_stages);final=aggregate(synthesis_stages)
     complete=bool(details) and all(x['status']=='ok' and x['macro_status']=='ok' for x in details) and second['status']=='ok'

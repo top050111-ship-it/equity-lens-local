@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import copy
+import hashlib
 import time
 import threading
 import importlib
@@ -244,6 +245,9 @@ PROMPTS['synthesis'] += """
 positions에 없는 종목을 보유 종목으로 쓰지 않는다. 비중 수치는 추정하지 않는다.
 인과관계가 입증되지 않은 영향은 inference 또는 scenario로 분류한다.
 단순히 두 에이전트의 문단을 이어 붙이지 말고 상쇄·증폭·상충 경로를 설명한다.
+두 분석에서 전달 경로가 전제하는 노출이나 시간축이 충돌하면 그 조건을 밝혀라.
+counterpoint에는 어떤 전제가 깨지면 결론이 달라지는지, revisit_when에는 이를 가르는 다음 관측을 쓴다.
+같은 원자료를 재사용한 일치는 독립적 확인으로 표현하지 않는다.
 """
 
 RESEARCH_PROMPT = """너는 증거 기반 종목 리서치 분석가다. 한국어로 작성하고 지정 JSON만 반환한다.
@@ -563,6 +567,8 @@ class Model:
                 '최대 두 개의 조건부 연결만 작성한다. mechanism과 counterpoint는 간결한 한 문장이다. 근거 없는 수치를 추가하지 않는다. '
                 '단순 병렬 요약 대신 매출·마진·현금·환율·할인율·조달비용 중 실제 관련 경로를 설명한다. '
                 '금리 상승 자체가 경제활동을 촉진한다는 인과를 만들지 않는다. 경기 강세를 반영하는 것과 경기를 부양하는 것은 다르다. '
+                'counterpoint는 같은 관측 아래 어떤 전제가 깨지면 전달 경로가 약해지거나 반전되는지 밝힌다. '
+                '앞선 분석이 같은 출처를 반복하면 독립적으로 확인했다고 쓰지 않는다. '
                 '같은 ID를 양쪽에 쓰지 않는다. 관계가 근거로 뒷받침되지 않으면 빈 findings다.') + ('' if cloud else linkage_repair_instructions(payload)),
                 (payload if cloud and not getattr(self,'comparison_mode',False)
                  else {k:v for k,v in payload.items() if k not in ('sources','warnings')}), output_type, role, schema)
@@ -889,7 +895,19 @@ def rebuild_summary(report):
     return report
 
 
-def validate_references(report, sources):
+def finding_review_key(finding):
+    """The claim and all substantive fields that accompany it in review."""
+    return (finding.subject, finding.claim, finding.kind, finding.counterpoint,
+            finding.revisit_when, tuple(dict.fromkeys(finding.evidence_ids)))
+
+
+def finding_review_digest(finding):
+    """Bind a saved accepting verdict to the exact public finding."""
+    serialized = json.dumps(finding_review_key(finding), ensure_ascii=False, separators=(',', ':'))
+    return hashlib.sha256(serialized.encode('utf-8')).hexdigest()
+
+
+def validate_references(report, sources, *, preserve_finding_variants=False):
     """Structural validation only; semantic acceptance happens in review_report."""
     report = copy.deepcopy(Report(**to_dict(report)))
     ids = {s['id'] for s in checked_sources(sources)}
@@ -901,8 +919,10 @@ def validate_references(report, sources):
                 report.limitations.append('유효하지 않거나 누락된 출처를 가진 논점을 제외했습니다.')
                 continue
             item.evidence_ids = list(dict.fromkeys(item.evidence_ids))
-            signature = normalized(item.claim) if field == 'findings' else normalized(
-                item.portfolio_view + ' ' + item.macro_view + ' ' + item.assessment)
+            if field == 'findings':
+                signature = finding_review_key(item) if preserve_finding_variants else normalized(item.claim)
+            else:
+                signature = normalized(item.portfolio_view + ' ' + item.macro_view + ' ' + item.assessment)
             if signature in signatures:
                 report.limitations.append('동일한 문장의 중복 논점을 제외했습니다.')
                 continue
@@ -918,8 +938,8 @@ def has_symbol(text, symbol):
     return re.search(r'(?<![\w])' + re.escape(symbol) + r'(?![\w])', text, re.IGNORECASE) is not None
 
 
-def review_report(model, role, draft, payload):
-    report = validate_references(draft, payload['sources'])
+def review_report(model, role, draft, payload, *, preserve_finding_variants=False):
+    report = validate_references(draft, payload['sources'], preserve_finding_variants=preserve_finding_variants)
     items = ([{'item_id': 'F' + str(i), 'type': 'finding', **to_dict(f)}
               for i, f in enumerate(report.findings)] +
              [{'item_id': 'C' + str(i), 'type': 'conflict', **to_dict(c)}
@@ -1046,6 +1066,7 @@ def review_report(model, role, draft, payload):
                 'counterpoint', 'revisit_when')})
             if f.confidence == 'high':
                 f.confidence = 'medium'
+            entry['finding_digest'] = finding_review_digest(f)
             kept['finding'].append(f)
         else:
             kept['conflict'].append(Conflict(**{k: item[k] for k in (
