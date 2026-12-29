@@ -231,17 +231,47 @@ def financial_evidence(records, symbol, cik=None):
     return sources
 
 
+def comparable_period(current, records, mode='yoy'):
+    """Find one unambiguous prior observation of the same accounting concept.
+
+    Fiscal calendars can move by a week. Test both boundaries and the
+    duration so that a change in reporting period cannot look like growth.
+    """
+    keys = ('symbol', 'provider', 'metric', 'tag', 'basis', 'scope', 'unit')
+    if not all(current.get(k) for k in keys) or mode not in ('yoy', 'qoq'):
+        return None
+    if mode == 'qoq' and current['basis'] != 'quarter':
+        return None
+    low, high = (357, 374) if mode == 'yoy' else (70, 110)
+    candidates = []
+    for prior in records:
+        if any(prior.get(k) != current[k] for k in keys):
+            continue
+        end_gap = (iso(current['end']) - iso(prior['end'])).days
+        if not low <= end_gap <= high:
+            continue
+        if current['basis'] != 'instant':
+            start = iso(current['start'])
+            start_gap = (start - iso(prior['start'])).days
+            if abs(start_gap - end_gap) > 8 or start <= iso(prior['end']):
+                continue
+            if mode == 'yoy' and not 357 <= start_gap <= 374:
+                continue
+            if mode == 'qoq' and (start - iso(prior['end'])).days != 1:
+                continue
+        candidates.append(prior)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def compute_metrics(records, symbol):
     """Compare only matching currency, consolidation, duration and concepts.
     Up to 8-day fiscal-calendar movement is permitted for 52/53-week issuers.
     """
     output, sources = [], []
     rows = sorted(records, key=lambda r:(r['end'],r['start']), reverse=True)
-    def compatible(a,b, same_period=True):
-        return (a['unit'],a['scope'],a['basis']) == (b['unit'],b['scope'],b['basis']) and (
-            not same_period or (a['start'],a['end']) == (b['start'],b['end']))
     def pair(a,metric):
-        return next((b for b in rows if b['metric']==metric and compatible(a,b)), None)
+        keys = ('symbol','provider','unit','scope','basis','start','end')
+        return next((b for b in rows if b['metric']==metric and all(a[k]==b[k] for k in keys)), None)
     def emit(name,label,a,b,value,unit,formula):
         inputs = [{k:r.get(k) for k in ('metric','value','unit','start','end','basis','scope','tag','evidence_id')} for r in (a,b)]
         record = dict(name=name,label=label,value=str(value.quantize(decimal('0.01'))),unit=unit,
@@ -279,24 +309,11 @@ def compute_metrics(records, symbol):
                      'operating_cashflow-ppe_purchases; 무형자산 취득 등 제외, 회사 공표 FCF와 다를 수 있음')
         if a['metric']!='revenue' or a['basis']=='instant':
             continue
-        for mode,low,high in [('yoy',357,374),('qoq',70,110)]:
-            if mode=='qoq' and a['basis']!='quarter':
-                continue
-            peers=[]
-            for b in rows:
-                if b['metric']!='revenue' or not compatible(a,b,False) or b['tag']!=a['tag']:
-                    continue
-                gap=(iso(a['end'])-iso(b['end'])).days
-                length_a=(iso(a['end'])-iso(a['start'])).days
-                length_b=(iso(b['end'])-iso(b['start'])).days
-                contiguous = abs((iso(a['start'])-iso(b['end'])).days-1)<=1
-                if low<=gap<=high and abs(length_a-length_b)<=8 and (mode!='qoq' or contiguous):
-                    peers.append(b)
-            if peers:
-                b=max(peers,key=lambda x:x['end'])
-                if decimal(b['value'])>0:
-                    emit('revenue_'+mode,'매출 '+('전년 동기' if mode=='yoy' else '전분기')+' 대비 증감률',a,b,
-                         (decimal(a['value'])/decimal(b['value'])-1)*100,'%', '(current_revenue/prior_revenue-1)*100')
+        for mode in ('yoy', 'qoq'):
+            b = comparable_period(a, rows, mode)
+            if b and decimal(b['value']) > 0:
+                emit('revenue_'+mode,'매출 '+('전년 동기' if mode=='yoy' else '전분기')+' 대비 증감률',a,b,
+                     (decimal(a['value'])/decimal(b['value'])-1)*100,'%', '(current_revenue/prior_revenue-1)*100')
     return output,sources
 
 

@@ -1,5 +1,6 @@
 import { Download, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { PortfolioReview, HistoricalRisk } from "../components/portfolio-review";
 import { type PortfolioScenarios } from "@/lib/data";
 import { describe, downloadExport, reasonLabel, timestamp, won } from "./client";
 
@@ -16,7 +17,7 @@ type Technical = {status: string; indicators?: {rsi_14?: number}; reason?: strin
 type DeepData = {
   portfolio?: Stage; macro?: Stage; synthesis?: Stage; technical_analysis?: Record<string, Technical>;
   sources?: {id: string; title: string; provider: string; content?: string; observed_at?: string; url?: string}[];
-  research_v2?: {missing_items?: {symbol?: string; reason: string}[]};
+  research_v2?: {portfolio_review?: unknown; missing_items?: {symbol?: string; reason: string}[]};
   partial_reasons?: string[]; warnings?: string[]; complete?: boolean;
   synthetic?: boolean;
 };
@@ -60,6 +61,7 @@ function Distribution({method, reason}: {method: Method; reason: string | null})
 function Scenarios({data}: {data: PortfolioScenarios}) {
   return <section className="card">
     <div className="card-title"><h2>수익률 시나리오</h2><span className="tag">{data.currency}</span></div>
+    <HistoricalRisk rows={data.historical_risk}/>
     <p>완료된 공통 월말 관측을 사용합니다. 과거 롤링과 모의 경로의 분포를 각각 표시합니다.</p>
     <div className="table-wrap"><table className="scenarios"><thead><tr><th>기간</th><th>과거 롤링</th><th>몬테카를로</th></tr></thead>
       <tbody>{data.horizons.map(row => <tr key={row.months}><th>{row.months / 12}년
@@ -84,6 +86,7 @@ function Deep({value}: {value: NonNullable<SavedReport["deep"]>}) {
       <strong>{data.complete ? "확인 사항" : "부분 완료 사유"}</strong>
       <ul>{partial.map((reason, index) => <li key={index}>{reason}</li>)}</ul>
     </div>}
+    <PortfolioReview raw={data.research_v2?.portfolio_review}/>
     <div className="analysis-grid">
       {(["portfolio", "macro", "synthesis"] as const).map((key, index) => <article key={key}>
         <h3>{["기업·포트폴리오", "독립 거시", "종합 리서치"][index]}</h3>

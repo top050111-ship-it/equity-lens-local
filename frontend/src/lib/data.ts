@@ -236,7 +236,40 @@ const scenarioSource = z.object({
   first_date: tradingDate.nullable(), last_date: tradingDate.nullable(), reason: prose.nullable(),
 });
 const scenarioMonth = z.string().regex(/^\d{4}-\d{2}$/).nullable();
+const pct = z.number().finite().min(0).max(100);
+const change = z.number().finite();
+const month = scenarioMonth.unwrap();
+const historicalRiskSchema = z.array(z.object({
+  months: z.number().int().positive(), start: month, end: month,
+  cumulative_return: change, annualized_volatility: change.nonnegative().nullable(),
+  max_drawdown: change.min(-1).max(0), peak_month: scenarioMonth, trough_month: scenarioMonth,
+  worst_month: month, worst_month_return: change, local_contribution: change,
+  fx_contribution: change, interaction_contribution: change,
+  holdings: z.array(z.object({
+    symbol: short, currency: z.enum(["USD","KRW"]), weight: change.min(0).max(1),
+    local_return: change, fx_return: change, krw_return: change, contribution: change,
+  })).min(1).max(100),
+})).max(7);
+
+export const portfolioReviewSchema = z.discriminatedUnion("status", [
+  z.object({status:z.literal("unavailable"), reason:prose}),
+  z.object({
+    status:z.literal("ok"), basis:z.enum(["priced","value","weight"]), as_of:timestamp,
+    top_three_pct:pct, usd_pct:pct, hhi:change.positive().max(1), effective_holdings:change.positive(),
+    coverage_pct:z.object({issuer:pct, macro_link:pct, both:pct, technical:pct}),
+    holdings:z.array(z.object({
+      symbol:short, currency:z.enum(["USD","KRW"]), weight_pct:pct, isolated_loss_pct:change.min(-10).max(0),
+      issuer:z.boolean(), macro_link:z.boolean(), technical:z.boolean(),
+      monitor:z.object({text:prose, evidence_ids:ids}).nullable(),
+    })).min(1).max(100),
+    topic_gaps:z.array(z.object({label:short, eligible_pct:pct, gap_pct:pct})).max(20),
+    usd_shocks:z.array(z.object({price_pct:change, fx_pct:change, portfolio_pct:change})).max(10),
+    notes:z.array(prose).max(20),
+  }),
+]);
+
 const portfolioScenariosSchema = z.object({
+  historical_risk: historicalRiskSchema.optional().catch(undefined),
   version: z.literal(1),
   status: z.enum(["completed", "partial", "unavailable", "disabled", "pending"]),
   reason: prose.nullable(), currency: short,

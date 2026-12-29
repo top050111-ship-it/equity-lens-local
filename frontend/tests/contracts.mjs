@@ -9,7 +9,7 @@ const temp=path.join(root,'src/lib',`data.contracts.${process.pid}.mjs`);
 try {
  const source=fs.readFileSync(path.join(root,'src/lib/data.ts'),'utf8');
  fs.writeFileSync(temp,ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
- const {agentRoles,reportSchema,snapshotSchema,mainReportComplete,reportHeadline,usageLines,sectionDiagnostics}=await import(pathToFileURL(temp));
+ const {portfolioReviewSchema,agentRoles,reportSchema,snapshotSchema,mainReportComplete,reportHeadline,usageLines,sectionDiagnostics}=await import(pathToFileURL(temp));
  const at='2026-11-16T00:00:00Z';
  const sourceRow={id:'Efixture',provider:'fixture',title:'fixture',content:'fixture only',url:'https://example.com',kind:'financial',period_end:'2026-09-30',primary:true};
  const stage={status:'failed',report:{summary:'fixture',findings:[],conflicts:[],watchlist:[],limitations:[]}};
@@ -105,5 +105,22 @@ try {
  assert.throws(()=>snapshotSchema.parse({as_of:at,valuation_at:at,basis:'weight',
    calculated_equity_value_krw:null,positions:[{...hostedRow,value_krw:null,weight_pct:100}]}),
    /비중만 있는 호스팅 스냅샷은 로컬 포트폴리오로 가져올 수 없습니다/);
- console.log('Frontend contracts passed (28 assertions)');
+ const risk = {months:1,start:"2026-09",end:"2026-10",cumulative_return:-.145,annualized_volatility:null,
+   max_drawdown:-.145,peak_month:"2026-09",trough_month:"2026-10",worst_month:"2026-10",worst_month_return:-.145,
+   local_contribution:-.1,fx_contribution:-.05,interaction_contribution:.005,
+   holdings:[{symbol:"TEST",currency:"USD",weight:1,local_return:-.1,fx_return:-.05,krw_return:-.145,contribution:-.145}]};
+ const withHistory = historical_risk=>reportSchema.parse({...report,portfolio_scenarios:{...scenario,historical_risk}}).portfolio_scenarios;
+ assert.deepEqual(withHistory([risk]).historical_risk,[risk]);
+ assert.equal(withHistory([{...risk,max_drawdown:1}]).historical_risk,undefined);
+ assert.deepEqual(withHistory([{...risk,start:"bad"}]).horizons,scenario.horizons);
+ const review = {status:"ok",basis:"priced",as_of:at,top_three_pct:100,usd_pct:100,hhi:1,effective_holdings:1,
+   coverage_pct:{issuer:100,macro_link:0,both:0,technical:100},notes:[],topic_gaps:[],
+   usd_shocks:[{price_pct:-10,fx_pct:-5,portfolio_pct:-14.5}],
+   holdings:[{symbol:"TEST",currency:"USD",weight_pct:100,isolated_loss_pct:-10,issuer:true,macro_link:false,
+     technical:true,monitor:{text:"다음 확인",evidence_ids:["Efixture"]}}]};
+ const deep = reportSchema.parse({...report,research_v2:{companies:[],portfolio_review:review}}).research_v2;
+ assert.equal(portfolioReviewSchema.parse(deep.portfolio_review).usd_shocks[0].portfolio_pct,-14.5);
+ assert.throws(()=>portfolioReviewSchema.parse({...review,usd_pct:101}));
+ assert.equal(portfolioReviewSchema.parse({status:"unavailable",reason:"일부 종목 재분석"}).status,"unavailable");
+ console.log('Frontend contracts passed');
 } finally {fs.rmSync(temp,{force:true});}

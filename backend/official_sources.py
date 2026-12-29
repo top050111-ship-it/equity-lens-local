@@ -840,23 +840,23 @@ def safe_error(exc):
 
 
 def recent_records(records):
-    """Keep latest three exact periods per metric/basis plus a year-ago comparator."""
+    """Retain candidates before testing their comparability and uniqueness."""
     grouped = defaultdict(list)
-    for r in records:
-        grouped[(r["metric"], r["basis"], r["unit"], r["scope"])].append(r)
+    for row in records:
+        key = tuple(row[k] for k in ("symbol", "provider", "metric", "basis", "unit", "scope"))
+        if row["basis"] == "ytd":
+            # The report compares half-year and nine-month totals independently.
+            days = (datetime.fromisoformat(row["end"]) - datetime.fromisoformat(row["start"])).days + 1
+            key += (6 if 150 <= days <= 205 else 9 if 240 <= days <= 300 else 0,)
+        grouped[key].append(row)
     selected = []
     for rows in grouped.values():
-        rows.sort(key=lambda r: r["end"], reverse=True)
-        keep = rows[:3]
-        if rows:
-            last = datetime.fromisoformat(rows[0]["end"])
-            prior = next(
-                (r for r in rows if 357 <= (last - datetime.fromisoformat(r["end"])).days <= 374),
-                None,
-            )
-            if prior and prior not in keep:
-                keep.append(prior)
-        selected += keep
+        rows.sort(key=lambda r: (r["end"], r["start"]), reverse=True)
+        last = datetime.fromisoformat(rows[0]["end"])
+        for index, row in enumerate(rows):
+            gap = (last - datetime.fromisoformat(row["end"])).days
+            if index < 3 or 357 <= gap <= 374 or (row["basis"] == "quarter" and 70 <= gap <= 110):
+                selected.append(row)
     return selected
 
 

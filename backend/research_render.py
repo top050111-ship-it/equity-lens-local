@@ -4,7 +4,7 @@
 from __future__ import annotations
 from common import decimal, now, write_private
 from datetime import date
-from financials import LABELS
+from financials import LABELS, comparable_period
 from deep_research import TOPIC_LABELS
 import json
 import re
@@ -103,8 +103,11 @@ def partial_summary_lines(result):
     named separately as a checklist, not silently dropped.
     """
     reasons = [str(reason) for reason in result.get('partial_reasons', []) if reason]
-    coverage = [str(item.get('reason')) for item in result.get('missing_items', [])
-                if isinstance(item, dict) and item.get('section') == 'coverage']
+    coverage = {}
+    for item in result.get('missing_items', []):
+        if isinstance(item, dict) and item.get('section') == 'coverage':
+            topic = str(item.get('reason') or '').removeprefix('미충족 주제: ')
+            coverage.setdefault(item.get('symbol') or '종목 미확인', []).append(topic)
     if result.get('preliminary'):
         lines = ['분석 단계: 중간 저장본 — 기술적 분석 진행 중이며 최종본이 아닙니다.']
     elif result.get('complete') and not reasons:
@@ -114,7 +117,10 @@ def partial_summary_lines(result):
     if reasons:
         lines += ['', '부분 완료 사유:', *('- ' + esc(reason) for reason in reasons)]
     if coverage:
-        lines += ['', f'미충족 검토 주제 {len(coverage)}개:', *('- ' + esc(item) for item in coverage)]
+        count = sum(map(len, coverage.values()))
+        lines += ['', f'<details><summary>미충족 검토 주제 {count}건 · {len(coverage)}종목</summary>', '',
+                  *(f"- {esc(symbol)} · {esc(', '.join(topics))}" for symbol, topics in coverage.items()),
+                  '', '</details>']
     return lines + ['']
 
 
@@ -139,11 +145,99 @@ def usage_summary_lines(result):
     return lines + ['']
 
 
+def portfolio_review_lines(review):
+    lines = ['## 포트폴리오 점검', '']
+    if review['status'] != 'ok':
+        return lines + ['집계 보류 · ' + esc(review['reason']), '']
+    holdings = review['holdings']
+    top = holdings[0]
+    coverage = review['coverage_pct']
+    gap = next((row for row in holdings if not row['issuer'] or not row['macro_link']), None)
+    if gap:
+        missing = [label for key, label in [('issuer', '종목 논점'), ('macro_link', '거시 연결')] if not gap[key]]
+        lines += [f"검토가 덜 된 종목 중 비중이 가장 큰 종목은 **{esc(gap['symbol'])} {gap['weight_pct']:.2f}%**입니다. "
+                  f"{'·'.join(missing)} 근거를 확인하세요.", '']
+    lines += [
+        f"가장 큰 보유 종목은 **{esc(top['symbol'])} {top['weight_pct']:.2f}%**입니다. "
+        f"이 종목만 10% 하락하면 주식 평가액은 {-top['isolated_loss_pct']:.2f}% 감소합니다.",
+        '',
+        f"- 상위 {min(3,len(holdings))}종목 합계 {review['top_three_pct']:.2f}% · "
+        f"달러 표시 자산 {review['usd_pct']:.2f}% · 집중도(HHI) {review['hhi']:.4f} · "
+        f"유효 종목 수 {review['effective_holdings']:.2f}개",
+        '- HHI는 비중(0~1) 제곱의 합입니다. 역수는 같은 집중도를 갖는 동일 비중 종목 수입니다. '
+        'ETF 편입 종목 중복과 종목 간 상관관계는 반영하지 않습니다.',
+        f"- 검토 통과 논점이 있는 비중 {coverage['issuer']:.2f}% · 거시 연결 {coverage['macro_link']:.2f}% · "
+        f"두 조건 모두 충족 {coverage['both']:.2f}% · 기술 지표 산출 {coverage['technical']:.2f}%",
+        '- 현금 제외 주식·ETF 내 비중입니다. 검토 범위는 분석 정확도나 투자 확률을 뜻하지 않습니다.',
+        *('- ' + esc(note) for note in review['notes']), '',
+        '### 비중 순 점검 목록', '',
+        '종목별 단독 하락은 환율과 나머지 가격을 고정한 가정입니다. 확인 조건은 검토를 통과한 하방 위험 논점을 우선 표시합니다.', '',
+        '| 종목 | 거래 통화 | 비중 | 단독 −10% 영향 | 미확인 항목 | 다음 확인 · 근거 |',
+        '|---|---|---:|---:|---|---|',
+    ]
+    for row in holdings:
+        missing = [label for key, label in [('issuer', '종목 논점'), ('macro_link', '거시 연결'),
+                                           ('technical', '기술 지표')] if not row[key]]
+        monitor = row['monitor']
+        check = (esc(monitor['text']) + ' ' + ', '.join(evidence_ref(i) for i in monitor['evidence_ids'])
+                 if monitor else '검토 통과 확인 조건 없음')
+        lines.append(f"| {esc(row['symbol'])} | {row['currency']} | {row['weight_pct']:.2f}% | "
+                     f"{row['isolated_loss_pct']:.2f}% | {', '.join(missing) or '—'} | {check} |")
+    if review['topic_gaps']:
+        lines += ['', '### 주제별 분석 공백', '',
+                  '전체 주식 평가액 대비 비중입니다. 주제별로 대상이 다르며 한 종목에 여러 공백이 있을 수 있습니다.', '',
+                  '| 주제 | 검토 대상 비중 | 통과 논점 없는 비중 |', '|---|---:|---:|']
+        for topic in review['topic_gaps']:
+            lines.append(f"| {esc(topic['label'])} | {topic['eligible_pct']:.2f}% | {topic['gap_pct']:.2f}% |")
+    if review['usd_shocks']:
+        lines += ['', '### 달러 표시 자산 민감도', '',
+                  '원화 표시 종목은 고정합니다. 달러 표시 종목의 원화 수익률은 (1 + 달러 가격 변동률) × (1 + 환율 변동률) − 1입니다. '
+                  '환헤지·기초자산·기업 영업 노출은 반영하지 않은 단순 환산 가정입니다.', '',
+                  '| 달러 가격 | 원/달러 환율 | 전체 주식 원화 평가액 변화 |', '|---:|---:|---:|']
+        for shock in review['usd_shocks']:
+            lines.append(f"| {shock['price_pct']:+d}% | {shock['fx_pct']:+d}% | {shock['portfolio_pct']:+.2f}% |")
+    return lines + ['']
+
+
+def historical_risk_lines(scenario, heading):
+    rows = scenario.get('historical_risk')
+    if not rows:
+        return []
+    lines = [heading + ' 현재 비중을 과거에 적용한 원화 수익과 위험', '',
+             '각 기간 시작에 보고서 비중으로 투자한 뒤 리밸런싱 없이 보유한 가상 경로입니다. '
+             '실제 계좌 수익률이나 예측이 아닙니다. 완료월 조정종가와 월말 환율 기준입니다.', '',
+             '| 기간 | 시작~종료 월말 | 누적 수익률 | 연환산 변동성 | 최대 낙폭 | 고점 → 저점 | 최저 수익 월 |',
+             '|---|---|---:|---:|---:|---|---|']
+    for row in rows:
+        vol = row['annualized_volatility']
+        drawdown = f"{row['peak_month']} → {row['trough_month']}" if row['peak_month'] else '—'
+        lines.append(f"| {row['months']}개월 | {row['start']}~{row['end']} | {row['cumulative_return']:+.2%} | "
+                     f"{format(vol, '.2%') if vol is not None else '—'} | {row['max_drawdown']:.2%} | {drawdown} | "
+                     f"{row['worst_month']} ({row['worst_month_return']:+.2%}) |")
+    lines += ['', '연환산 변동성은 12개월 이상 월수익률의 표본 표준편차에 √12를 곱했습니다. '
+              '월말 최대 낙폭은 월중 하락을 놓칠 수 있습니다. 연속 공통 이력이 있는 기간만 표시합니다.', '',
+              '| 누적 수익 기여도(%p) | 현지 가격·배당 | 환율 | 가격·환율 교차효과 |', '|---|---:|---:|---:|']
+    for row in rows:
+        lines.append(f"| {row['months']}개월 | {row['local_contribution']*100:+.2f} | "
+                     f"{row['fx_contribution']*100:+.2f} | {row['interaction_contribution']*100:+.2f} |")
+    focus = next((r for r in rows if r['months'] == 12), rows[-1])
+    lines += ['', f"**최근 {focus['months']}개월 종목별 기여도** · 시작 비중 × 원화 누적 수익률. 반올림으로 합계가 다를 수 있습니다.", '',
+              '| 종목 | 시작 비중 | 현지 누적 | 환율 변동 | 원화 누적 | 기여도(%p) |', '|---|---:|---:|---:|---:|---:|']
+    for item in sorted(focus['holdings'], key=lambda h: h['contribution']):
+        fx = f"{item['fx_return']:+.2%}" if item['currency'] == 'USD' else '—'
+        lines.append(f"| {esc(item['symbol'])} | {item['weight']:.2%} | {item['local_return']:+.2%} | "
+                     f"{fx} | {item['krw_return']:+.2%} | {item['contribution']*100:+.2f} |")
+    return lines + ['']
+
+
 def portfolio_scenario_summary(result, heading='##'):
     scenario = result.get('portfolio_scenarios')
     if not scenario:
         return []
-    lines = [heading + ' 포트폴리오 수익률 시나리오', '',
+    lines = historical_risk_lines(scenario, heading)
+    if (result.get('research_v2') or {}).get('link_repair'):
+        lines.insert(0, '기존 보고서의 과거 경로와 시나리오를 재사용했습니다. 이번 보유 비중과 다를 수 있습니다.\n')
+    lines += [heading + ' 포트폴리오 수익률 시나리오', '',
              '| 기간 | 과거 롤링 | 몬테카를로 |', '|---|---|---|']
     for row in scenario['horizons']:
         basis = '누적' if row['return_basis'] == 'cumulative' else '연환산(CAGR)'
@@ -191,6 +285,7 @@ def technical_summary(result):
     if not technical:
         return []
     histories = result.get('price_history_status') or {}
+    detail_rows, warnings = [], []
     lines = ['## 에이전트 4 · 기술적 분석', '',
              '기준일은 가격 이력의 마지막 거래일입니다. 지표의 가격 기준(원시/조정 여부)과 통화는 종목별로 기록합니다. '
              '지지/저항은 실제 윈도 길이의 종가 극값입니다.', '',
@@ -211,6 +306,15 @@ def technical_summary(result):
             if currency:
                 note += ' · ' + str(currency)
             levels = indicators.get('support_resistance') or {}
+            macd = indicators.get('macd') or {}
+            bands = indicators.get('bollinger') or {}
+            ratio = (indicators.get('volume') or {}).get('volume_ratio')
+            values = [symbol, macd.get('macd'), macd.get('signal'), macd.get('histogram'),
+                      bands.get('lower'), bands.get('upper'), ratio,
+                      levels.get('support'), levels.get('resistance')]
+            detail_rows.append('| ' + ' | '.join(esc(v) if v is not None else '—' for v in values) + ' |')
+            for warning in item.get('warnings') or []:
+                warnings.append(f"- {esc(symbol)} · {esc(warning)}")
             if levels.get('window_sessions'):
                 note += f" · 지지/저항 최근 {levels['window_sessions']}거래일 종가 극값"
             if history.get('reason'):
@@ -222,18 +326,162 @@ def technical_summary(result):
                  indicators.get('rsi_14'), moving.get('ma20'), moving.get('ma50'),
                  moving.get('ma200'), note]
         lines.append('| ' + ' | '.join(esc(cell if cell is not None else '—') for cell in cells) + ' |')
+    if detail_rows:
+        lines += ['', 'MACD(12·26·9), 볼린저 밴드(20일), 당일 거래량/20일 평균(배)과 종가 극값입니다. '
+                  '자료가 부족한 값은 —로 표시합니다.', '',
+                  '| 종목 | MACD | 신호선 | 히스토그램 | 밴드 하단 | 상단 | 거래량 배율 | 지지 | 저항 |',
+                  '|---|---:|---:|---:|---:|---:|---:|---:|---:|', *detail_rows]
+    if warnings:
+        lines += ['', '### 기술 지표 해석 시 주의사항', '', *warnings]
     return lines + ['']
 
 
+def _observations(rows):
+    """Use each dated value once. Never infer a zero or pick a conflicting revision."""
+    values = {}
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            day, value = date.fromisoformat(row['date']), decimal(row['value'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if day in values and values[day] != value:
+            return {}
+        values[day] = value
+    return values
+
+
+def _index_yoy(data, values, latest):
+    # The collector keeps only three observations. For price indices the
+    # exact year-ago observation also survives in the calculation inputs.
+    if (data.get('series_id') not in ('CPIAUCSL', 'PCEPI', 'PCEPILFE')
+            or data.get('frequency') != 'Monthly' or not re.match(r'^Index(?: |$)', str(data.get('units')))
+            or latest.year <= 1 or latest.day != 1):
+        return None
+    prior = latest.replace(year=latest.year - 1)
+    bases = {values[prior]} if prior in values else set()
+    for calculation in data.get('code_calculations') or []:
+        if isinstance(calculation, dict):
+            inputs = _observations(calculation.get('inputs'))
+            if inputs.get(latest) == values[latest] and prior in inputs:
+                bases.add(inputs[prior])
+    if len(bases) == 1 and values[latest] > 0:
+        base = bases.pop()
+        if base > 0:
+            return f"{(values[latest] / base - 1) * 100:+.2f}% ({prior} · {base})"
+    return None
+
+
+def _treasury_spread(treasuries):
+    """Only subtract like-for-like yields on the same observation date."""
+    if any(len(treasuries[key]) != 1 for key in ('DGS10', 'DGS2')):
+        return []
+    (long, long_id), (short, short_id) = (treasuries[key][0] for key in ('DGS10', 'DGS2'))
+    common = sorted(long.keys() & short.keys(), reverse=True)
+    if not common or max(long) != max(short):
+        return []
+    latest = common[0]
+    spread = (long[latest] - short[latest]) * 100
+    line = f'미국 국채 10년물 − 2년물 금리차는 {latest} 기준 **{spread:+.2f}bp**입니다.'
+    if len(common) > 1:
+        previous = common[1]
+        before = (long[previous] - short[previous]) * 100
+        line += f' 직전 공통 관측일 {previous}({before:+.2f}bp) 대비 {spread - before:+.2f}bp입니다.'
+    return ['', line + ' 100bp는 1%포인트입니다. ' + evidence_ref(long_id) + ' ' + evidence_ref(short_id)]
+
+
+def indicator_summary(sources):
+    rows = []
+    treasuries = {'DGS10': [], 'DGS2': []}
+    for source in sources:
+        if source.get('kind') != 'indicator':
+            continue
+        data = source_json(source)
+        values = _observations(data.get('observations'))
+        if not values:
+            continue
+        days = sorted(values, reverse=True)[:3]
+        observations = [f'{day} · {values[day]}' for day in days]
+        units = data.get('units') or '단위 미확인'
+        difference = '—'
+        if len(days) >= 2 and data.get('units'):
+            delta = values[days[0]] - values[days[1]]
+            delta_unit = '%포인트' if units in ('Percent', '%', 'Percentage Points') else units
+            difference = f'{delta:+} {delta_unit}'
+        series = str(data.get('series_id') or '')
+        fred = str(source.get('provider')).split(' / ')[0] == 'FRED'
+        if fred and series in treasuries and units == 'Percent' and data.get('frequency') == 'Daily':
+            treasuries[series].append((values, source['id']))
+        label = FRED_LABELS.get(series, source['title'])
+        details = [label, data.get('series_id'), data.get('frequency'), data.get('seasonal_adjustment')]
+        cells = [' · '.join(esc(item) for item in details if item), esc(units),
+                 *observations, *(['—'] * (3 - len(days))), esc(difference),
+                 (fred and _index_yoy(data, values, days[0])) or '—', evidence_ref(source['id'])]
+        rows.append('| ' + ' | '.join(cells) + ' |')
+    if not rows:
+        return ['표로 정리할 정량 지표 관측이 없습니다.', '']
+    return ['### 코드로 정리한 지표 관측', '',
+            'AI 해석이 보류돼도 관측값을 표시합니다. 날짜는 대상 기간이며 발표일과 다를 수 있습니다. '
+            '직전 대비 차이는 최근 값에서 직전 유효 관측값을 뺀 값입니다. '
+            '물가지수의 전년 동월 증감률은 같은 지수의 1년 전 값을 분모로 계산합니다. 수정치가 포함될 수 있습니다.', '',
+            '| 지표·주기·계절조정 | 단위 | 최근 관측 | 직전 관측 | 이전 관측 | 직전 대비 차이 | 전년 동월 증감률 (비교 기준) | 근거 |',
+            '|---|---|---|---|---|---:|---:|---|', *rows, *_treasury_spread(treasuries)]
+
+
+def _period(row):
+    return esc((row['start'] + ' ~ ' if row.get('start') else '') + row['end'])
+
+
+def financial_summary(records):
+    """Compare original facts without changing the evidence sent to the model."""
+    lines = [
+        '계정·기간 유형별 최신 금액을 원 통화 기본단위로 표시합니다. 환산·연율화하지 않았습니다. '
+        '전년 비교는 계정 태그·기간 유형·통화·연결 범위가 같고, 시작일과 종료일이 각각 357~374일 차이이면서 기간 길이 차이가 8일 이내일 때 계산합니다. '
+        '기말 시점 계정은 종료일만 비교합니다. '
+        '전년 값이 0 이하이면 금액 차이만 표시합니다. — 표시는 비교 자료 부족 또는 산출 제외를 뜻합니다.', '',
+        '| 계정 | 유형·범위 | 통화 | 최근 기간 | 최근 금액·근거 | 전년 동기·동일 시점 | 전년 금액·근거 | 증감액 | 증감률 |',
+        '|---|---|---|---|---:|---|---:|---:|---:|']
+    latest = {}
+    for row in sorted(records, key=lambda r: (r['end'], r['start']), reverse=True):
+        latest.setdefault((row['metric'], period_name(row), row['unit'], row['scope']), row)
+    for row in latest.values():
+        prior = comparable_period(row, records)
+        cells = [esc(LABELS.get(row['metric'], row['metric'])), esc(period_name(row)) + ' · ' + esc(row['scope']),
+                 esc(row['unit']), _period(row), amount(row['value']) + ' ' + evidence_ref(row['evidence_id'])]
+        if prior:
+            current, base = decimal(row['value']), decimal(prior['value'])
+            delta = current - base
+            cells += [_period(prior), amount(base) + ' ' + evidence_ref(prior['evidence_id']),
+                      ('+' if delta > 0 else '') + amount(delta),
+                      f'{(current / base - 1) * 100:+.2f}%' if base > 0 else '—']
+        else:
+            cells += ['—'] * 4
+        lines.append('| ' + ' | '.join(cells) + ' |')
+    return lines
+
+
+def _metric_inputs(metric, source_ids):
+    parts = []
+    for item in metric.get('inputs') or []:
+        if not isinstance(item, dict) or item.get('evidence_id') not in source_ids:
+            return '원자료 연결 미확인'
+        label = LABELS.get(item.get('metric'), item.get('metric'))
+        period = _period(item) + ' ' if item.get('end') and item['end'] != metric['end'] else ''
+        parts.append(f"{period}{esc(label)} {amount(item.get('value'))} {esc(item.get('unit'))} "
+                     + evidence_ref(item['evidence_id']))
+    return ' · '.join(parts) or '—'
+
+
 def render_deep_report(result,snapshot):
+    from portfolio_review import portfolio_review
     deep=result['research_v2'];q=deep['quality']
+    review = deep.get('portfolio_review') or portfolio_review(result, snapshot)
     lines=['<!-- markdownlint-disable MD033 -->', '', '# EQUITY LENS · 공시 기반 심층 리서치','',
         '작성: '+esc(result['created_at'])+' / 저장 보유 수량 기준: '+esc(snapshot['as_of']),'',
         '**자동 생성 리서치 초안. 자료 관측·계산과 AI 검토 통과 해석을 구분합니다.**',
-        '현재 공개자료를 사용합니다. 저장 수량 기준일의 과거 정보만 사용한 백테스트가 아닙니다. 현금 제외 주식 비중입니다.','',
+        '수집한 공개자료는 보유 기준일 이후 정보를 포함할 수 있습니다. 현금 제외 주식 비중입니다.','',
         f"종목 분석 {q['verified_companies']}/{q['companies']} · 기업–거시 연결 {q['linked_companies']}/{q['companies']} · 통과 논점 {q['accepted_insights']}개",'',
         *partial_summary_lines(result),
-        *usage_summary_lines(result),
+        *portfolio_review_lines(review),
         *portfolio_scenario_summary(result),
         '비중은 아래 시세 기준의 참고치입니다. 시세 갱신 실패 시 현재 비중이 아닙니다.', '',
         '| 종목 | 주식 내 비중 | 시세 기준 | 심층 분석 | 거시 연결 |','|---|---:|---|---|---|']
@@ -250,17 +498,7 @@ def render_deep_report(result,snapshot):
     lines+=['','## 전회 대비 새 공시','',esc(changes.get('note','비교 기준 없음'))]
     for key in changes.get('new_event_keys',[]):lines.append('- '+esc(key))
     lines+=['','## 독립 거시 분석','']
-    indicators = [(s, source_json(s)) for s in result['sources'] if s.get('kind') == 'indicator']
-    if any(d.get('observations') for _,d in indicators):
-        lines += ['### 코드로 정리한 지표 관측', '',
-                  '아래 값은 수집 자료의 관측치입니다. AI 해석 통과 여부와 별개이며 대상 기간은 발표일이 아닙니다.', '',
-                  '| 지표 | 대상 기간 | 값 | 단위 | 근거 |', '|---|---|---:|---|---|']
-        for source,data in indicators:
-            for row in data.get('observations', [])[:3]:
-                lines.append('| ' + ' | '.join([esc(FRED_LABELS.get(data.get('series_id'), source['title'])),
-                    esc(row['date']), esc(row['value']), esc(data.get('units')), evidence_ref(source['id'])]) + ' |')
-    else:
-        lines += ['표로 정리할 정량 지표 관측이 없습니다.', '']
+    lines += indicator_summary(result['sources'])
     macro_findings = result['macro']['report']['findings']
     lines += ['', '### 근거 검토를 통과한 거시 해석', '',
               f'검토 통과 논점 {len(macro_findings)}개', '']
@@ -277,6 +515,7 @@ def render_deep_report(result,snapshot):
         if result['macro']['status'] != 'ok':
             lines += ['- ' + esc(note) for note in result['macro']['report'].get('limitations', [])]
         lines += ['', '</details>', '']
+    source_ids = {source['id'] for source in result['sources']}
     for c in deep['companies']:
         symbol=c['symbol']
         is_fund = c.get('asset_type') == 'fund'
@@ -298,14 +537,7 @@ def render_deep_report(result,snapshot):
             lines+=['### 공식 재무수치','']
         if not is_fund and not c.get('records'):lines+=['정규화 가능한 공식 재무자료가 없거나 기업 재무 적용 대상이 아닙니다.','']
         elif not is_fund:
-            lines+=['금액은 원 통화 기본단위. 단일분기·누적·연간·시점 값을 구분하며 통화 변환·연율화를 하지 않았습니다.','',
-                '| 계정 | 시작 | 종료 | 기간 유형 | 범위 | 값 | 단위 | 근거 |',
-                '|---|---|---|---|---|---:|---|---|']
-            latest={}
-            for r in sorted(c['records'],key=lambda r:(r['end'],r['start']),reverse=True):
-                latest.setdefault((r['metric'],r['basis'],r['unit'],r['scope']),r)
-            for r in latest.values():
-                lines.append('| '+' | '.join([esc(LABELS.get(r['metric'],r['metric'])),esc(r['start'] or '시점'),r['end'],esc(period_name(r)),esc(r['scope']),amount(r['value']),r['unit'],evidence_ref(r['evidence_id'])])+' |')
+            lines += financial_summary(c['records'])
         # Retain source material for qualitative analysis even when a model abstains.
         # Never turn an issuer's plan or guidance into an achieved milestone.
         if not is_fund:
@@ -320,9 +552,11 @@ def render_deep_report(result,snapshot):
                     lines+=[esc(source['title'])+' · '+evidence_ref(source['id']),'','> '+esc(excerpt),'']
             lines+=['','### 코드로 계산한 지표','']
         if not is_fund and c.get('metrics'):
-            lines+=['| 지표 | 기간 | 유형 | 값 | 단위 | 근거 |','|---|---|---|---:|---|---|']
+            lines+=['| 지표 | 기간 | 유형·범위 | 값 | 단위 | 계산 입력·원자료 | 계산 근거 |','|---|---|---|---:|---|---|---|']
             for r in c['metrics']:
-                lines.append('| '+' | '.join([esc(r['label']),esc((r['start']+' ~ ' if r['start'] else '')+r['end']),esc(period_name(r)),amount(r['value']),esc(r['unit']),evidence_ref(r['evidence_id'])])+' |')
+                cells = [esc(r['label']), _period(r), esc(period_name(r)) + ' · ' + esc(r.get('scope') or '미확인'),
+                         amount(r['value']), esc(r['unit']), _metric_inputs(r, source_ids), evidence_ref(r['evidence_id'])]
+                lines.append('| ' + ' | '.join(cells) + ' |')
             if any('fcf' in r.get('name','').lower() for r in c['metrics']):
                 lines+=['','FCF 참고치는 영업현금흐름에서 유형자산 취득 현금유출만 차감합니다. 회사가 발표한 FCF와 다를 수 있습니다. 금융업 해석에는 별도 검토가 필요합니다.']
         elif not is_fund:lines+=['기간·통화·계정 조건이 맞는 계산 입력이 부족하거나 계산 적용 대상이 아닙니다.']
@@ -383,6 +617,7 @@ def render_deep_report(result,snapshot):
                 lines+=['  - '+evidence_ref(quote['evidence_id'])+' / '+esc(quote['field'])+': '+esc(text[:240])+(' … (전문은 보고서 JSON)' if len(text)>240 else '')]
         lines+=['','</details>','']
     lines += technical_summary(result)
+    lines += usage_summary_lines(result)
     lines+=['## 수집·분석 한계','',*('- '+esc(w) for w in list(dict.fromkeys(result['warnings']+deep.get('limits',[])))),'',
             '## 전체 근거 목록','', '공시 접수 목록은 본문 분석 근거와 구분됩니다. 전체 원문 발췌와 계산 입력은 동일 실행의 reports/*.json에 보존됩니다. 아래는 출처 색인입니다.','']
     for s in result['sources']:

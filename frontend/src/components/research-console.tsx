@@ -10,6 +10,7 @@ import {Empty,EmptyHeader,EmptyTitle,EmptyDescription} from "@/components/ui/emp
 import {Skeleton} from "@/components/ui/skeleton";
 import {Toaster,toast} from "sonner";
 import {FinancialEvidence,FindingText} from "./report-evidence";
+import {PortfolioReview,HistoricalRisk} from "./portfolio-review";
 import {PortfolioScenariosSection} from "./portfolio-scenarios";
 import {TechnicalAnalysisSection} from "./technical-analysis";
 import {AppShell} from "./app-shell";
@@ -224,7 +225,12 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
    {r&&<p className="px-4 pt-3 text-xs leading-5 text-slate-500">이 보고서는 정보 제공과 개인 리서치 기록을 위한 것이며, 투자 자문이나 특정 종목의 매수·매도 추천이 아닙니다.</p>}
    {r&&<div className="px-4 pt-4"><SectionDiagnosticsPanel report={r}/></div>}
    <Tabs value={role} onValueChange={v=>setRole(v as Role)}><TabsList variant="line" className="report-tabs">{agentRoles.map(key=><TabsTrigger key={key} value={key}>{labels[key].number} {labels[key].tab}</TabsTrigger>)}</TabsList>{researchRoles.map(key=><TabsContent key={key} value={key} className="report-content">{r?<><div className="summary-box"><span className="micro-label">{r[key].status==="failed"?"ANALYSIS UNAVAILABLE":"RESEARCH BRIEF"}{demo&&" · DEMO"}</span><p className="whitespace-pre-line">{r[key].report.summary}</p></div>
-    {key==="synthesis"&&r.portfolio_scenarios&&<PortfolioScenariosSection data={r.portfolio_scenarios}/>}
+    {key==="portfolio"&&<PortfolioReview raw={r.research_v2?.portfolio_review} onSource={setSourceIds}/>}
+    {key==="synthesis"&&r.portfolio_scenarios&&<>
+      {!!r.research_v2?.link_repair&&<p>과거 경로와 시나리오는 복구 전 보고서 비중 기준입니다.</p>}
+      <HistoricalRisk rows={r.portfolio_scenarios.historical_risk}/>
+      <PortfolioScenariosSection data={r.portfolio_scenarios}/>
+    </>}
     {key==="portfolio"&&<FinancialEvidence raw={r.research_v2?.companies} onSource={id=>setSourceIds([id])}/>}
     {r[key].report.findings.map((f,i)=><article className="finding" key={i}><div className="finding-title"><h3>{f.subject}</h3><span className="quiet-badge">{({fact:"사실",inference:"해석",scenario:"조건부 시나리오"})[f.kind]}</span></div><FindingText claim={f.claim}/><div className="counterpoint"><span>반대 설명</span><p>{f.counterpoint}</p><span>재검토 조건</span><p>{f.revisit_when}</p></div><div className="finding-bottom"><button onClick={()=>setSourceIds(f.evidence_ids)} className="source-button"><Link2 size={14}/>근거 {f.evidence_ids.length}개 보기<ArrowUpRight size={13}/></button><span className="meta">모델 자체 신뢰도 {({low:"낮음",medium:"보통",high:"높음"})[f.confidence]}</span></div></article>)}
     {!!r[key].report.conflicts.length&&<div className="conflicts"><h3><Layers3 size={16}/>두 분석의 충돌 지점</h3>{r[key].report.conflicts.map((c,i)=><div key={i}><h4>{c.issue}</h4><div className="conflict-views"><p><span>기업 관점</span>{c.portfolio_view}</p><p><span>거시 관점</span>{c.macro_view}</p></div><p className="conflict-assessment">{c.assessment}</p></div>)}</div>}

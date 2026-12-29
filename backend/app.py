@@ -122,6 +122,8 @@ def save_report(result, snapshot, output, demo=False, *, existing_path=None):
     state=None
     if result.get('research_v2'):
         from research_render import update_changes
+        from portfolio_review import attach_portfolio_review
+        attach_portfolio_review(result, snapshot)
         # Compute the change list for rendering, but only a final save
         # advances the comparison baseline. A preliminary (pre-technical)
         # save that crashes must not consume the baseline.

@@ -52,10 +52,9 @@ STALE_SERIES_DAYS = 10
 PRICE_BASIS_RAW = '원시 종가(배당·분할 미조정)'
 PRICE_BASIS_UNCONFIRMED = '공급처 종가(조정 여부 미확인)'
 CACHE_DIR_NAME = "price_history_cache"
-# v4 records carry complete_through: only completed sessions are cached,
-# so a partial intraday bar can never be frozen as a final close.
-# Earlier records may contain exactly that, so they are not read.
-CACHE_VERSION = 4
+# v5 keeps the provider's raw currency in the cache. Older entries could
+# carry a listing-based guess indistinguishable from a confirmed currency.
+CACHE_VERSION = 5
 YAHOO_SOURCE = "Yahoo Finance chart"
 # A session this far in the future is a clock/data error, not a quote.
 _FUTURE_TOLERANCE_SECONDS = 300
@@ -451,8 +450,9 @@ def _check_identity(parsed, symbol, yahoo_symbol, market):
     if expected and currency and currency != expected:
         raise ValueError(f"통화 불일치: 응답 {currency} != 기대 {expected}")
     if expected and not currency:
-        parsed["currency"] = expected
-        parsed["currency_inferred"] = True
+        # Only for displaying technical indicators. Keep the provider field
+        # empty in both local and hosted caches so a read repeats this check.
+        parsed["inferred_currency"] = expected
 
 
 def _missing(symbol: str, yahoo_symbol: str, reason: str, attempts: int) -> dict:
@@ -473,7 +473,10 @@ def _history(symbol, yahoo_symbol, parsed, provider, attempts, chart_range, *, c
         # Explicit, never silent: today's still-open session was present
         # in the provider payload and was not adopted as a close.
         result["partial_session_excluded"] = parsed["partial_session_excluded"]
-    result["currency"] = parsed.get("currency")
+    result["currency"] = parsed.get("currency") or parsed.get("inferred_currency")
+    if parsed.get("inferred_currency"):
+        result["currency_inferred"] = True
+        note = " · ".join(filter(None, (note, "공급처 통화 정보가 없어 상장 시장 기준으로 통화를 추정했습니다.")))
     result["price_basis"] = PRICE_BASIS_RAW if provider == YAHOO_SOURCE else PRICE_BASIS_UNCONFIRMED
     if provider == YAHOO_SOURCE:
         result.update(adjusted_closes=parsed.get("adjusted_closes"),

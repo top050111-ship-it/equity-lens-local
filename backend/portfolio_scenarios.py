@@ -1,6 +1,6 @@
 # Copyright (C) 2026 Seungbeom Hong
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Monthly, buy-and-hold return distributions for a valued portfolio snapshot."""
+"""Monthly buy-and-hold paths and return distributions for a valued snapshot."""
 from __future__ import annotations
 
 import math
@@ -9,11 +9,13 @@ from dataclasses import dataclass
 from datetime import date, timezone
 from decimal import Decimal
 from random import Random
+from statistics import stdev
 
 from common import decimal, stamp
 from price_history import YAHOO_SOURCE
 
 HORIZONS = (12, 60, 120)
+TRAILING_MONTHS = (1, 3, 6, 12, 36, 60, 120)
 BASE_CURRENCY = 'KRW'
 FX_SYMBOL = 'KRW=X'  # KRW per USD
 MONTH_END_LAG_DAYS = 7
@@ -102,14 +104,18 @@ def _month_end_levels(history, key, cutoff):
             and math.isfinite(value) and value > 0}
 
 
-def _price_levels(history, cutoff, *, currency, fx=False, trusted_source=YAHOO_SOURCE):
+def _price_levels(history, cutoff, *, symbol, currency, fx=False, trusted_source=YAHOO_SOURCE):
     if history.get('status') != 'ok':
         return {}, history.get('reason') or '가격 이력 공급 응답을 확보할 수 없습니다.'
     if history.get('source') != trusted_source:
         detail = history.get('extended_history_reason')
         reason = 'USD/KRW 출처를 검증할 수 없습니다.' if fx else '배당·분할 조정종가를 검증할 수 없는 출처입니다.'
         return {}, reason + (f' 장기 조회 실패 ({detail}).' if detail else '')
+    if history.get('symbol', symbol) != symbol:
+        return {}, '요청한 종목 또는 환율과 가격 이력의 심볼이 일치하지 않습니다.'
     instruments = ('CURRENCY',) if fx else ('EQUITY', 'ETF')
+    if history.get('currency_inferred'):
+        return {}, '공급처가 거래 통화를 제공하지 않아 추정 통화로 수익률을 계산하지 않았습니다.'
     if history.get('currency') != currency or history.get('instrument_type') not in instruments:
         return {}, 'Yahoo 응답의 거래 통화 또는 상품 유형이 일치하지 않거나 확인되지 않습니다.'
     if not history.get('exchange_timezone'):
@@ -135,6 +141,63 @@ def _missing_months(months, levels):
 
 def _compound_columns(rows):
     return tuple(math.prod(column) for column in zip(*rows))
+
+
+def _historical_window(months, end, weights, levels_by_asset, usd_levels, fx_levels):
+    """Hypothetical trailing path, using the latest portfolio weights only at inception.
+
+    Returns, weights and contributions are fractions. Each holding's cumulative
+    KRW return splits into local return + FX return + their interaction.
+    """
+    start = end - months
+    # Price each asset relative to its own starting level. Applying the same
+    # weights to successive one-month returns would rebalance every month.
+    path = [math.fsum(weights[symbol] * (levels[month] / levels[start])
+                      for symbol, levels in levels_by_asset.items())
+            for month in range(start, end + 1)]
+    if any(not math.isfinite(value) or value <= 0 for value in path):
+        raise ArithmeticError('invalid historical portfolio value')
+    returns = []
+    peak = 0
+    drawdown = 0.0
+    peak_month = trough_month = None
+    for index in range(1, len(path)):
+        returns.append(path[index] / path[index - 1] - 1)
+        if path[index] > path[peak]:
+            peak = index
+        decline = path[index] / path[peak] - 1
+        if decline < drawdown and decline < -1e-12:
+            drawdown = decline
+            peak_month = _month_label(start + peak)
+            trough_month = _month_label(start + index)
+    worst = returns.index(min(returns))
+    holdings = []
+    for symbol, levels in levels_by_asset.items():
+        krw = levels[end] / levels[start] - 1
+        if symbol in usd_levels:
+            local = usd_levels[symbol][end][1] / usd_levels[symbol][start][1] - 1
+            fx = fx_levels[end][1] / fx_levels[start][1] - 1
+        else:
+            local, fx = krw, 0.0
+        if not all(math.isfinite(rate) for rate in (krw, local, fx, local * fx)):
+            raise ArithmeticError('non-finite currency attribution')
+        holdings.append({'symbol': symbol, 'currency': 'USD' if symbol in usd_levels else BASE_CURRENCY,
+                         'weight': weights[symbol], 'local_return': local, 'fx_return': fx,
+                         'krw_return': krw, 'contribution': weights[symbol] * krw})
+    volatility = stdev(returns) * math.sqrt(12) if months >= 12 else None
+    if volatility is not None and not math.isfinite(volatility):
+        raise ArithmeticError('non-finite historical volatility')
+    return {
+        'months': months, 'start': _month_label(start), 'end': _month_label(end),
+        'cumulative_return': math.fsum(h['contribution'] for h in holdings),
+        'annualized_volatility': volatility,
+        'max_drawdown': drawdown, 'peak_month': peak_month, 'trough_month': trough_month,
+        'worst_month': _month_label(start + worst + 1), 'worst_month_return': returns[worst],
+        'local_contribution': math.fsum(h['weight'] * h['local_return'] for h in holdings),
+        'fx_contribution': math.fsum(h['weight'] * h['fx_return'] for h in holdings),
+        'interaction_contribution': math.fsum(h['weight'] * h['local_return'] * h['fx_return'] for h in holdings),
+        'holdings': holdings,
+    }
 
 
 def _rolling_factors(rows, months):
@@ -202,7 +265,7 @@ def scenario_report(snapshot, report_as_of, *, status='unavailable', reason=None
         'coverage_scope': ('스냅샷에 명시된 전체 평가금액' if explicit_total else '스냅샷에 기록된 종목 전체 평가금액'),
         'last_completed_month': _month_label(_month(cutoff) - 1) if cutoff else None,
         'history_months': 0, 'history_start': None, 'history_end': None, 'history_limit': None,
-        'price_sources': [], 'fx_source': None,
+        'price_sources': [], 'fx_source': None, 'historical_risk': [],
         'assumptions': list(ASSUMPTIONS),
         'settings': {'block_months': settings.block_months, 'paths': settings.paths,
                      'seed': settings.seed, 'min_rolling_windows': settings.min_rolling_windows,
@@ -247,6 +310,8 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
         return {**result, 'reason': '보고서 기준일 이전의 보유·평가 기준 시각을 확인할 수 없습니다.'}
 
     positions = sorted(snapshot.get('positions', []), key=lambda row: row['symbol'])
+    if len({row['symbol'] for row in positions}) != len(positions):
+        return {**result, 'reason': '보유 종목 코드가 중복되어 비중을 확인할 수 없습니다.'}
     equity = _amount(snapshot.get('calculated_equity_value_krw'))
     total = _amount(snapshot.get('total_portfolio_value_krw')) if (
         snapshot.get('total_portfolio_value_krw') is not None) else equity
@@ -260,12 +325,13 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
     fx_reason = None
     if any(row.get('currency') == 'USD' for row in positions):
         fx_history = fx_history or {}
-        fx_levels, fx_reason = _price_levels(fx_history, cutoff, currency=BASE_CURRENCY, fx=True, trusted_source=trusted_source)
+        fx_levels, fx_reason = _price_levels(fx_history, cutoff, symbol=FX_SYMBOL, currency=BASE_CURRENCY,
+                                             fx=True, trusted_source=trusted_source)
         missing = _missing_months(required, fx_levels)
         result['fx_source'] = _source_summary('USD/KRW', fx_history, fx_levels, fx_reason or (
             f'환율 월말 관측 누락 ({missing})' if missing else None))
 
-    levels_by_asset, values = {}, {}
+    levels_by_asset, usd_levels, values = {}, {}, {}
     unknown_valuation = False
     covered = position_total = Decimal(0)
     for position in positions:
@@ -287,7 +353,7 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
             reason = '보고서 기준 시각 이후의 가격 또는 환율이 평가금액에 포함되었습니다.'
             unknown_valuation = True
         if not reason:
-            levels, reason = _price_levels(history, cutoff, currency=currency, trusted_source=trusted_source)
+            levels, reason = _price_levels(history, cutoff, symbol=symbol, currency=currency, trusted_source=trusted_source)
         missing = _missing_months(required, levels)
         if not reason and missing:
             reason = f'조정종가 월말 관측 누락 ({missing})'
@@ -299,6 +365,8 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
         if not reason:
             covered += value
             values[symbol] = value
+            if currency == 'USD':
+                usd_levels[symbol] = levels
             levels_by_asset[symbol] = {month: close * (fx_levels[month][1] if currency == 'USD' else 1)
                                       for month, (_, close) in levels.items()
                                       if currency != 'USD' or month in fx_levels}
@@ -320,12 +388,19 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
     if result['fx_source'] is not None and first - 1 not in fx_levels:
         excluded.append('USD/KRW')
     limit = f'{_month_label(first - 1)} 월말 자료 부재로 이전 구간을 연결하지 않았습니다. ({", ".join(excluded)})'
-    rows = [tuple(levels[month] / levels[month - 1] for levels in levels_by_asset.values())
-            for month in range(first + 1, latest + 1)]
-    if any(not math.isfinite(gross) or gross <= 0 for row in rows for gross in row):
-        raise ArithmeticError('invalid monthly gross return')
-    horizons = _calculate_horizons(rows, tuple(float(value / total) for value in values.values()), settings)
+    try:
+        rows = [tuple(levels[month] / levels[month - 1] for levels in levels_by_asset.values())
+                for month in range(first + 1, latest + 1)]
+        if any(not math.isfinite(gross) or gross <= 0 for row in rows for gross in row):
+            raise ArithmeticError('invalid monthly gross return')
+        weights = {symbol: float(value / total) for symbol, value in values.items()}
+        horizons = _calculate_horizons(rows, tuple(weights.values()), settings)
+        historical_risk = [_historical_window(months, latest, weights, levels_by_asset, usd_levels, fx_levels)
+                           for months in TRAILING_MONTHS if months <= len(rows)]
+    except ArithmeticError:
+        return {**result, 'reason': '가격·환율 변동이 계산 가능한 범위를 벗어나 수익률 산출을 보류했습니다.'}
     completed = sum(row[method]['status'] == 'ok' for row in horizons for method in ('rolling', 'monte_carlo'))
     status = 'completed' if completed == 6 else 'partial' if completed else 'unavailable'
-    return {**result, 'status': status, 'horizons': horizons, 'history_months': len(rows),
+    return {**result, 'status': status, 'horizons': horizons, 'historical_risk': historical_risk,
+            'history_months': len(rows),
             'history_start': _month_label(first), 'history_end': _month_label(latest), 'history_limit': limit}

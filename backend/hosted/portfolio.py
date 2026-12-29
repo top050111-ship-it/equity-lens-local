@@ -73,7 +73,8 @@ class Portfolio(StrictModel):
         return self
 
     def freeze(self):
-        at = self.as_of.isoformat() + "T00:00:00+00:00"
+        # The input is a Korean calendar day, also before 09:00 KST.
+        at = self.as_of.isoformat() + "T00:00:00+09:00"
         positions = [{"symbol": row.symbol, "name": row.symbol, "market": row.market, "currency": row.currency,
                       "asset_type": row.asset_type, "price_source": "사용자 입력", "price_at": at,
                       "price_quality": "입력 기준일"} for row in self.positions]
