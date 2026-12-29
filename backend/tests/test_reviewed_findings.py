@@ -110,3 +110,12 @@ class SynthesisContextTests(unittest.TestCase):
                                      [finding('macro with shared citation',['S','M','B']), finding('macro only',['M'])],
                                      sources, {'link_char_budget':300,'profile':'ollama'})
         self.assertEqual(payload['source_groups'], {'portfolio': [], 'macro': []})
+
+    def test_repeated_source_rows_do_not_expand_the_budgeted_payload(self):
+        sources = [source('A'), source('M')]
+        arguments = ([finding('issuer',['A'])], [finding('macro',['M'])])
+        settings = {'link_char_budget':200,'profile':'ollama'}
+        payload = synthesis_evidence(*arguments, sources * 32, settings)
+        self.assertEqual(payload['sources'], sources)
+        with self.assertRaisesRegex(ValueError, '다른 내용'):
+            synthesis_evidence(*arguments, sources + [source('A', 'conflicting content')], settings)

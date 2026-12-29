@@ -20,7 +20,7 @@ from deep_research import (Insight, aggregate, analyze_issuer, as_finding, resea
                            synthesis_evidence, validate_deep_result)
 from remaining_fixes import linkage_issues, repair_synthesis
 from model_runtime import CODEX_USAGE_LIMIT, codex_usage_limited, runtime_info
-from research_runtime import record_section_status
+from research_runtime import attach_usage, record_section_status
 
 ISSUER_FIELDS = ('insights', 'quality_audit', 'source_budget', 'analyzed_source_ids',
                  'status', 'diagnostic_draft', 'coverage', 'warnings', 'failure_code')
@@ -274,9 +274,17 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
     result['run_id'] = 'link-repair-' + result['created_at'].replace(':', '').replace('.', '')
     new_calls = copy.deepcopy(getattr(model, 'telemetry', [])[start_call:])
     deep.setdefault('model_calls', []).extend(new_calls)
+    diagnostics = result.setdefault('diagnostics', {})
+    # model_calls is cumulative history. Prices, budgets and response models
+    # are specific to one run and may use different providers across repairs.
+    source_budget = result.pop('budget', None)
+    diagnostic_budget = diagnostics.pop('budget', None)
     deep['link_repair'] = {'at': result['created_at'], 'source_created_at': previous['created_at'],
         'source_run_id': previous.get('run_id'), 'repairs': repairs, 'issuer_repairs': issuer_repairs,
         'source_runtime': copy.deepcopy(previous.get('diagnostics', {}).get('runtime')),
+        'usage_scope': 'link_repair', 'source_model': result.get('model'),
+        'source_usage': result.get('usage') or diagnostics.get('usage') or deep.get('usage'),
+        'source_budget': source_budget or diagnostic_budget,
         'remaining_symbols': remaining,
         'calls_added': len(new_calls), 'sources_recollected': False,
         'model': {'backend': getattr(model, 'backend', 'test-double'), 'model': getattr(model, 'model', 'test-double')},
@@ -284,7 +292,11 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
                       'technical analysis', 'price history'],
         'provider_limit': CODEX_USAGE_LIMIT if usage_limited else None,
         'patch_sha256': hashlib.sha256(Path(__file__).with_name('remaining_fixes.py').read_bytes()).hexdigest()}
-    result.setdefault('diagnostics', {})['runtime'] = runtime_info()
+    diagnostics['runtime'] = runtime_info()
+    attach_usage(result, model, new_calls)
+    usage_note = '모델 사용량과 비용에는 이번 복구에서 기록한 호출만 포함됩니다.'
+    if usage_note not in result.setdefault('warnings', []):
+        result['warnings'].append(usage_note)
     # Runtime invariants protect the scope even if the implementation changes.
     for old, new in zip(original['research_v2']['companies'], companies):
         preserved_keys = set(old) - set(LINK_FIELDS)

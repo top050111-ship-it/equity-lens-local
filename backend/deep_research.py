@@ -333,17 +333,20 @@ def _within_link_budget(sizes, budget):
 
 def synthesis_evidence(issuer_findings, macro_findings, sources, settings):
     """Budget complete reviewed claims with separately attributable sources."""
+    from agents import checked_sources
+
     keys = ('portfolio', 'macro')
     sides = dict(zip(keys, (issuer_findings, macro_findings)))
-    by_id = {source['id']: source for source in sources}
+    cited = [{eid for finding in sides[key] for eid in finding['evidence_ids']} for key in keys]
+    cited_ids = cited[0] | cited[1]
+    by_id = {source['id']: source for source in checked_sources(s for s in sources if s['id'] in cited_ids)}
     candidates = {
         key: [(finding, set(finding['evidence_ids'])) for finding in findings
               if finding['evidence_ids'] and set(finding['evidence_ids']) <= by_id.keys()]
         for key, findings in sides.items()
     }
-    cited = [{eid for finding in sides[key] for eid in finding['evidence_ids']} for key in keys]
     shared = cited[0] & cited[1]
-    sizes = {eid: _evidence_sizes(by_id[eid]) for eid in (cited[0] | cited[1]) & by_id.keys()}
+    sizes = {eid: _evidence_sizes(source) for eid, source in by_id.items()}
     budget = _link_budget(settings)
     limit_per_side = 4 if settings['profile'] == 'openai' else 2
 
@@ -374,7 +377,7 @@ def synthesis_evidence(issuer_findings, macro_findings, sources, settings):
     return {
         **{key + '_agent': {'findings': [{field: candidates[key][i][0][field] for field in fields}
                                         for i in sorted(selected[key])]} for key in keys},
-        'sources': [source for source in sources if source['id'] in retained['portfolio'] | retained['macro']],
+        'sources': [source for eid, source in by_id.items() if eid in retained['portfolio'] | retained['macro']],
         # Shared documents remain available as context. They cannot serve
         # as the separately attributable observation of either side.
         'source_groups': {key: sorted(retained[key] - shared) for key in keys},

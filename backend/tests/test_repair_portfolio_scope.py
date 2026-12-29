@@ -5,7 +5,8 @@ from unittest.mock import patch
 
 from portfolio_scenarios import calculate_scenarios, FX_SYMBOL
 from repair_saved_links import repair_result
-from research_render import render_deep_report
+from research_render import render_deep_report, usage_summary_lines
+from research_runtime import attach_usage
 from server import report
 from tests import test_remaining_fixes as fixtures
 from tests.test_portfolio_scenarios import REPORT_AT, SETTINGS, snapshot, synthetic_history
@@ -117,6 +118,51 @@ class RepairPortfolioScopeTests(unittest.TestCase):
         self.assertEqual(repaired, repair_result(repaired, self.model, snapshot=expanded))
         self.model.analyze.assert_not_called()
         self.model.research.assert_not_called()
+
+    def test_repair_usage_counts_only_new_calls_and_preserves_source_run(self):
+        prior = [{'status': 'validated', 'model': 'local-model', 'input_tokens': 900}]
+        self.previous['research_v2']['model_calls'] = prior
+        self.model.backend, self.model.model = 'ollama', 'local-model'
+        attach_usage(self.previous, self.model, prior)
+        self.previous['budget'] = self.previous['diagnostics']['budget'] = {'caps': {'max_calls': 5}}
+        before = deepcopy(self.previous)
+        self.model.backend, self.model.model = 'openai', 'paid-model'
+        self.model.telemetry = [{'status': 'validated', 'cost_usd': '99'}]
+
+        def analyze(role, payload):
+            self.model.telemetry.append({'status': 'validated', 'model': 'paid-model',
+                                         'response_model': 'paid-version', 'cost_usd': '0.12',
+                                         'input_tokens': 15, 'output_tokens': 4})
+            return fixtures.report([fixtures.item()])
+
+        self.model.analyze.side_effect = analyze
+        result = repair_result(self.previous, self.model, snapshot=self.valued)
+        self.assertEqual(before, self.previous)
+        deep = result['research_v2']
+        repair = deep['link_repair']
+        self.assertEqual(repair['usage_scope'], 'link_repair')
+        for key in ('usage', 'model', 'budget'):
+            self.assertEqual(repair['source_' + key], before[key])
+        self.assertEqual(deep['model_calls'], prior + self.model.telemetry[1:])
+        self.assertEqual(result['model']['response_models'], ['paid-version'])
+        for section in (result, result['diagnostics'], deep, report(result)):
+            self.assertEqual(section['usage']['calls'], 1)
+            self.assertEqual(section['usage']['input_tokens'], 15)
+            self.assertEqual(section['usage']['provider_cost_usd'], '0.12')
+            self.assertNotIn('budget', section)
+        self.assertTrue(any('이번 복구' in s for s in result['warnings']))
+        lines = '\n'.join(usage_summary_lines(result))
+        self.assertIn('$0.12', lines)
+        self.assertNotIn('예산 상한', lines)
+
+    def test_missing_repair_telemetry_is_unmeasured_instead_of_prior_local_cost(self):
+        self.previous['diagnostics'] = {'usage': {'calls': 4, 'backend': 'ollama', 'provider_cost_usd': '0'}}
+        self.model.backend = 'openai'
+        result = repair_result(self.previous, self.model, snapshot=self.valued)
+        self.assertEqual(result['research_v2']['link_repair']['source_usage'], self.previous['diagnostics']['usage'])
+        self.assertEqual(result['usage']['calls'], 0)
+        self.assertIsNone(result['usage']['provider_cost_usd'])
+        self.assertIn('미측정', '\n'.join(usage_summary_lines(result)))
 
     def test_later_attempt_rechecks_scope_without_latching_an_old_partial(self):
         expanded = snapshot(('RKLB', 'USD', 10, 1), ('005930', 'KRW', 90, 1))

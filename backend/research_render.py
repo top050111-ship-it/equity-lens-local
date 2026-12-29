@@ -128,7 +128,9 @@ def usage_summary_lines(result):
     """Model usage/cost section; unmeasured cost is never shown as zero."""
     from model_usage import usage_lines
     summary = result.get('usage') or (result.get('diagnostics') or {}).get('usage')
-    lines = ['## 모델 사용량·비용', '']
+    repair = (result.get('research_v2') or {}).get('link_repair') or {}
+    heading = '이번 복구의 모델 사용량·비용' if repair.get('usage_scope') == 'link_repair' else '모델 사용량·비용'
+    lines = ['## ' + heading, '']
     lines += ['- ' + esc(line) for line in usage_lines(summary, result.get('model'))]
     budget = result.get('budget') or (result.get('diagnostics') or {}).get('budget')
     if isinstance(budget, dict) and budget.get('caps'):
