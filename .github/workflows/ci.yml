@@ -3,6 +3,8 @@ name: Report regression checks
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -25,6 +27,43 @@ jobs:
       - run: python doctor.py
       - run: python -m unittest discover -s tests
       - run: python -m unittest discover -s hosted/tests -t .
+      # Coverage is a measurement, not a gate: the plain unittest steps
+      # above decide pass/fail, and this re-run only reports how much
+      # backend code the suites exercised.  It must never turn a green
+      # build red, so the step is continue-on-error and sets no
+      # fail-under threshold.  But a failed coverage run must not vanish
+      # quietly either: both runs' exit codes are captured (the
+      # `|| status=$?` form keeps `bash -e` from aborting the step
+      # before the summary is written), the second suite still runs
+      # when the first fails, and any failure is written to the step
+      # summary plus a ::warning:: annotation, with the figures marked
+      # partial.  The omit patterns are relative to backend/ (this
+      # job's working directory) and were verified against coverage
+      # 7.x locally: tests/* and hosted/tests/* are excluded from the
+      # report while backend and hosted/ modules are measured.
+      - name: Backend coverage (informational)
+        continue-on-error: true
+        run: |
+          backend_status=0
+          python -m coverage run --source=. --omit='tests/*,hosted/tests/*' -m unittest discover -s tests || backend_status=$?
+          hosted_status=0
+          python -m coverage run --append --source=. --omit='tests/*,hosted/tests/*' -m unittest discover -s hosted/tests -t . || hosted_status=$?
+          {
+            echo '## Backend coverage (informational, not a gate)'
+            echo
+            if [ "$backend_status" -ne 0 ] || [ "$hosted_status" -ne 0 ]; then
+              echo "> **Coverage run failed** (backend tests exit $backend_status, hosted tests exit $hosted_status)."
+              echo "> The figures below may be partial or missing; the plain unittest steps above remain the pass/fail gate."
+              echo
+            fi
+            python -m coverage report --format=markdown --skip-covered || echo '_Coverage report unavailable (no usable coverage data)._'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$backend_status" -ne 0 ] || [ "$hosted_status" -ne 0 ]; then
+            echo "::warning title=Backend coverage run failed::backend tests exit $backend_status, hosted tests exit $hosted_status; see the step summary. Coverage is informational and does not gate this build."
+          fi
+          python -m coverage report --skip-covered || echo 'Coverage report unavailable (no usable coverage data).'
+          # Informational only: never fail the job from this step.
+          exit 0
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -45,3 +84,4 @@ jobs:
       - run: node --experimental-transform-types --test tests/hosted-contracts.mjs ../deployment/sites/tests.mjs
       - run: pnpm run build && pnpm run build:public && pnpm run build:hosted
       - run: test -f dist-hosted/hosted.html && git diff --exit-code -- dist dist-public
+
