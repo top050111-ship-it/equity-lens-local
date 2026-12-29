@@ -1,0 +1,29 @@
+.portfolio-check {
+  margin: 1rem 0;
+  padding: 1rem;
+  border: 1px solid #d9e1e8;
+  border-radius: .75rem;
+  color: #243e61;
+  font-size: .85rem;
+  line-height: 1.6;
+  min-width: 0;
+}
+.portfolio-check h3 {font-size: 1rem; font-weight: 650}
+.portfolio-check p {margin: .4rem 0; color: #475569; font-size: .82rem}
+.portfolio-check p.review-note {color: #854d0e}
+.portfolio-check dl {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr)); gap:.6rem; margin:.9rem 0}
+.portfolio-check dl div {padding:.6rem; background:#f1f5f9; border-radius:.45rem}
+.portfolio-check dt {font-size:.76rem}
+.portfolio-check dd {font-size:1.1rem; font-weight:650; margin:0}
+.portfolio-check details {border-top:1px solid #e2e8f0; margin-top:.75rem; padding-top:.6rem}
+.portfolio-check summary {cursor:pointer; font-weight:600}
+.portfolio-check .review-scroll {max-width:100%; overflow-x:auto}
+.portfolio-check table {width:100%; font-size:.8rem; border-collapse:collapse; white-space:nowrap; font-variant-numeric:tabular-nums}
+.portfolio-check th, .portfolio-check td {padding:.5rem; border-bottom:1px solid #e2e8f0; text-align:right}
+.portfolio-check th:first-child, .portfolio-check td:first-child {text-align:left}
+.portfolio-check .holdings-checks {list-style:none; padding:0; margin:0}
+.portfolio-check .holdings-checks li {padding:.65rem 0; overflow-wrap:anywhere}
+.portfolio-check .holdings-checks li+li {border-top:1px solid #e2e8f0}
+.portfolio-check .holdings-checks li>div {display:flex; justify-content:space-between; flex-wrap:wrap; gap:.35rem; font-variant-numeric:tabular-nums}
+.portfolio-check .holdings-checks li p {margin:.25rem 0 0}
+.portfolio-check thead th {white-space:normal}
