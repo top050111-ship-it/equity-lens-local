@@ -14,11 +14,9 @@ import {PortfolioReview,HistoricalRisk} from "./portfolio-review";
 import {PortfolioScenariosSection} from "./portfolio-scenarios";
 import {TechnicalAnalysisSection} from "./technical-analysis";
 import {AppShell} from "./app-shell";
-import {agentRoles,researchRoles,blankWorkspace,formatPriceHistoryDate,formattedAt,labels,won,sectionDiagnostics,sectionStatusLabel,mainReportComplete,reportHeadline,usageLines,researchMissingItems,type Role,type Workspace,type ResearchReport,type SectionDiagnostic,type PriceHistoryStatus,packetSchema} from "@/lib/data";
+import {agentRoles,researchRoles,blankWorkspace,formatPriceHistoryDate,formattedAt,labels,won,sectionDiagnostics,sectionStatusLabel,mainReportComplete,reportHeadline,usageLines,researchMissingItems,collectionDiagnosticLines,crossReviewDiagnosticLines,sourceNatureLabel,type Role,type Workspace,type ResearchReport,type SectionDiagnostic,type PriceHistoryStatus,packetSchema} from "@/lib/data";
 import {demoSnapshot,demoReport} from "@/lib/demo";
 
-const sourceType:Record<string,string> = {news:"뉴스·요약",quote:"시세",indicator:"거시 지표",filing_index:"공시 목록",
- filing_excerpt:"공시·회사 발표",financial:"공식 재무수치",financial_summary:"재무 요약",calculation:"계산 지표",fund_document:"공식 상품 자료"};
 const colors=["#b63445","#243e61","#53799a","#92aebf","#c6d4df","#667085"];
 const icons={portfolio:BriefcaseBusiness,macro:Globe2,synthesis:Layers3,technical_analysis:Activity};
 
@@ -33,6 +31,10 @@ function StatusBadge({status,label}:{status:SectionDiagnostic["status"],label?:s
 function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
   const rows = sectionDiagnostics(report);
   const missing = researchMissingItems(report);
+  const collectionLines = collectionDiagnosticLines(report);
+  const crossReviewLines = crossReviewDiagnosticLines(report);
+  const collectionStatus = (report.collection_status ??
+    report.research_v2?.collection_status)?.status;
   return (
     <section className="rounded-xl border border-slate-200 bg-slate-50 p-4" aria-label="섹션 상태 및 진단">
       <h3 className="text-sm font-semibold text-slate-900">섹션 상태 · 진단</h3>
@@ -63,13 +65,28 @@ function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
           전체 부족 항목 ({missing.length}개): {missing.join(", ")}
         </p>
       )}
+      {!!collectionLines.length && (
+        <div className="mt-2">
+          {collectionLines.map(line => (
+            <p key={line} className="text-xs leading-5 text-slate-500">{line}</p>
+          ))}
+        </div>
+      )}
+      {!!crossReviewLines.length && (
+        <div className="mt-2">
+          {crossReviewLines.map(line => (
+            <p key={line} className="text-xs leading-5 text-slate-500">{line}</p>
+          ))}
+        </div>
+      )}
       <div className="mt-3 border-t border-slate-200 pt-2">
         <h4 className="text-xs font-semibold text-slate-700">모델 사용량·비용</h4>
         {usageLines(report).map(line => (
           <p key={line} className="mt-1 text-xs leading-5 text-slate-500">{line}</p>
         ))}
       </div>
-      {!missing.length && rows.every((d) => d.status === "completed") && (
+      {!missing.length && rows.every((d) => d.status === "completed") &&
+       collectionStatus !== "partial" && collectionStatus !== "failed" && (
         <p className="mt-2 text-xs text-slate-500">모든 섹션이 완료되었습니다. 부족한 항목이 없습니다.</p>
       )}
     </section>
@@ -232,7 +249,7 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
       <PortfolioScenariosSection data={r.portfolio_scenarios}/>
     </>}
     {key==="portfolio"&&<FinancialEvidence raw={r.research_v2?.companies} onSource={id=>setSourceIds([id])}/>}
-    {r[key].report.findings.map((f,i)=><article className="finding" key={i}><div className="finding-title"><h3>{f.subject}</h3><span className="quiet-badge">{({fact:"사실",inference:"해석",scenario:"조건부 시나리오"})[f.kind]}</span></div><FindingText claim={f.claim}/><div className="counterpoint"><span>반대 설명</span><p>{f.counterpoint}</p><span>재검토 조건</span><p>{f.revisit_when}</p></div><div className="finding-bottom"><button onClick={()=>setSourceIds(f.evidence_ids)} className="source-button"><Link2 size={14}/>근거 {f.evidence_ids.length}개 보기<ArrowUpRight size={13}/></button><span className="meta">모델 자체 신뢰도 {({low:"낮음",medium:"보통",high:"높음"})[f.confidence]}</span></div></article>)}
+    {r[key].report.findings.map((f,i)=><article className="finding" key={i}><div className="finding-title"><h3>{f.subject}</h3><span className="quiet-badge">{({fact:"사실",inference:"해석",scenario:"조건부 시나리오"})[f.kind]}</span></div><FindingText claim={f.claim}/><div className="counterpoint"><span>반대 설명</span><p>{f.counterpoint}</p><span>재검토 조건</span><p>{f.revisit_when}</p></div><div className="finding-bottom"><button onClick={()=>setSourceIds(f.evidence_ids)} className="source-button"><Link2 size={14}/>근거 {f.evidence_ids.length}개 보기<ArrowUpRight size={13}/></button><span className="meta">근거 기반 신뢰도 {({low:"낮음",medium:"보통",high:"높음"})[f.confidence]}{f.confidence_reason?` · ${f.confidence_reason}`:""}</span></div></article>)}
     {!!r[key].report.conflicts.length&&<div className="conflicts"><h3><Layers3 size={16}/>두 분석의 충돌 지점</h3>{r[key].report.conflicts.map((c,i)=><div key={i}><h4>{c.issue}</h4><div className="conflict-views"><p><span>기업 관점</span>{c.portfolio_view}</p><p><span>거시 관점</span>{c.macro_view}</p></div><p className="conflict-assessment">{c.assessment}</p></div>)}</div>}
     {!!r[key].report.watchlist.length&&<div className="next-check"><h3>다음 확인 사항</h3>{r[key].report.watchlist.map((x,i)=><div key={i}><span>{String(i+1).padStart(2,"0")}</span>{x}</div>)}</div>}
     <details className="limitations"><summary>분석 한계 및 수집 경고 ({r[key].report.limitations.length+r.warnings.length+(s?.warnings.length||0)+researchMissingItems(r).length})</summary><ul>{[...r[key].report.limitations,...r.warnings,...(s?.warnings||[]),...researchMissingItems(r).map(m=>`부족 항목: ${m}`)].map((x,i)=><li key={i}>{x}</li>)}</ul></details>
@@ -251,7 +268,7 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
       </> : <Empty className="min-h-80"><EmptyHeader><EmptyTitle>기술적 분석 결과 대기</EmptyTitle><EmptyDescription>분석을 요청하면 종목별 가격 이력과 지표가 표시됩니다.</EmptyDescription></EmptyHeader></Empty>}
     </TabsContent>
    </Tabs>
-  </section><aside className="evidence-aside"><div className="panel"><div className="panel-heading"><div><h2>뉴스와 근거</h2><p>{demo?"가상 시나리오 2개":`수집 자료 ${r?.sources.length||0}개`}</p></div><BookIcon/></div>{r?.sources.length?<div className="source-feed">{r.sources.slice(0,7).map((s,i)=><button onClick={()=>setSourceIds([s.id])} key={s.id}><span className="meta">{String(i+1).padStart(2,"0")} / {s.provider}</span><strong>{s.title}</strong><span className="source-feed-bottom">{demo?"시연 가정":sourceType[s.kind]??"출처 자료"}<ArrowUpRight size={15}/></span></button>)}<Button variant="ghost" className="w-full" onClick={()=>setSourceIds(r.sources.map(s=>s.id))}>근거 전체 보기<ArrowRight size={15}/></Button></div>:<p className="p-6 text-slate-500 text-sm leading-6">수집된 뉴스·시세·경제지표의 출처가 여기에 표시됩니다.</p>}</div><div className="reading-note"><Info size={18}/><div><h3>판단보다 먼저, 근거 확인</h3><p>각 주장의 출처와 반대 근거를 함께 읽어 주세요. 뉴스 요약과 모델의 해석은 구분해서 표시합니다.</p></div></div></aside></div>
+  </section><aside className="evidence-aside"><div className="panel"><div className="panel-heading"><div><h2>뉴스와 근거</h2><p>{demo?"가상 시나리오 2개":`수집 자료 ${r?.sources.length||0}개`}</p></div><BookIcon/></div>{r?.sources.length?<div className="source-feed">{r.sources.slice(0,7).map((s,i)=><button onClick={()=>setSourceIds([s.id])} key={s.id}><span className="meta">{String(i+1).padStart(2,"0")} / {s.provider}</span><strong>{s.title}</strong><span className="source-feed-bottom">{demo?"시연 가정":sourceNatureLabel(s)}<ArrowUpRight size={15}/></span></button>)}<Button variant="ghost" className="w-full" onClick={()=>setSourceIds(r.sources.map(s=>s.id))}>근거 전체 보기<ArrowRight size={15}/></Button></div>:<p className="p-6 text-slate-500 text-sm leading-6">수집된 뉴스·시세·경제지표의 출처가 여기에 표시됩니다.</p>}</div><div className="reading-note"><Info size={18}/><div><h3>판단보다 먼저, 근거 확인</h3><p>각 주장의 출처와 반대 근거를 함께 읽어 주세요. 뉴스 요약과 모델의 해석은 구분해서 표시합니다.</p></div></div></aside></div>
   </>}
   <footer className="page-footer"><span>Equity Lens · Investment Research</span><span>{demo ? "시세 발생 시각과 화면 수신 시각은 다를 수 있습니다" : null}</span></footer>
   <Sheet open={sourceIds!==null} onOpenChange={open=>!open&&setSourceIds(null)}><SheetContent className="overflow-y-auto sm:max-w-xl w-full"><SheetHeader><SheetTitle>분석에 사용한 근거</SheetTitle><SheetDescription>{demo?"가상의 조건을 설명하는 시연 자료입니다. 링크는 기관의 참고 페이지입니다.":"원문·발표 시각과 해석이 일치하는지 확인해 주세요."}</SheetDescription></SheetHeader><div className="px-6 pb-8">{sources.map(s=><article className="source-detail" key={s.id}><span className="meta">{s.provider} · {s.id}</span><h3>{s.title}</h3><p>{s.content}</p><small>{typeof s.observed_at==="string"?formattedAt(s.observed_at):"관측 시각 미확인"}</small><a href={s.url} target="_blank" rel="noreferrer noopener">{demo?"기관 참고 페이지":"출처 열기"}<ArrowUpRight size={16}/></a></article>)}</div></SheetContent></Sheet>

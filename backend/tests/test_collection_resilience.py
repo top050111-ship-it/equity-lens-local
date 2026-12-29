@@ -608,6 +608,9 @@ class CalculationWordingTests(ResilienceCase):
         adjusted = [95.0] * 21
         result = analyze_technical("ACME", closes, [1000.0] * 21, adjusted_closes=adjusted)
         self.assertTrue(any("배당락" in w for w in result["warnings"]))
+        # Complete adjusted series switches the indicator basis.
+        self.assertIn("조정종가", result["price_basis"])
+        self.assertEqual(result["indicators"]["ma"]["ma20"], 95.0)
         calm = analyze_technical("ACME", [100.0] * 21, [1000.0] * 21,
                                  adjusted_closes=[100.0] * 21)
         self.assertFalse(any("배당락" in w for w in calm["warnings"]))

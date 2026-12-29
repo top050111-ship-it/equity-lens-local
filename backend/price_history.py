@@ -31,6 +31,11 @@ TIMEOUT_SECONDS = 15
 MAX_ATTEMPTS = 3
 BACKOFF_BASE_SECONDS = 1.0
 BACKOFF_FACTOR = 2.0
+# Longest provider Retry-After this collector will sleep through
+# before one bounded retry. A longer Retry-After is never truncated:
+# the retry is abandoned (fallback/partial) rather than re-hitting
+# Yahoo before the provider-specified time.
+RETRY_AFTER_WAIT_CAP_SECONDS = 15.0
 CACHE_TTL_SECONDS = 86400  # 1 day; also invalidated when a new session completes
 # A series whose last bar is older than the last completed session is
 # "lagging": the provider may not have published the final bar yet (or
@@ -50,6 +55,7 @@ STALE_SERIES_DAYS = 10
 # alternate providers do not document their adjustment, so theirs is
 # recorded as unconfirmed rather than assumed raw or adjusted.
 PRICE_BASIS_RAW = '원시 종가(배당·분할 미조정)'
+PRICE_BASIS_ADJUSTED = '조정종가(배당·분할 조정)'
 PRICE_BASIS_UNCONFIRMED = '공급처 종가(조정 여부 미확인)'
 CACHE_DIR_NAME = "price_history_cache"
 # v5 keeps the provider's raw currency in the cache. Older entries could
@@ -338,6 +344,7 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
             adjusted = None
         partial = record.get("partial_session_excluded")
         return {"dates": list(dates), "closes": [float(c) for c in closes], "provider": provider,
+                "fetched_at": float(fetched_at),
                 "adjusted_closes": adjusted, "currency": record.get("currency"),
                 "meta_symbol": record.get("meta_symbol"),
                 "instrument_type": record.get("instrument_type"), "exchange_timezone": zone_name,
@@ -396,17 +403,41 @@ def _default_fetch(yahoo_symbol: str, chart_range: str, timeout: int):
     if payload is None:
         detail = request_error_label() or "네트워크/HTTP 오류"
         if re.match(r"HTTP 4[0-9]{2}\b", detail):
-            raise PriceHistoryUnavailable(detail)
+            match = re.search(r"Retry-After ([0-9]+(?:\.[0-9]+)?)초", detail)
+            raise PriceHistoryUnavailable(
+                detail,
+                retry_after=float(match.group(1)) if match else None)
         raise RuntimeError("Yahoo chart 응답 없음 (" + detail + ")")
     return payload
 
 
 class PriceHistoryUnavailable(RuntimeError):
-    """The current request was denied or rate-limited."""
+    """The current request was denied or rate-limited.
+
+    ``retry_after`` carries the provider-specified wait in seconds
+    when Yahoo sent one (parsed from the transport label), else
+    None: only an explicit Retry-After earns a retry, so a bare 429
+    still fails fast to the fallback providers.
+    """
+
+    def __init__(self, message, *, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def _fetch_with_retry(fetch, yahoo_symbol, chart_range, timeout, attempts, sleep):
-    total = max(1, attempts)
+    """Bounded fetch retries; ``sleep`` is injectable for tests.
+
+    Total attempts are capped at ``MAX_ATTEMPTS`` whatever the caller
+    asks for — never an unbounded retry. A 429/denial carrying an
+    explicit Retry-After at or under
+    ``RETRY_AFTER_WAIT_CAP_SECONDS`` is retried once per remaining
+    attempt after sleeping the full provider-specified wait (never
+    less); a longer Retry-After, or one without a header, fails fast
+    so alternate providers/partial collection take over instead of
+    re-hitting Yahoo early.
+    """
+    total = min(max(1, attempts), MAX_ATTEMPTS)
     for attempt in range(1, total + 1):
         try:
             payload = fetch(yahoo_symbol, chart_range, timeout)
@@ -414,7 +445,12 @@ def _fetch_with_retry(fetch, yahoo_symbol, chart_range, timeout, attempts, sleep
                 raise RuntimeError("Yahoo chart 응답 없음 (네트워크/HTTP 오류)")
             return payload, attempt, None
         except PriceHistoryUnavailable as exc:
-            return None, attempt, exc
+            retry_after = getattr(exc, "retry_after", None)
+            if (attempt == total or retry_after is None
+                    or not (0 <= retry_after <= RETRY_AFTER_WAIT_CAP_SECONDS)):
+                return None, attempt, exc
+            sleep(max(retry_after,
+                      BACKOFF_BASE_SECONDS * BACKOFF_FACTOR ** (attempt - 1)))
         except Exception as exc:
             if attempt == total:
                 return None, attempt, exc
@@ -461,7 +497,21 @@ def _missing(symbol: str, yahoo_symbol: str, reason: str, attempts: int) -> dict
             "cached": False, "attempts": attempts}
 
 
-def _history(symbol, yahoo_symbol, parsed, provider, attempts, chart_range, *, cached=False, note=None):
+def _adjusted_complete(parsed):
+    """True when every session has a usable adjusted close.
+
+    This is the same completeness rule technical_analysis applies
+    before switching its indicator series to adjusted closes, so the
+    recorded price_basis names the basis actually calculated on.
+    """
+    closes, adjusted = parsed.get("closes"), parsed.get("adjusted_closes")
+    return (isinstance(adjusted, list) and isinstance(closes, list)
+            and len(adjusted) == len(closes) and bool(closes)
+            and all(_positive_number(value) for value in adjusted))
+
+
+def _history(symbol, yahoo_symbol, parsed, provider, attempts, chart_range, *,
+             cached=False, note=None, now_epoch=None, stale_fallback=False):
     result = {"status": "ok", "symbol": symbol, "yahoo_symbol": yahoo_symbol,
               "dates": parsed["dates"], "closes": parsed["closes"], "volumes": parsed["volumes"],
               "data_points": len(parsed["closes"]), "as_of": parsed["dates"][-1],
@@ -477,10 +527,43 @@ def _history(symbol, yahoo_symbol, parsed, provider, attempts, chart_range, *, c
     if parsed.get("inferred_currency"):
         result["currency_inferred"] = True
         note = " · ".join(filter(None, (note, "공급처 통화 정보가 없어 상장 시장 기준으로 통화를 추정했습니다.")))
-    result["price_basis"] = PRICE_BASIS_RAW if provider == YAHOO_SOURCE else PRICE_BASIS_UNCONFIRMED
+    # price_basis names the series technical indicators are actually
+    # calculated on: complete Yahoo adjusted closes switch the basis
+    # to adjusted (technical_analysis does the same switch); an
+    # incomplete/absent adjustment stays raw, alternate providers
+    # stay unconfirmed.
+    if provider == YAHOO_SOURCE and _adjusted_complete(parsed):
+        result["price_basis"] = PRICE_BASIS_ADJUSTED
+    elif provider == YAHOO_SOURCE:
+        result["price_basis"] = PRICE_BASIS_RAW
+    else:
+        result["price_basis"] = PRICE_BASIS_UNCONFIRMED
     if provider == YAHOO_SOURCE:
         result.update(adjusted_closes=parsed.get("adjusted_closes"),
                       instrument_type=parsed.get("instrument_type"), exchange_timezone=parsed.get("exchange_timezone"))
+    if cached:
+        # Cache use is never silent: record the age (from the
+        # original collection time, preserved through merges) and a
+        # warning naming it. A stale fallback is named as expired,
+        # distinct from a within-TTL hit.
+        fetched_at = parsed.get("fetched_at")
+        age = None
+        if isinstance(fetched_at, (int, float)) and not isinstance(fetched_at, bool):
+            reference = time.time() if now_epoch is None else float(now_epoch)
+            age = max(0.0, reference - float(fetched_at))
+            result["cache_age_seconds"] = round(age, 1)
+            result["cache_fetched_at"] = datetime.fromtimestamp(
+                float(fetched_at), timezone.utc).isoformat()
+        age_text = (f"약 {age / 3600:.1f}시간 전 수집" if age is not None and age >= 3600
+                    else f"약 {age:.0f}초 전 수집" if age is not None
+                    else "수집 시각 미확인")
+        warning = (f"{symbol}: 공개 조회 실패로 만료된 가격 이력 캐시를 사용했습니다 "
+                   f"({age_text}, 마지막 거래일 {result['as_of']}). 최신 세션이 아닐 수 있습니다."
+                   if stale_fallback else
+                   f"{symbol}: 가격 이력 캐시 사용 ({age_text}, 기본 TTL {CACHE_TTL_SECONDS}초, "
+                   f"마지막 거래일 {result['as_of']}).")
+        result["warnings"] = [warning]
+        note = " · ".join(filter(None, (note, warning)))
     if note:
         result["reason"] = note
     return result
@@ -525,7 +608,8 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             except ValueError:
                 cached = None  # wrong instrument/currency in cache: refetch
             else:
-                return _history(symbol, yahoo_sym, cached, cached['provider'], 0, chart_range, cached=True)
+                return _history(symbol, yahoo_sym, cached, cached['provider'], 0, chart_range,
+                                cached=True, now_epoch=now_epoch)
 
         payload, attempts_used, error = _fetch_with_retry(
             fetch or _default_fetch, yahoo_sym, chart_range, timeout, attempts, sleep or time.sleep)
@@ -607,7 +691,11 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             except ValueError:
                 cached = None
         if _recent(cached, today):
-            return _history(symbol, yahoo_sym, cached, cached['provider'], attempts_used, chart_range, cached=True,
+            # Expired-cache fallback (local only; hosted never
+            # substitutes an expired series -- see README): named
+            # with its age, never as a fresh fetch.
+            return _history(symbol, yahoo_sym, cached, cached['provider'], attempts_used, chart_range,
+                            cached=True, now_epoch=now_epoch, stale_fallback=True,
                             note='공개 조회 실패로 최근에 저장한 종가를 사용했습니다.')
         if chart_range == TOTAL_RETURN_CHART_RANGE and technical_fallback:
             # This job already tried Yahoo for this ticker. Use the short
@@ -640,10 +728,17 @@ def technical_price_window(history):
     start = bisect_left(dates, cutoff.isoformat())
     if start == 0:
         return history
-    return {**history, "dates": dates[start:], "closes": history["closes"][start:],
-            "volumes": history["volumes"][start:] if history["volumes"] is not None else None,
-            "adjusted_closes": history["adjusted_closes"][start:] if history.get("adjusted_closes") else None,
-            "data_points": len(dates) - start}
+    window = {**history, "dates": dates[start:], "closes": history["closes"][start:],
+              "volumes": history["volumes"][start:] if history["volumes"] is not None else None,
+              "adjusted_closes": history["adjusted_closes"][start:] if history.get("adjusted_closes") else None,
+              "data_points": len(dates) - start}
+    # The window's own adjusted completeness decides the basis the
+    # indicators use; an early missing adjustment outside the window
+    # must not keep the label raw, nor a gap inside it adjusted.
+    if window.get("source") == YAHOO_SOURCE:
+        window["price_basis"] = (PRICE_BASIS_ADJUSTED if _adjusted_complete(window)
+                                 else PRICE_BASIS_RAW)
+    return window
 
 
 def get_price_histories(symbols, **kwargs) -> dict:

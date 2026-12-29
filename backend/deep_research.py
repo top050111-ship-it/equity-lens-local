@@ -155,12 +155,17 @@ def source_budget(sources,limit=24,char_limit=15000,*,profile=None):
                      'characters':used,'character_limit':char_limit,'utf8_bytes':used_bytes,'byte_limit':byte_limit}
 
 
-def as_finding(insight,symbol):
-    from agents import Finding
+def as_finding(insight,symbol,sources=None):
+    from agents import Finding, evidence_confidence
+    # Confidence follows the cited sources' strength and claim kind;
+    # without source context it stays at the previous flat medium and
+    # review_report re-derives it from the actual citations.
+    confidence = (evidence_confidence(insight.kind, sources)[0]
+                  if sources is not None else 'medium')
     return Finding(subject=symbol+' · '+insight.title,kind=insight.kind,
         claim=(f'[{symbol}] 관측: {insight.observation}\n해석: {insight.interpretation}\n'
                f'전달 경로: {insight.mechanism}\n시간축: {insight.horizon}\n조건부 영향: {insight.impact}'),
-        evidence_ids=insight.evidence_ids,confidence='medium',counterpoint=insight.countercase,revisit_when=insight.monitor)
+        evidence_ids=insight.evidence_ids,confidence=confidence,counterpoint=insight.countercase,revisit_when=insight.monitor)
 
 
 def coverage(dossier,insights):
@@ -181,7 +186,7 @@ def coverage(dossier,insights):
 
 
 def review_draft(model,draft,payload):
-    from agents import Report, finding_review_key, normalized, rebuild_summary, review_report, to_dict
+    from agents import Report, finding_review_key, is_similar_text, rebuild_summary, review_report, to_dict
     symbol=payload['positions'][0]['symbol']
     draft=ResearchDraft.model_validate(to_dict(draft))
     source_map={s['id']:s for s in payload['sources']}
@@ -204,23 +209,25 @@ def review_draft(model,draft,payload):
         if missing:
             numeric_audit.append({'item_id':'NUM'+str(index),'accepted':False,
                 'reason':'관측 수치·기간 검증 미통과: '+'; '.join(problems), 'quotes':[]})
-        else:pairs.append((insight,as_finding(insight,symbol)))
+        else:pairs.append((insight,as_finding(insight,symbol,cited)))
     report=Report(summary='',findings=[f for _,f in pairs],conflicts=[],watchlist=[],limitations=[])
     checked,audit=review_report(model,'portfolio',report,payload,preserve_finding_variants=True)
     original = {}
     for insight, finding in pairs:
         original.setdefault(finding_review_key(finding), insight)
-    kept, published, seen = [], [], set()
+    kept, published = [], []
     for finding in checked.findings:
         insight = original[finding_review_key(finding)]
-        signature = (normalized(finding.subject), normalized(finding.claim))
-        if signature in seen:
+        # Variants were reviewed separately; publish only the first of
+        # each exact or near-duplicate subject+body.
+        if any(is_similar_text(finding.subject, other.subject, 0.7)
+               and is_similar_text(finding.claim, other.claim)
+               for other in published):
             continue
-        seen.add(signature)
         published.append(finding)
         kept.append(insight.model_copy(update={'evidence_ids': finding.evidence_ids}).model_dump())
     if len(published) != len(checked.findings):
-        checked.limitations.append('같은 관측·해석 본문을 가진 검토 통과 논점은 첫 항목을 표시합니다.')
+        checked.limitations.append('같거나 유사한 관측·해석 본문을 가진 검토 통과 논점은 첫 항목을 표시합니다.')
         checked.findings = published
         rebuild_summary(checked)
     return kept,numeric_audit+audit,checked
@@ -331,61 +338,183 @@ def _within_link_budget(sizes, budget):
             and sum(size for _, size in sizes) <= utf8_bytes)
 
 
+def _finding_importance(finding, cited_sources, total_chars):
+    """Deterministic importance score for synthesis-context selection.
+
+    Evidence strength and claim kind dominate; risk/mixed impacts and a
+    recorded countercase/monitor add weight; bulky evidence bundles are
+    penalised so a slightly weaker but much smaller claim can still fit.
+    Returns ``(score, reasons)`` for the selection audit.
+    """
+    from agents import normalize_provider, source_strength
+    score, reasons = 0.0, []
+    kind_score = {'fact': 30, 'inference': 20, 'scenario': 10}.get(finding.get('kind'), 5)
+    score += kind_score
+    reasons.append(f"종류 {finding.get('kind')} +{kind_score}")
+    strengths = [source_strength(source) for source in cited_sources]
+    best = max((value for value, _ in strengths), default=0)
+    score += best * 6
+    if strengths:
+        reasons.append('최강 출처 ' + max(strengths)[1] + f' +{best * 6}')
+    providers = {normalize_provider(s.get('provider'))
+                 for s in cited_sources if s.get('provider')}
+    provider_bonus = min(12, 4 * len(providers))
+    score += provider_bonus
+    if provider_bonus:
+        reasons.append(f'공급처 {len(providers)}곳 +{provider_bonus}')
+    claim = str(finding.get('claim') or '')
+    # Directional impact earns the same bonus whichever way it points
+    # (downside must not outrank upside by construction), and macro
+    # findings — whose claims carry no "조건부 영향:" tag — earn it on
+    # the same terms as issuer findings when they state a direction.
+    directional = any(tag in claim for tag in (
+        '조건부 영향: negative', '조건부 영향: mixed',
+        '조건부 영향: positive'))
+    if not directional and '조건부 영향:' not in claim:
+        text = claim + ' ' + str(finding.get('subject') or '')
+        directional = any(marker in text for marker in (
+            '긍정', '부정', '하방', '상방', '악화', '개선', '상승', '하락',
+            'negative', 'positive'))
+    if directional:
+        score += 6; reasons.append('방향성 영향 명시 +6')
+    subject = str(finding.get('subject') or '')
+    if any(marker in subject for marker in ('하방 위험', '향후 확인할 이정표', '가격과 가치평가', 'risk', 'catalyst')):
+        score += 6; reasons.append('위험·이정표·가치평가 주제 +6')
+    if finding.get('counterpoint'):
+        score += 5; reasons.append('반대 설명 있음 +5')
+    if finding.get('revisit_when'):
+        score += 5; reasons.append('재확인 조건 있음 +5')
+    penalty = min(12.0, total_chars / 1500.0)
+    score -= penalty
+    if penalty >= 1:
+        reasons.append(f'근거 분량 부담 -{penalty:.1f}')
+    return round(score, 2), reasons
+
+
 def synthesis_evidence(issuer_findings, macro_findings, sources, settings):
-    """Budget complete reviewed claims with separately attributable sources."""
-    from agents import checked_sources
+    """Budget complete reviewed claims with separately attributable sources.
+
+    Candidates are ranked by deterministic importance (evidence strength,
+    claim kind, impact, countercase/monitor, evidence bulk) instead of
+    input order.  Every candidate gets a ``selection_audit`` entry saying
+    whether it was selected and, if not, why: missing sources, no
+    separately attributable pair within budget, near-duplicate of a
+    selected claim, per-side limit, or budget.
+    """
+    from agents import checked_sources, is_similar_text
 
     keys = ('portfolio', 'macro')
     sides = dict(zip(keys, (issuer_findings, macro_findings)))
     cited = [{eid for finding in sides[key] for eid in finding['evidence_ids']} for key in keys]
     cited_ids = cited[0] | cited[1]
     by_id = {source['id']: source for source in checked_sources(s for s in sources if s['id'] in cited_ids)}
-    candidates = {
-        key: [(finding, set(finding['evidence_ids'])) for finding in findings
-              if finding['evidence_ids'] and set(finding['evidence_ids']) <= by_id.keys()]
-        for key, findings in sides.items()
-    }
     shared = cited[0] & cited[1]
     sizes = {eid: _evidence_sizes(source) for eid, source in by_id.items()}
     budget = _link_budget(settings)
     limit_per_side = 4 if settings['profile'] == 'openai' else 2
 
+    audit = []
+    candidates = {}
+    for key in keys:
+        rows = []
+        for index, finding in enumerate(sides[key]):
+            ids = set(finding['evidence_ids'])
+            entry = {'side': key, 'index': index, 'subject': finding.get('subject'),
+                     'selected': False, 'score': None, 'reasons': []}
+            audit.append(entry)
+            if not ids or not ids <= by_id.keys():
+                entry['exclusion_reason'] = '인용 출처가 없거나 수집 자료에서 확인되지 않음'
+                continue
+            total_chars = sum(sizes[eid][0] for eid in ids)
+            score, reasons = _finding_importance(
+                finding, [by_id[eid] for eid in finding['evidence_ids']], total_chars)
+            entry['score'] = score
+            entry['reasons'] = reasons
+            rows.append({'index': index, 'finding': finding, 'ids': ids,
+                         'score': score, 'audit': entry})
+        rows.sort(key=lambda row: (-row['score'], row['index']))
+        candidates[key] = rows
+
     def fits(left, right):
         return (bool(left - shared) and bool(right - shared)
                 and _within_link_budget([sizes[eid] for eid in left | right], budget))
 
-    pair = next(((i, j)
-                 for i, (_, left) in enumerate(candidates['portfolio'])
-                 for j, (_, right) in enumerate(candidates['macro']) if fits(left, right)), None)
-    selected = {key: set() for key in keys}
+    # Highest-importance pair that fits with separately attributable
+    # sources on both sides; ties go to the smaller evidence bundle.
+    pair, pair_key = None, None
+    for left in candidates['portfolio']:
+        for right in candidates['macro']:
+            if not fits(left['ids'], right['ids']):
+                continue
+            bundle_chars = sum(sizes[eid][0] for eid in left['ids'] | right['ids'])
+            key = (left['score'] + right['score'], -bundle_chars)
+            if pair_key is None or key > pair_key:
+                pair, pair_key = (left, right), key
+
+    selected = {key: [] for key in keys}
     retained = {key: set() for key in keys}
     if pair is not None:
-        for key, index in zip(keys, pair):
-            selected[key].add(index)
-            retained[key] = candidates[key][index][1]
-        # Round-robin additional whole claims to keep both perspectives.
-        for index in range(max(map(len, candidates.values()))):
+        for key, row in zip(keys, pair):
+            selected[key].append(row)
+            retained[key] = set(row['ids'])
+        # Round-robin additional whole claims in importance order to
+        # keep both perspectives; near-duplicates do not take a slot.
+        for position in range(max((len(candidates[key]) for key in keys), default=0)):
             for key, other in (keys, keys[::-1]):
-                if index >= len(candidates[key]) or index in selected[key] or len(selected[key]) >= limit_per_side:
+                if position >= len(candidates[key]) or len(selected[key]) >= limit_per_side:
                     continue
-                expanded = retained[key] | candidates[key][index][1]
+                row = candidates[key][position]
+                if row in selected[key]:
+                    continue
+                if any(row['ids'] == chosen['ids']
+                       and is_similar_text(row['finding'].get('claim', ''),
+                                           chosen['finding'].get('claim', ''))
+                       for chosen in selected[key]):
+                    row['audit']['exclusion_reason'] = '선택된 논점과 유사한 중복 논점'
+                    continue
+                expanded = retained[key] | row['ids']
                 if fits(expanded, retained[other]):
-                    selected[key].add(index)
+                    selected[key].append(row)
                     retained[key] = expanded
+
+    for key in keys:
+        for row in candidates[key]:
+            entry = row['audit']
+            if row in selected[key]:
+                entry['selected'] = True
+                entry.pop('exclusion_reason', None)
+            elif 'exclusion_reason' not in entry:
+                if pair is None:
+                    entry['exclusion_reason'] = (
+                        '공유 출처만으로는 양쪽을 분리해 귀속할 수 없음'
+                        if not (row['ids'] - shared)
+                        else '문맥 예산 안에서 양쪽 근거 쌍을 만들 수 없음')
+                elif any(row['ids'] == chosen['ids']
+                         and is_similar_text(row['finding'].get('claim', ''),
+                                             chosen['finding'].get('claim', ''))
+                         for chosen in selected[key]):
+                    # Duplicate is checked before the per-side limit:
+                    # a near-duplicate was excluded for duplication,
+                    # not because the side happened to fill up.
+                    entry['exclusion_reason'] = '선택된 논점과 유사한 중복 논점'
+                elif len(selected[key]) >= limit_per_side:
+                    entry['exclusion_reason'] = f'측면별 상한 {limit_per_side}개에 도달'
+                else:
+                    entry['exclusion_reason'] = '문맥 예산 초과 또는 더 중요한 논점에 밀림'
 
     fields = ('subject', 'claim', 'kind', 'evidence_ids', 'counterpoint', 'revisit_when')
     return {
-        **{key + '_agent': {'findings': [{field: candidates[key][i][0][field] for field in fields}
-                                        for i in sorted(selected[key])]} for key in keys},
+        **{key + '_agent': {'findings': [{field: row['finding'][field] for field in fields}
+                                        for row in selected[key]]} for key in keys},
         'sources': [source for eid, source in by_id.items() if eid in retained['portfolio'] | retained['macro']],
         # Shared documents remain available as context. They cannot serve
         # as the separately attributable observation of either side.
         'source_groups': {key: sorted(retained[key] - shared) for key in keys},
+        'selection_audit': audit,
         'warnings': [f"문맥 예산과 출처 범위를 충족한 이전 논점은 기업 {len(selected['portfolio'])}/{len(issuer_findings)}개, "
                      f"거시 {len(selected['macro'])}/{len(macro_findings)}개입니다."]
                     if any(len(selected[key]) != len(sides[key]) for key in keys) else [],
     }
-
 
 def analyze_synthesis(model, payload, issuer_sources, macro_sources, *, settings=None):
     """Review directly documented exposures before asking the model to infer a link."""
@@ -440,19 +569,28 @@ def run_deep_research(model,snapshot,portfolio,macro):
     warnings=list(dict.fromkeys(portfolio.get('warnings',[])+macro.get('warnings',[])))
     if macro_budget['omitted']:warnings.append(f"거시 문맥 예산으로 {macro_budget['omitted']}개 출처를 AI 입력에서 제외")
     dossiers=portfolio.get('dossiers',{})
+    from diagnostics import build_collection_status
+    collection=build_collection_status(
+        portfolio,macro,symbols=[p['symbol'] for p in positions],dossiers=dossiers)
     details=[];company_stages=[];synthesis_stages=[]
     for p in positions:
         symbol=p['symbol']
         dossier=dossiers.get(symbol,dict(symbol=symbol,asset_type='company',sector='general',records=[],metrics=[],warnings=['공식자료 수집 결과 없음'],source_ids=[]))
         detail,stage=analyze_issuer(model,p,dossier,portfolio['sources'],settings,usage_limited=usage_limited)
+        detail['collection_status']=[entry for entry in collection['entries']
+                                     if entry.get('symbol')==symbol]
         company_stages.append(stage)
+        selection_audit=[]
         usage_limited = (usage_limited or stage.get('failure_code') == CODEX_USAGE_LIMIT
                          or codex_usage_limited(model, first_call))
         if usage_limited:
             final = failure('Codex 사용량 제한으로 기업·거시 연결을 보류했습니다.', code=CODEX_USAGE_LIMIT)
         elif stage['status']=='ok' and second['status']=='ok':
+            evidence=synthesis_evidence(stage['report']['findings'], second['report']['findings'], sources, settings)
+            # The audit is a saved diagnostic, not model input.
+            selection_audit=evidence.pop('selection_audit',[])
             payload={'as_of':settings.get('analysis_as_of') or now(),'portfolio_as_of':snapshot['as_of'],'asset_type':dossier.get('asset_type','company'),'positions':[p],'compact_contract':True,
-                     **synthesis_evidence(stage['report']['findings'], second['report']['findings'], sources, settings),
+                     **evidence,
                      'scope':'한 보유 종목만 분석; 양쪽 근거가 실제로 연결되는 최대 2개 논점. 연결 불가 시 빈 findings.'}
             final = analyze_synthesis(model, payload, portfolio['sources'], macro['sources'], settings=settings)
         else:
@@ -468,11 +606,28 @@ def run_deep_research(model,snapshot,portfolio,macro):
         if diagnostic.get('method'):
             detail['macro_review_method'] = diagnostic['method']
         detail['macro_warnings'] = list(final['report'].get('limitations', []))
+        detail['synthesis_selection_audit'] = selection_audit
         details.append(detail);synthesis_stages.append(final)
+    # Record why each company's cross-review table is empty (or that it
+    # matched) at run time; rendering re-derives it for older reports.
+    from research_cross_review import cross_review_diagnostic
+    groups={'portfolio':[s['id'] for s in portfolio['sources']],
+            'macro':[s['id'] for s in macro['sources']]}
+    sources_by_id={s['id']:s for s in sources}
+    for detail in details:
+        diagnostic=cross_review_diagnostic(detail,second,groups,sources_by_id)
+        detail['cross_review_diagnostic']={
+            key:diagnostic[key] for key in
+            ('status','comparison_count','checked_links','rejected','empty_reasons')}
     first=aggregate(company_stages);final=aggregate(synthesis_stages)
-    complete=bool(details) and all(x['status']=='ok' and x['macro_status']=='ok' for x in details) and second['status']=='ok'
+    # A partial/failed collection is not complete even when every
+    # analysis stage passed on the material that did arrive.
+    complete=(bool(details) and all(x['status']=='ok' and x['macro_status']=='ok' for x in details)
+              and second['status']=='ok' and collection['status']=='completed')
     return dict(portfolio=first,macro=second,synthesis=final,sources=sources,warnings=warnings,created_at=now(),complete=complete,
+        collection_status=collection,
         research_v2={'version':'2.0-research','companies':details,'macro_source_budget':macro_budget,
+                     'collection_status':collection,
                      'source_groups':{'portfolio':[s['id'] for s in portfolio['sources']],
                                       'macro':[s['id'] for s in macro['sources']]},
                      'observation_contract':'code-selected-v2-compact',
@@ -509,6 +664,39 @@ def validate_deep_result(raw,ids):
         for row in company.get('records',[])+company.get('metrics',[]):
             if row.get('evidence_id') not in ids:raise ValueError('financial row references')
         if not set(company.get('source_ids',[]))<=ids:raise ValueError('company source references')
+        # Optional diagnostics added after v2: absent in older reports,
+        # structurally checked when present.
+        entries=company.get('collection_status')
+        if entries is not None and (not isinstance(entries,list) or len(entries)>200 or any(
+                not isinstance(e,dict) or e.get('status') not in ('success','partial','failed')
+                or not isinstance(e.get('reason'),str) for e in entries)):
+            raise ValueError('company collection status')
+        audit=company.get('synthesis_selection_audit')
+        if audit is not None and (not isinstance(audit,list) or len(audit)>100 or any(
+                not isinstance(e,dict) or e.get('side') not in ('portfolio','macro')
+                or not isinstance(e.get('selected'),bool) for e in audit)):
+            raise ValueError('synthesis selection audit')
+        diagnostic=company.get('cross_review_diagnostic')
+        if diagnostic is not None and (not isinstance(diagnostic,dict)
+                or diagnostic.get('status') not in ('ok','empty')
+                or not isinstance(diagnostic.get('empty_reasons',[]),list)
+                or not isinstance(diagnostic.get('rejected',[]),list)):
+            raise ValueError('cross review diagnostic')
+    collection=raw.get('collection_status')
+    if collection is not None:
+        if (not isinstance(collection,dict)
+                or collection.get('status') not in ('completed','partial','failed')
+                or not isinstance(collection.get('entries'),list)
+                or len(collection['entries'])>1000
+                or any(not isinstance(e,dict)
+                       or e.get('status') not in ('success','partial','failed')
+                       or not isinstance(e.get('reason'),str)
+                       for e in collection['entries'])):
+            raise ValueError('collection status')
+        # The stored verdict must agree with its entries.
+        gaps=[e for e in collection['entries'] if e['status']!='success']
+        if (collection['status']=='completed')==bool(gaps):
+            raise ValueError('inconsistent collection status')
     if raw.get('source_groups'):
         groups=raw['source_groups']
         left,right=set(groups.get('portfolio',[])),set(groups.get('macro',[]))

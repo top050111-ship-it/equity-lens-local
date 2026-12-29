@@ -32,6 +32,14 @@ SEC_TAGS = {
     'inventory': ['us-gaap:InventoryNet', 'ifrs-full:Inventories'],
 }
 INSTANT = {'cash', 'assets', 'liabilities', 'equity', 'current_assets', 'current_liabilities', 'inventory'}
+# Periodic reports plus registration statements. A newly listed issuer
+# (for example an S-1 IPO) may have no 10-K/10-Q yet; excluding S-1/F-1
+# facts made its pre-listing financials silently absent instead of
+# included with their registration-statement provenance named.
+SEC_PERIODIC_FORMS = ('10-K', '10-Q', '20-F', '40-F',
+                      '10-K/A', '10-Q/A', '20-F/A', '40-F/A')
+SEC_REGISTRATION_FORMS = ('S-1', 'S-1/A', 'F-1', 'F-1/A')
+SEC_FINANCIAL_FORMS = SEC_PERIODIC_FORMS + SEC_REGISTRATION_FORMS
 LABELS = {'revenue': '매출액', 'operating_income': '영업이익', 'net_income': '당기순이익',
           'gross_profit': '매출총이익', 'operating_cashflow': '영업현금흐름',
           'ppe_purchases': '유형자산 취득 현금유출', 'cash': '현금및현금성자산',
@@ -90,7 +98,7 @@ def sec_records(payload, symbol, currency='USD', cutoff=None):
             for row in units.get(currency, []):
                 try:
                     end, filed = iso(row['end']).isoformat(), iso(row['filed']).isoformat()
-                    if filed > cutoff or end > cutoff or row.get('form') not in ('10-K','10-Q','20-F','40-F','10-K/A','10-Q/A','20-F/A','40-F/A'):
+                    if filed > cutoff or end > cutoff or row.get('form') not in SEC_FINANCIAL_FORMS:
                         continue
                     start = row.get('start')
                     basis = 'instant' if metric in INSTANT and not start else duration_basis(start, end) if start else None
@@ -100,21 +108,41 @@ def sec_records(payload, symbol, currency='USD', cutoff=None):
                         continue
                     record = dict(symbol=symbol, metric=metric, value=value, unit=currency,
                                   start=start or '', end=end, basis=basis, scope='consolidated',
-                                  tag=full_tag, filed=filed, accession=accession, provider='SEC')
+                                  tag=full_tag, filed=filed, accession=accession, provider='SEC',
+                                  form=row.get('form'),
+                                  registration_statement=row.get('form') in SEC_REGISTRATION_FORMS)
                     candidates[(metric, start or '', end, basis, currency)].append((priority, record))
                 except (ValueError, TypeError, KeyError):
                     continue
     records = []
     for key, items in candidates.items():
-        # Prefer exact concept priority, then the latest filing for that concept.
+        # Prefer exact concept priority. Within that concept a
+        # periodic report (10-K/10-Q/20-F/40-F, incl. amendments)
+        # always supersedes a registration statement (S-1/F-1) for
+        # the same period, regardless of filing date: a late S-1/A
+        # must not overwrite the audited periodic value for a period
+        # the issuer has since reported periodically. Only when no
+        # periodic value exists does the latest registration filing
+        # stand; within the winning kind, the latest filing wins
+        # (restatements).
         priority = min(x[0] for x in items)
         same = [r for p, r in items if p == priority]
+        periodic = [r for r in same if not r.get('registration_statement')]
+        if periodic:
+            same = periodic
         latest = max(r['filed'] for r in same)
         same = [r for r in same if r['filed'] == latest]
         if len({decimal(r['value']) for r in same}) != 1:
             warnings.append(f'{symbol} {key[0]} {key[2]}: 동일 기간·공시일의 상충 값 제외')
             continue
         records.append(sorted(same, key=lambda r: r['accession'])[-1])
+    registration = [r for r in records if r.get('registration_statement')]
+    if registration:
+        forms = ', '.join(sorted({r['form'] for r in registration}))
+        warnings.append(
+            f'{symbol}: 상장 전 등록신고서({forms}) 재무 {len(registration)}건을 포함했습니다. '
+            '상장 후 정기보고서(10-K/10-Q 등)가 아니므로 공모·프로포마 조정, 자본구조 변경과 '
+            '후속 정기보고서에서의 수정 가능성을 함께 확인해야 합니다.')
     return records, warnings
 
 
@@ -189,11 +217,37 @@ def dart_records(rows, symbol, year, code, scope, currency='KRW'):
     return result, warnings
 
 
+def registration_mismatch(a, b):
+    """True when one side is a registration statement and the other is not.
+
+    DART records carry no form and are never registration statements,
+    so a DART/SEC pair is a provider difference (already excluded by
+    the comparability keys), not a form mismatch.
+    """
+    return bool(a.get('registration_statement')) != bool(b.get('registration_statement'))
+
+
+def form_mismatch_note(a, b):
+    """Display note for a comparison spanning S-1 vs periodic forms."""
+    if not registration_mismatch(a, b):
+        return None
+    return (f"공시 양식 차이: 한쪽은 상장 전 등록신고서({a.get('form') if a.get('registration_statement') else b.get('form')}), "
+            f"다른 쪽은 정기보고서({b.get('form') if a.get('registration_statement') else a.get('form')}) 기준입니다. "
+            '공모·프로포마 조정과 자본구조 변경이 비교에 섞일 수 있습니다.')
+
+
 def deduplicate_records(records):
     groups, result, warnings = defaultdict(list), [], []
     for r in records:
         groups[tuple(r[k] for k in ('symbol','metric','unit','start','end','basis','scope'))].append(r)
     for key, rows in groups.items():
+        # Same rule as sec_records, applied again because records can
+        # arrive merged from several collections: a periodic report
+        # supersedes a registration statement for the same period
+        # regardless of filing date; latest wins within the kind.
+        periodic = [r for r in rows if not r.get('registration_statement')]
+        if periodic:
+            rows = periodic
         latest = max(r['filed'] for r in rows)
         rows = [r for r in rows if r['filed'] == latest]
         if len({decimal(r['value']) for r in rows}) != 1:
@@ -207,14 +261,18 @@ def financial_evidence(records, symbol, cik=None):
     """Group short facts by exact filing and period. Each value gets a real citation."""
     groups, sources = defaultdict(list), []
     for r in records:
-        groups[tuple(r[k] for k in ('provider','accession','start','end','basis','scope','unit'))].append(r)
-    for (provider, acc, start, end, basis, scope, unit), rows in sorted(groups.items(), key=lambda kv: kv[0][3], reverse=True):
+        groups[tuple(r.get(k) for k in ('provider','accession','start','end','basis','scope','unit','form'))].append(r)
+    for (provider, acc, start, end, basis, scope, unit, form), rows in sorted(groups.items(), key=lambda kv: kv[0][3], reverse=True):
         url = ('https://www.sec.gov/Archives/edgar/data/' + str(int(cik)) + '/' + acc.replace('-','') + '/' + acc + '-index.html') if provider == 'SEC' else 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=' + acc
         # Split groups to keep content under common.evidence's 1600-character bound.
         for offset in range(0,len(rows),2):
             batch = rows[offset:offset+2]
             body = dict(symbol=symbol, period_start=start or None, period_end=end, basis=basis,
                         scope=scope, unit=unit, filed=batch[0]['filed'], accession=acc,
+                        form=form,
+                        registration_statement=bool(batch[0].get('registration_statement')),
+                        source_note=('상장 전 등록신고서 재무; 상장 후 정기보고서가 아님'
+                                     if batch[0].get('registration_statement') else None),
                         period_label=('3개월 단일분기' if basis=='quarter' else ('누적 '+str(((iso(end).year-iso(start).year)*12+iso(end).month-iso(start).month+1))+'개월' if basis=='ytd' else '연간' if basis=='annual' else '기말 시점')),
                         facts=[{**{k:r.get(k) for k in ('metric','value','tag','amount_field')},
                                 'display': (str((decimal(r['value'])/decimal('100000000')).quantize(decimal('0.01')))+' 억 '+unit) if unit=='KRW' else (str((decimal(r['value'])/decimal('1000000')).quantize(decimal('0.01')))+' million '+unit)} for r in batch])
@@ -236,6 +294,15 @@ def comparable_period(current, records, mode='yoy'):
 
     Fiscal calendars can move by a week. Test both boundaries and the
     duration so that a change in reporting period cannot look like growth.
+
+    Form is recognised, not ignored: when both a same-kind candidate
+    (periodic vs periodic, registration vs registration) and a
+    cross-kind candidate (S-1 prior vs periodic current, or the
+    reverse) match, the same-kind one is the comparison base. A lone
+    cross-kind candidate is still returned -- the growth across the
+    listing boundary is real information -- but callers must flag it
+    with :func:`form_mismatch_note` instead of presenting it as a
+    like-for-like periodic comparison.
     """
     keys = ('symbol', 'provider', 'metric', 'tag', 'basis', 'scope', 'unit')
     if not all(current.get(k) for k in keys) or mode not in ('yoy', 'qoq'):
@@ -260,10 +327,19 @@ def comparable_period(current, records, mode='yoy'):
             if mode == 'qoq' and (start - iso(prior['end'])).days != 1:
                 continue
         candidates.append(prior)
+    same_kind = [p for p in candidates if not registration_mismatch(current, p)]
+    if len(same_kind) == 1:
+        return same_kind[0]
+    if same_kind:
+        return None  # ambiguous within the same form kind
     return candidates[0] if len(candidates) == 1 else None
 
 
-def compute_metrics(records, symbol):
+def compute_metrics(records, symbol, warnings=None):
+    # ``warnings`` (optional list) receives explicit reasons for ratios
+    # that are deliberately not computed (loss-making cash conversion,
+    # unverified capex sign), so a missing metric is a named partial
+    # gap instead of a silent absence. Return shape is unchanged.
     """Compare only matching currency, consolidation, duration and concepts.
     Up to 8-day fiscal-calendar movement is permitted for 52/53-week issuers.
     """
@@ -272,9 +348,26 @@ def compute_metrics(records, symbol):
     def pair(a,metric):
         keys = ('symbol','provider','unit','scope','basis','start','end')
         return next((b for b in rows if b['metric']==metric and all(a[k]==b[k] for k in keys)), None)
-    def emit(name,label,a,b,value,unit,formula):
-        inputs = [{k:r.get(k) for k in ('metric','value','unit','start','end','basis','scope','tag','evidence_id')} for r in (a,b)]
-        record = dict(name=name,label=label,value=str(value.quantize(decimal('0.01'))),unit=unit,
+    def warn(message):
+        if warnings is not None and message not in warnings:
+            warnings.append(message)
+    def emit(name,label,a,b,value,unit,formula,note=None):
+        # form/registration_statement travel with each input so a
+        # calculation spanning an S-1 and a periodic report cannot
+        # look like a like-for-like periodic calculation downstream.
+        inputs = [{**{k:r.get(k) for k in ('metric','value','unit','start','end','basis','scope','tag','evidence_id','form')},
+                   'registration_statement': bool(r.get('registration_statement'))} for r in (a,b)]
+        mismatch = form_mismatch_note(a, b)
+        if mismatch:
+            note = ' · '.join(filter(None, (note, mismatch)))
+            warn(f"{symbol} {a['end']} {a['basis']}: {label} — {mismatch}")
+        quantified = value.quantize(decimal('0.01'))
+        # Normalised sign display: ASCII '-' prefix, never parentheses,
+        # so a negative value cannot be misread as a positive amount.
+        record = dict(name=name,label=label,value=str(quantified),unit=unit,
+                      display_value=f'{quantified} {unit}',
+                      sign=('negative' if quantified < 0 else 'positive' if quantified > 0 else 'zero'),
+                      note=note,
                       start=a['start'],end=a['end'],basis=a['basis'],scope=a['scope'],formula=formula,inputs=inputs)
         content=json.dumps(record,ensure_ascii=False,separators=(',',':'))
         s=evidence('EQUITY LENS · Decimal 계산',f'{symbol} {label} {a["end"]} {a["basis"]}',
@@ -289,31 +382,120 @@ def compute_metrics(records, symbol):
     latest={}
     for a in rows:
         latest.setdefault((a['metric'],a['basis'],a['unit'],a['scope']),a)
+    ratios = [
+        ('operating_income','revenue','operating_margin','영업이익률'),
+        ('gross_profit','revenue','gross_margin','매출총이익률'),
+        ('net_income','revenue','net_margin','순이익률'),
+        ('operating_cashflow','net_income','cash_conversion','영업현금흐름/순이익'),
+        ('current_assets','current_liabilities','current_ratio','유동비율'),
+        ('liabilities','equity','liabilities_equity','부채총계/자본총계')]
     for a in latest.values():
-        for num,den,name,label in [
-            ('operating_income','revenue','operating_margin','영업이익률'),
-            ('gross_profit','revenue','gross_margin','매출총이익률'),
-            ('net_income','revenue','net_margin','순이익률'),
-            ('operating_cashflow','net_income','cash_conversion','영업현금흐름/순이익'),
-            ('current_assets','current_liabilities','current_ratio','유동비율'),
-            ('liabilities','equity','liabilities_equity','부채총계/자본총계')]:
+        for num,den,name,label in ratios:
             if a['metric']!=num:
                 continue
             b=pair(a,den)
             if b and decimal(b['value'])>0:
                 emit(name,label,a,b,decimal(a['value'])/decimal(b['value'])*100,'%',num+'/'+den+'*100')
+            elif b:
+                # Denominator <= 0: the ratio would flip sign or be
+                # undefined (loss-making cash conversion, negative
+                # equity, zero revenue) and read as quality when it
+                # is not. Name the reason for every ratio, not only
+                # cash conversion; both inputs stay visible as facts.
+                detail = ('순손실이라 분모가 양수가 아니어서' if name == 'cash_conversion'
+                          and decimal(b['value']) < 0 else
+                          '순이익 0이라 분모가 양수가 아니어서' if name == 'cash_conversion'
+                          else f"분모 {LABELS.get(den, den)}이(가) 양수가 아니어서")
+                warn(
+                    f"{symbol} {a['end']} {a['basis']}: {label}"
+                    f"{'(현금전환비율)' if name == 'cash_conversion' else ''} 미계산 — "
+                    f"{detail} 비율의 부호·크기를 품질로 해석할 수 없습니다 "
+                    f"(분모 {LABELS.get(den, den)} {b['value']} {b['unit']}; "
+                    f"분자 {LABELS.get(num, num)} {a['value']} {a['unit']}).")
+            else:
+                # The paired input itself is absent for this exact
+                # period/basis/scope/unit: the blank still gets a
+                # reason instead of a silent absence.
+                warn(
+                    f"{symbol} {a['end']} {a['basis']}: {label}"
+                    f"{'(현금전환비율)' if name == 'cash_conversion' else ''} 미계산 — "
+                    f"같은 기간·기준의 짝 입력 {LABELS.get(den, den)}이(가) 없습니다 "
+                    f"(분자 {LABELS.get(num, num)} {a['value']} {a['unit']}만 확인).")
         if a['metric']=='operating_cashflow':
             b=pair(a,'ppe_purchases')
             if b and decimal(b['value'])>=0:
-                emit('fcf_ppe_proxy','FCF 참고치(영업CF-유형자산취득)',a,b,decimal(a['value'])-decimal(b['value']),a['unit'],
-                     'operating_cashflow-ppe_purchases; 무형자산 취득 등 제외, 회사 공표 FCF와 다를 수 있음')
+                ocf, capex = decimal(a['value']), decimal(b['value'])
+                fcf = ocf - capex
+                note = None
+                if fcf < 0:
+                    # Name each real cause once: with capex == 0 the
+                    # outflow cannot "exceed" anything, and with
+                    # ocf < 0 a positive capex adds to the shortfall
+                    # rather than independently exceeding a positive
+                    # operating inflow.
+                    causes = []
+                    if ocf < 0:
+                        causes.append('영업현금흐름 자체가 음수')
+                    if capex > 0 and ocf >= 0 and capex > ocf:
+                        causes.append('유형자산 취득 현금유출이 영업현금흐름을 초과')
+                    elif capex > 0 and ocf < 0:
+                        causes.append('유형자산 취득 현금유출이 음수 영업현금흐름에 더해짐')
+                    note = ('FCF 참고치가 음수입니다: ' + ' · '.join(causes) +
+                            f" (영업현금흐름 {a['value']} {a['unit']}, "
+                            f"유형자산 취득 {b['value']} {b['unit']}). "
+                            '음수는 괄호가 아닌 - 부호로 표기합니다.')
+                emit('fcf_ppe_proxy','FCF 참고치(영업CF-유형자산취득)',a,b,fcf,a['unit'],
+                     'operating_cashflow-ppe_purchases; 무형자산 취득 등 제외, 회사 공표 FCF와 다를 수 있음',
+                     note=note)
+            elif b:
+                # Negative capex: sign convention (outflow shown as a
+                # negative, a disposal/refund, or a tagging error) is
+                # unverified, so do not silently take abs() — that
+                # would invent an outflow magnitude. Name the gap.
+                warn(
+                    f"{symbol} {a['end']} {a['basis']}: FCF 참고치 미계산 — 유형자산 취득 값이 "
+                    f"음수({b['value']} {b['unit']})라 현금유출 부호 규약을 확인할 수 없어 "
+                    '절댓값으로 정규화하지 않았습니다.')
+            else:
+                warn(
+                    f"{symbol} {a['end']} {a['basis']}: FCF 참고치 미계산 — "
+                    '같은 기간·기준의 짝 입력 유형자산 취득 현금유출이 없습니다 '
+                    f"(영업현금흐름 {a['value']} {a['unit']}만 확인).")
         if a['metric']!='revenue' or a['basis']=='instant':
             continue
         for mode in ('yoy', 'qoq'):
+            if mode == 'qoq' and a['basis'] != 'quarter':
+                continue
+            label = '매출 '+('전년 동기' if mode=='yoy' else '전분기')+' 대비 증감률'
             b = comparable_period(a, rows, mode)
             if b and decimal(b['value']) > 0:
-                emit('revenue_'+mode,'매출 '+('전년 동기' if mode=='yoy' else '전분기')+' 대비 증감률',a,b,
+                emit('revenue_'+mode,label,a,b,
                      (decimal(a['value'])/decimal(b['value'])-1)*100,'%', '(current_revenue/prior_revenue-1)*100')
+            elif b:
+                warn(f"{symbol} {a['end']} {a['basis']}: {label} 미계산 — "
+                     f"비교 기간 매출이 양수가 아닙니다 ({b['value']} {b['unit']}).")
+            else:
+                warn(f"{symbol} {a['end']} {a['basis']}: {label} 미계산 — "
+                     '같은 계정·기간 유형의 비교 기간 매출이 없거나 모호합니다.')
+    # Numerator side absent entirely: a denominator with no paired
+    # numerator is the same blank from the other side. Only when the
+    # numerator metric has no latest row on this basis/unit/scope at
+    # all, so a period mismatch already named above is not duplicated.
+    for num,den,name,label in ratios:
+        for a in latest.values():
+            if a['metric'] != den:
+                continue
+            if (num, a['basis'], a['unit'], a['scope']) in latest:
+                continue
+            warn(f"{symbol} {a['end']} {a['basis']}: {label} 미계산 — "
+                 f"같은 기간·기준의 짝 입력 {LABELS.get(num, num)}이(가) 없습니다 "
+                 f"(분모 {LABELS.get(den, den)} {a['value']} {a['unit']}만 확인).")
+    for a in latest.values():
+        if a['metric'] == 'ppe_purchases' and \
+                ('operating_cashflow', a['basis'], a['unit'], a['scope']) not in latest:
+            warn(f"{symbol} {a['end']} {a['basis']}: FCF 참고치 미계산 — "
+                 '같은 기간·기준의 짝 입력 영업현금흐름이 없습니다 '
+                 f"(유형자산 취득 {a['value']} {a['unit']}만 확인).")
     return output,sources
 
 
@@ -329,17 +511,37 @@ def financial_summaries(records,symbol):
             grouped[tuple(r[k] for k in ('start','end','basis','scope','unit'))].append(r)
     sources=[]
     for (start,end,basis,scope,unit),rows in grouped.items():
-        for offset in range(0,len(rows),6):
-            batch=rows[offset:offset+6]
+        # Greedy batches under the evidence size bound: carrying
+        # form/registration_statement per fact must not push a
+        # six-fact summary over the limit and fail the collection.
+        batches, batch = [], []
+        def render(candidate):
+            return json.dumps(dict(symbol=symbol,start=start,end=end,basis=basis,scope=scope,unit=unit,
+                forms=sorted({r.get('form') for r in candidate if r.get('form')}),
+                registration_statement=any(r.get('registration_statement') for r in candidate),
+                facts=[{'metric':r['metric'],'value':r['value'],'filed':r['filed'],
+                        'form':r.get('form'),
+                        'registration_statement':bool(r.get('registration_statement'))}
+                       for r in candidate],
+                note=('공식 API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.'
+                      + (' 상장 전 등록신고서 재무 포함; 정기보고서와 양식이 다릅니다.'
+                         if any(r.get('registration_statement') for r in candidate) else ''))),
+                ensure_ascii=False,separators=(',',':'))
+        for row in rows:
+            if batch and len(render([*batch, row])) > 1500:
+                batches.append(batch)
+                batch = []
+            batch.append(row)
+        if batch:
+            batches.append(batch)
+        for index, batch in enumerate(batches):
             inputs=list(dict.fromkeys(r['evidence_id'] for r in batch))
-            content=json.dumps(dict(symbol=symbol,start=start,end=end,basis=basis,scope=scope,unit=unit,
-                facts=[{'metric':r['metric'],'value':r['value'],'filed':r['filed']} for r in batch],
-                note='공식 API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.'),ensure_ascii=False,separators=(',',':'))
+            content=render(batch)
             if len(content)>1500:raise ValueError('summary evidence too large')
             original_provider=batch[0]['provider']
             url=('https://dart.fss.or.kr/dsaf001/main.do?rcpNo='+batch[0]['accession'] if original_provider=='DART' else
                  'https://www.sec.gov/Archives/edgar/data/'+str(int(batch[0]['cik']))+'/'+batch[0]['accession'].replace('-','')+'/'+batch[0]['accession']+'-index.html')
-            sources.append(evidence('EQUITY LENS · 공식 재무 재구성',f'{symbol} 최신 {basis} 재무 묶음 {offset//6+1}',url,content,
+            sources.append(evidence('EQUITY LENS · 공식 재무 재구성',f'{symbol} 최신 {basis} 재무 묶음 {index+1}',url,content,
                 max(r['filed'] for r in batch)+'T00:00:00+00:00',kind='financial_summary',symbols=[symbol],primary=False,
                 period_end=end,period_start=start,basis=basis,input_evidence_ids=inputs,
                 content_scope='공식 재무수치 재배열; 원자료 API 계정·기간을 별도 보존'))

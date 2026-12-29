@@ -147,6 +147,45 @@ const validScenario = (value: unknown) => isRecord(value) &&
     isRecord(source) && typeof source.symbol === "string") &&
   optional(value.fx_source, source => source === null ||
     (isRecord(source) && typeof source.symbol === "string"));
+// Structured collection status / cross-review diagnostics (newer
+// backend fields): optional for older reports, but when present the
+// panel renders their entries/reasons, so a drifted shape must be
+// rejected here instead of crashing or silently disappearing.
+const validCollectionEntry = (value: unknown) => isRecord(value) &&
+  typeof value.provider === "string" &&
+  ["success", "partial", "failed"].includes(String(value.status)) &&
+  typeof value.reason === "string" &&
+  optional(value.symbol, symbol => symbol === null ||
+    typeof symbol === "string");
+const validCollectionStatus = (value: unknown) => isRecord(value) &&
+  ["completed", "partial", "failed"].includes(String(value.status)) &&
+  Array.isArray(value.entries) && value.entries.every(validCollectionEntry) &&
+  optional(value.summary, summary => isRecord(summary) &&
+    isNumber(summary.success) && isNumber(summary.partial) &&
+    isNumber(summary.failed)) &&
+  optional(value.sources, isNumber);
+const validCrossReviewDiagnostic = (value: unknown) => isRecord(value) &&
+  ["ok", "empty"].includes(String(value.status)) &&
+  optional(value.comparison_count, isNumber) &&
+  optional(value.checked_links, isNumber) &&
+  optional(value.empty_reasons, stringList) &&
+  optional(value.rejected, rows => Array.isArray(rows) &&
+    rows.every(row => isRecord(row) &&
+      typeof row.reason_code === "string"));
+const validResearchV2 = (value: unknown) => isRecord(value) &&
+  optional(value.collection_status, validCollectionStatus) &&
+  optional(value.companies, companies => Array.isArray(companies) &&
+    companies.every(company => isRecord(company) &&
+      typeof company.symbol === "string" &&
+      optional(company.collection_status, entries =>
+        Array.isArray(entries) && entries.every(validCollectionEntry)) &&
+      optional(company.cross_review_diagnostic,
+               validCrossReviewDiagnostic) &&
+      optional(company.synthesis_selection_audit, rows =>
+        Array.isArray(rows) && rows.every(row => isRecord(row) &&
+          typeof row.selected === "boolean" &&
+          optional(row.exclusion_reason,
+                   reason => typeof reason === "string")))));
 export const validSavedReport = (value: unknown) => isRecord(value) && isString(value.id) &&
   isNumber(value.created_at) &&
   // Basic metrics are printed unconditionally (percent/toFixed/won).
@@ -173,6 +212,8 @@ export const validSavedReport = (value: unknown) => isRecord(value) && isString(
     (isRecord(deep) && isString(deep.status) && isRecord(deep.report) &&
      optional(deep.report.partial_reasons, stringList) &&
      optional(deep.report.warnings, stringList) &&
+     optional(deep.report.collection_status, validCollectionStatus) &&
+     optional(deep.report.research_v2, validResearchV2) &&
      optional(deep.report.sources, sources => Array.isArray(sources) &&
        sources.every(source => isRecord(source) &&
          typeof source.id === "string" && typeof source.title === "string" &&

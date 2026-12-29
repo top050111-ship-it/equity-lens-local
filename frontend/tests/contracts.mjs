@@ -9,7 +9,7 @@ const temp=path.join(root,'src/lib',`data.contracts.${process.pid}.mjs`);
 try {
  const source=fs.readFileSync(path.join(root,'src/lib/data.ts'),'utf8');
  fs.writeFileSync(temp,ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
- const {portfolioReviewSchema,agentRoles,reportSchema,snapshotSchema,mainReportComplete,reportHeadline,usageLines,sectionDiagnostics}=await import(pathToFileURL(temp));
+ const {portfolioReviewSchema,agentRoles,reportSchema,snapshotSchema,mainReportComplete,reportHeadline,usageLines,sectionDiagnostics,packetSchema,labels,formattedAt,won,researchMissingItems,sectionStatusLabel,TECHNICAL_ANALYSIS_DISCLAIMER,collectionDiagnosticLines,crossReviewDiagnosticLines,sourceNatureLabel,collectionStatusSchema,crossReviewDiagnosticSchema}=await import(pathToFileURL(temp));
  const at='2026-11-16T00:00:00Z';
  const sourceRow={id:'Efixture',provider:'fixture',title:'fixture',content:'fixture only',url:'https://example.com',kind:'financial',period_end:'2026-09-30',primary:true};
  const stage={status:'failed',report:{summary:'fixture',findings:[],conflicts:[],watchlist:[],limitations:[]}};
@@ -125,5 +125,149 @@ try {
  assert.equal(portfolioReviewSchema.parse(deep.portfolio_review).usd_shocks[0].portfolio_pct,-14.5);
  assert.throws(()=>portfolioReviewSchema.parse({...review,usd_pct:101}));
  assert.equal(portfolioReviewSchema.parse({status:"unavailable",reason:"일부 종목 재분석"}).status,"unavailable");
+ // --- Report rendering contracts (data layer; no DOM renderer here) ---
+ // A finding must cite a source the report actually carries: unknown,
+ // empty and duplicated evidence bindings are rejected at parse time,
+ // so the console can never render a claim whose 근거 button is dead.
+ const finding = evidence_ids => ({...completedStage,
+   report: {...completedStage.report,
+     findings: [{...completedStage.report.findings[0], evidence_ids}]}});
+ assert.throws(()=>reportSchema.parse({...report, portfolio: finding(['Emissing'])}),
+   /주장에 연결된 출처를 찾을 수 없습니다/);
+ assert.throws(()=>reportSchema.parse({...report, portfolio: finding([])}));
+ assert.throws(()=>reportSchema.parse({...report,
+   sources: [sourceRow, {...sourceRow, title: 'duplicate id'}]}),
+   /출처 ID가 중복됩니다/);
+ // complete=true cannot paper over a failed stage.
+ assert.throws(()=>reportSchema.parse({...legacy, complete: true, macro: stage}),
+   /완료 상태가 일치하지 않습니다/);
+ // Headline states: all stages failed is a failure, not "부분 완료";
+ // a fully completed report (technical included) reads as complete.
+ assert.equal(reportHeadline(reportSchema.parse(report)), "분석 실패");
+ const fullyComplete = reportSchema.parse({...legacy, complete: true,
+   technical_analysis: {RKLB: {status: "ok", data_points: 220}}});
+ assert.equal(mainReportComplete(fullyComplete), true);
+ assert.equal(reportHeadline(fullyComplete), "보고서 완료");
+ // Section diagnostics render in display order with Korean labels and
+ // keep each section's own status/reason/missing items.
+ const mixed = reportSchema.parse({...report,
+   portfolio: {...completedStage, section_status: "partial",
+     reason: "일부 종목 자료 부족", missing_items: ["SYNETF 공시"]},
+   macro: stage, synthesis: completedStage});
+ assert.deepEqual(sectionDiagnostics(mixed).map(row=>[row.key,row.label,row.status]), [
+   ["portfolio","포트폴리오 분석가","partial"],
+   ["macro","글로벌 거시 분석가","failed"],
+   ["synthesis","종합 리서치 편집자","completed"],
+ ]);
+ assert.equal(sectionDiagnostics(mixed)[0].reason, "일부 종목 자료 부족");
+ assert.deepEqual(sectionDiagnostics(mixed)[0].missing_items, ["SYNETF 공시"]);
+ assert.deepEqual(["completed","partial","failed"].map(sectionStatusLabel),
+   ["완료","부분 완료","실패"]);
+ assert.deepEqual(agentRoles.map(role=>labels[role].tab),
+   ["기업·포트폴리오","거시경제","종합 판단","기술적 분석"]);
+ // Missing items from every layer are merged once, in first-seen order.
+ const missing = reportSchema.parse({...mixed,
+   partial_reasons: ["거시 수집 부분 완료"], missing_items: ["SYNETF 공시"],
+   diagnostics: {missing_items: ["가격 이력 부족"]}});
+ assert.deepEqual(researchMissingItems(missing),
+   ["거시 수집 부분 완료","SYNETF 공시","가격 이력 부족"]);
+ // Usage lines: a measured local cost is shown as measured (not
+ // 미측정), and no usage record at all stays explicitly unmeasured.
+ const localUsage = reportSchema.parse({...legacy, usage: {backend: "ollama",
+   requested_models: ["qwen3:4b"], response_models: ["qwen3:4b"], calls: 2,
+   failed_calls: 0, input_tokens: 10, output_tokens: 5,
+   provider_cost_usd: "0", accounted_cost_usd: null, unpriced_calls: 0}});
+ assert.ok(usageLines(localUsage).some(line=>line.includes("로컬 실행, 제공자 요금 없음")));
+ assert.ok(!usageLines(localUsage).some(line=>line.includes("비용 미측정")));
+ assert.deepEqual(usageLines(reportSchema.parse(report)),
+   ["모델 호출 기록이 없어 사용량을 측정할 수 없습니다 (미측정)."]);
+ // Display formatting is pinned to KST and Korean grouping, and the
+ // technical disclaimer never reads as a buy/sell recommendation.
+ assert.equal(formattedAt(at), "11. 16. 09:00 KST");
+ assert.equal(formattedAt(null), "기록 없음");
+ assert.equal(won(1234567.6), "₩1,234,568");
+ assert.match(TECHNICAL_ANALYSIS_DISCLAIMER, /매수·매도 추천이 아닙니다/);
+ // An import packet with neither snapshot nor report is refused.
+ assert.throws(()=>packetSchema.parse({}), /포트폴리오 또는 보고서가 필요합니다/);
+ // --- New backend diagnostics fields (collection_status etc.) ---
+ // They must survive parsing typed (not be stripped as unknown keys),
+ // render through the diagnostic-line helpers, and reject drift;
+ // older reports without them still parse (every fixture above).
+ const collection = {status:"partial",sources:3,
+   summary:{success:1,partial:1,failed:1},
+   entries:[
+     {scope:"portfolio",symbol:"TEST",provider:"SEC",status:"success",reason:"자료 확보",warning:null,sources:2},
+     {scope:"portfolio",symbol:"TEST",provider:"뉴스",status:"partial",reason:"일부 피드 실패",warning:"일부 피드 실패",sources:1},
+     {scope:"macro",symbol:null,provider:"FRED",status:"failed",reason:"수집 실패: timeout",warning:"timeout",sources:0}]};
+ const diagnosed = reportSchema.parse({...legacy, complete:true,
+   technical_analysis:{RKLB:{status:"ok",data_points:220}},
+   collection_status:collection,
+   research_v2:{collection_status:collection,quality:{companies:1},
+     companies:[{symbol:"TEST",asset_type:"company",
+       collection_status:collection.entries.slice(0,2),
+       cross_review_diagnostic:{status:"empty",comparison_count:0,checked_links:1,
+         rejected:[{link_index:0,reason_code:"issuer_not_official",reason:"공식 primary 아님"}],
+         empty_reasons:["기업 관측이 공식 primary 자료로 확인되지 않습니다."]},
+       synthesis_selection_audit:[
+         {side:"portfolio",selected:true,subject:"TEST · 성장"},
+         {side:"macro",selected:false,subject:"금리",exclusion_reason:"문맥 예산 초과"}],
+       quality_audit:[{accepted:true,confidence:"medium",
+         confidence_reason:"공식 자료 또는 그 기반 계산을 인용"}],
+       macro_links:[{subject:"TEST 연결",claim:"조건부",kind:"scenario",
+         evidence_ids:[sourceRow.id],confidence:"low",
+         confidence_reason:"조건부 시나리오라 낮게 평가",
+         counterpoint:"반대",revisit_when:"다음 공시"}]}]}});
+ assert.deepEqual(diagnosed.collection_status, collection);
+ assert.equal(diagnosed.research_v2.companies[0].cross_review_diagnostic.rejected[0].reason_code,
+   "issuer_not_official");
+ assert.equal(diagnosed.research_v2.companies[0].quality_audit[0].confidence_reason,
+   "공식 자료 또는 그 기반 계산을 인용");
+ assert.equal(diagnosed.research_v2.companies[0].macro_links[0].confidence_reason,
+   "조건부 시나리오라 낮게 평가");
+ // Unknown extra keys pass through instead of being stripped.
+ assert.equal(collectionStatusSchema.parse({...collection,future_field:1}).future_field,1);
+ assert.deepEqual(collectionDiagnosticLines(diagnosed), [
+   "수집 상태 부분 완료 · 성공 1 · 부분 1 · 실패 1 · 출처 3개",
+   "TEST · 뉴스 부분: 일부 피드 실패",
+   "FRED 실패: 수집 실패: timeout",
+ ]);
+ assert.deepEqual(crossReviewDiagnosticLines(diagnosed), [
+   "TEST 기업·거시 대조 없음 · 기업 관측이 공식 primary 자료로 확인되지 않습니다.",
+   "TEST 종합 근거 선택 제외 1건: 문맥 예산 초과",
+ ]);
+ // No diagnostics fields (older report): no lines, no crash.
+ assert.deepEqual(collectionDiagnosticLines(reportSchema.parse(report)), []);
+ assert.deepEqual(crossReviewDiagnosticLines(reportSchema.parse(report)), []);
+ // Partial collection cannot headline as complete.
+ assert.equal(mainReportComplete(diagnosed), false);
+ assert.equal(reportHeadline(diagnosed), "부분 완료");
+ // Drift in the new fields is rejected, not silently dropped.
+ assert.throws(()=>reportSchema.parse({...report,
+   collection_status:{...collection,status:"done"}}));
+ assert.throws(()=>reportSchema.parse({...report,
+   research_v2:{companies:[{symbol:"TEST",
+     cross_review_diagnostic:{status:"matched"}}]}}));
+ assert.throws(()=>crossReviewDiagnosticSchema.parse(
+   {status:"empty",empty_reasons:"없음"}));
+ // Source-nature labels mirror backend research_render.source_nature.
+ assert.equal(sourceNatureLabel({kind:"financial",primary:true}),
+   "공식 재무 API 수치 · primary");
+ assert.equal(sourceNatureLabel({kind:"calculation",primary:false}),
+   "코드 계산(공식 발표 지표 아님) · non-primary");
+ assert.equal(sourceNatureLabel({kind:"indicator"}),
+   "공식 지표 시계열 · primary 미표시");
+ assert.equal(sourceNatureLabel({kind:"filing_index",primary:true,
+   content_scope:"접수 사실만"}),
+   "공식 공시 접수 목록(제목·접수 사실만, 본문 아님) · primary");
+ assert.equal(sourceNatureLabel({kind:"news",primary:false}),
+   "보도·RSS 제목 요약(원문 미확인) · non-primary");
+ assert.equal(sourceNatureLabel({kind:"mystery"}),
+   "출처 성격 미확인 · primary 미표시");
+ // Source primary/content_scope survive parsing typed.
+ const natured = reportSchema.parse({...report,sources:[
+   {...sourceRow,kind:"news",primary:false,content_scope:"제목·요약"}]});
+ assert.equal(natured.sources[0].primary,false);
+ assert.equal(sourceNatureLabel(natured.sources[0]),
+   "보도·RSS 제목 요약(원문 미확인) · non-primary");
  console.log('Frontend contracts passed');
 } finally {fs.rmSync(temp,{force:true});}

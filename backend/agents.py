@@ -10,6 +10,8 @@ import copy
 import hashlib
 import time
 import threading
+import unicodedata
+from difflib import SequenceMatcher
 import importlib
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
@@ -854,7 +856,219 @@ claim은 선택한 두 근거가 보유 종목에 어떻게 연결되는지 조�
 
 
 def normalized(value):
-    return re.sub(r'\s+', ' ', str(value)).strip().casefold()
+    """Canonical text for deterministic comparison.
+
+    Unicode compatibility forms, case, punctuation, spacing and number
+    formatting (``1,234.00`` vs ``1234``) must not defeat duplicate
+    detection; the words and values themselves are preserved.
+    """
+    text = unicodedata.normalize('NFKC', str(value)).casefold()
+    text = text.replace('−', '-')
+    # A sign before a number is part of the fact: -5% and 5% must
+    # never normalise to the same text.  Protect it through the
+    # punctuation strip below, then restore it attached to the number.
+    text = re.sub(r'(?<![\w.])([+-])\s*(?=\d)',
+                  lambda m: ' \x01' if m.group(1) == '-' else ' \x02', text)
+    text = re.sub(r'(?<=\d),(?=\d)', '', text)
+
+    def canonical_number(match):
+        number = match.group(0)
+        if '.' in number:
+            number = number.rstrip('0').rstrip('.')
+        return number.lstrip('0') or '0' if number.isdigit() else number
+
+    text = re.sub(r'\d+(?:\.\d+)?', canonical_number, text)
+    text = re.sub(r'[^\w\s%\x01\x02]', ' ', text, flags=re.UNICODE)
+    text = text.replace('\x01', '-').replace('\x02', '+')
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+# Direction, polarity and degree vocabulary.  Two sentences that
+# differ in any of these state different facts (흑자 vs 적자, 상회 vs
+# 하회, 높다 vs 낮다, 크게 vs 소폭) and must never be merged as
+# duplicates, however similar the rest of the wording is.
+_DIRECTION_WORDS = frozenset({
+    '증가', '감소', '상승', '하락', '개선', '악화', '확대', '축소', '성장', '둔화',
+    '흑자', '적자', '상회', '하회', '높', '낮', '크게', '소폭', '대폭', '조금',
+    '약간', '급증', '급감', '호조', '부진', '강세', '약세', '초과', '미달',
+    '웃돌', '밑돌', '상향', '하향', '긍정', '부정', '유리', '불리', '회복',
+    '순이익', '순손실', '이익', '손실', '강화', '약화', '늘었', '늘어', '줄었',
+    '줄어', '올랐', '오르', '내렸', '내리', '커졌', '작아졌', '마이너스',
+    '플러스', '상승세', '하락세', '호전', '악재', '호재',
+    'increase', 'increased', 'decrease', 'decreased', 'rise', 'rose', 'fall', 'fell',
+    'improve', 'improved', 'worsen', 'worsened', 'growth', 'decline', 'declined',
+    'profit', 'loss', 'above', 'below', 'higher', 'lower', 'beat', 'miss',
+    'missed', 'surplus', 'deficit', 'sharply', 'slightly', 'significantly',
+    'modestly', 'positive', 'negative', 'up', 'down', 'stronger', 'weaker',
+})
+_NEGATION_WORDS = frozenset({
+    '않', '아니', '없', '못', '부재', '결여',
+    'not', 'no', 'never', 'without', 'none', 'cannot',
+})
+
+
+def _comparison_tokens(value):
+    return normalized(value).split()
+
+
+def text_similarity(left, right):
+    """Deterministic similarity in [0, 1] for near-duplicate sentences."""
+    a, b = normalized(left), normalized(right)
+    if not a or not b:
+        return 1.0 if a == b else 0.0
+    if a == b:
+        return 1.0
+    tokens_a, tokens_b = set(a.split()), set(b.split())
+    jaccard = len(tokens_a & tokens_b) / len(tokens_a | tokens_b) if tokens_a | tokens_b else 0.0
+    containment = (len(tokens_a & tokens_b) / min(len(tokens_a), len(tokens_b))
+                   if tokens_a and tokens_b else 0.0)
+    return max(jaccard, containment * 0.95, SequenceMatcher(None, a, b).ratio())
+
+
+def is_similar_text(left, right, threshold=0.88):
+    """Near-duplicate test that never merges different facts.
+
+    Sentences whose numbers, direction words or negations differ are
+    different claims however similar their wording, so they are kept.
+    """
+    tokens_a, tokens_b = _comparison_tokens(left), _comparison_tokens(right)
+    if not tokens_a or not tokens_b:
+        return tokens_a == tokens_b
+    numbers_a = [t for t in tokens_a if any(ch.isdigit() for ch in t)]
+    numbers_b = [t for t in tokens_b if any(ch.isdigit() for ch in t)]
+    if numbers_a != numbers_b:
+        return False
+    text_a, text_b = ' '.join(tokens_a), ' '.join(tokens_b)
+    for vocabulary in (_DIRECTION_WORDS, _NEGATION_WORDS):
+        def present(text, tokens):
+            # Korean direction/negation stems ride inside inflected
+            # tokens (증가했습니다); English words match whole tokens.
+            return {word for word in vocabulary
+                    if (word in text if not word.isascii() else word in tokens)}
+        if present(text_a, tokens_a) != present(text_b, tokens_b):
+            return False
+    if text_a == text_b:
+        return True
+    # A long shared observation prefix must not make two different
+    # mechanisms "duplicates": only a small token-level edit counts.
+    from collections import Counter
+    difference = sum((Counter(tokens_a) - Counter(tokens_b)).values()) + \
+        sum((Counter(tokens_b) - Counter(tokens_a)).values())
+    allowed = max(2, int(max(len(tokens_a), len(tokens_b)) * 0.12 + 0.999))
+    return difference <= allowed and text_similarity(left, right) >= threshold
+
+
+def deduplicate_texts(values, threshold=0.88):
+    """First occurrence wins; exact and near duplicates are dropped."""
+    kept = []
+    for value in values:
+        if value and not any(is_similar_text(value, existing, threshold) for existing in kept):
+            kept.append(value)
+    return kept
+
+
+# --- Evidence-based confidence -------------------------------------------
+#
+# Confidence is differentiated deterministically from the cited sources
+# and claim kind instead of staying at a flat "medium": title/summary-only
+# or secondary reporting and conditional scenarios are low, primary
+# official material is medium, and only a factual claim corroborated by
+# primary material from at least two providers reaches high.  A model's
+# own lower rating is never raised.
+
+_OFFICIAL_KINDS = frozenset({'financial', 'filing_excerpt', 'fund_document', 'indicator'})
+_DERIVED_KINDS = frozenset({'financial_summary', 'calculation'})
+_TITLE_ONLY_KINDS = frozenset({'filing_index', 'news', 'quote'})
+
+
+def normalize_provider(provider):
+    """Canonical provider key: SEC and SEC EDGAR are one provider."""
+    text = str(provider or '').strip()
+    upper = text.upper()
+    if '사용자 지정' in text:
+        return '사용자 지정 URL'
+    if upper == 'SEC' or upper.startswith('SEC ') or upper.startswith('SEC/') \
+            or ' SEC' in upper or 'EDGAR' in upper:
+        return 'SEC'
+    if upper == 'DART' or upper.startswith('DART ') or ' DART' in upper:
+        return 'DART'
+    if 'FRED' in upper:
+        return 'FRED'
+    if 'YAHOO' in upper:
+        return 'Yahoo Finance'
+    if '네이버' in text or 'NAVER' in upper:
+        return '네이버페이 증권'
+    return text
+
+
+def source_strength(source):
+    """(score, label) for one cited source; higher is stronger evidence."""
+    if not isinstance(source, dict):
+        return 0, '출처 성격 미확인'
+    kind = source.get('kind')
+    scope = str(source.get('content_scope') or '')
+    if kind == 'filing_index' or '접수 사실만' in scope:
+        return 1, '공시 접수 목록(본문 아님)'
+    if kind == 'news' or '제목·요약' in scope:
+        return 1, '보도·제목 요약(원문 미확인)'
+    # A user-supplied URL excerpt is not promoted to official primary
+    # material just because the collector tagged it primary.
+    if normalize_provider(source.get('provider')) == '사용자 지정 URL':
+        return 2, '사용자 지정 URL 발췌(공식 여부 미확인)'
+    if kind in _OFFICIAL_KINDS and source.get('primary') is True:
+        return 4, '공식 원자료(primary)'
+    if kind == 'indicator':
+        # An indicator series is strength 4 only when it is actually
+        # marked primary; an unmarked series stays below that.
+        return 3, '지표 시계열(primary 미표시)'
+    if kind in _OFFICIAL_KINDS:
+        return 3, '공식 자료(primary 미표시)'
+    if kind in _DERIVED_KINDS:
+        return 3, '공식 자료 기반 계산·재구성'
+    if kind == 'quote':
+        return 2, '시세 관측'
+    if source.get('primary') is True:
+        return 3, 'primary 자료'
+    return 1, '출처 성격 미확인'
+
+
+def evidence_confidence(kind, cited_sources, model_confidence=None):
+    """Return ``(confidence, reason)`` capped by evidence strength."""
+    cited = [s for s in cited_sources or [] if isinstance(s, dict)]
+    strengths = [source_strength(s) for s in cited]
+    best = max((score for score, _ in strengths), default=0)
+    primary_providers = {normalize_provider(s.get('provider')) for s in cited
+                         if source_strength(s)[0] >= 4 and s.get('provider')}
+    if kind == 'scenario':
+        # Medium needs corroboration, not just a second citation: a
+        # primary source plus another solid source from a different
+        # provider.  Official + news title, or two excerpts from the
+        # same provider, stay low.
+        solid_providers = {normalize_provider(s.get('provider')) for s in cited
+                           if source_strength(s)[0] >= 3 and s.get('provider')}
+        level = ('medium' if best >= 4 and len(solid_providers) >= 2
+                 else 'low')
+        reason = '조건부 시나리오라 확정 사실보다 낮게 평가'
+    elif best <= 1:
+        level = 'low'
+        reason = '제목·요약 또는 성격 미확인 출처만 인용'
+    elif kind == 'fact' and len(primary_providers) >= 2:
+        level = 'high'
+        reason = '서로 다른 공식 primary 출처가 함께 뒷받침'
+    elif best >= 3:
+        level = 'medium'
+        reason = '공식 자료 또는 그 기반 계산을 인용'
+    else:
+        level = 'low'
+        reason = '시세 등 보조 관측만 인용'
+    order = {'low': 0, 'medium': 1, 'high': 2}
+    if model_confidence in order and order[model_confidence] < order[level]:
+        level = model_confidence
+        reason += '; 모델의 더 낮은 자체 평가 유지'
+    labels = sorted({label for _, label in strengths})
+    if labels:
+        reason += ' (' + ', '.join(labels) + ')'
+    return level, reason
 
 
 def checked_sources(sources):
@@ -880,18 +1094,72 @@ def finding_takeaway(claim):
     return claim.strip()
 
 
+def _first_sentence(text, limit=280):
+    """First sentence, truncated only at a sentence/word boundary."""
+    message = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if len(message) <= limit:
+        return message
+    first = re.split(r'(?<=[.!?。])\s+', message, maxsplit=1)[0]
+    if len(first) <= limit:
+        return first
+    window = message[:limit]
+    boundaries = [m.end() for m in re.finditer(r'[.!?。](?=\s|$)', window)]
+    if boundaries:
+        return window[:boundaries[-1]].rstrip()
+    cut = window.rfind(' ')
+    return (window[:cut].rstrip() if cut > 0 else window.rstrip()) + '…'
+
+
 def rebuild_summary(report):
-    # Never reuse a draft summary after removing claims.
-    paragraphs = []
-    for finding in report.findings[:3]:
-        message = finding_takeaway(finding.claim)
-        if len(message)>280:
-            message = re.split(r'(?<=[.!?])\s+',message,maxsplit=1)[0]
-        paragraph = finding.subject+' · '+message
-        if paragraph not in paragraphs:
-            paragraphs.append(paragraph)
+    """Synthesise the core judgments from reviewed findings only.
+
+    Never reuse a draft summary after removing claims.  Selection favours
+    factual, higher-confidence findings and subject diversity over raw
+    order, near-duplicate takeaways are shown once, and each paragraph
+    keeps its countercase so the summary cannot read as a one-sided
+    recommendation.
+    """
+    kind_rank = {'fact': 0, 'inference': 1, 'scenario': 2}
+    confidence_rank = {'high': 0, 'medium': 1, 'low': 2}
+    ranked = sorted(enumerate(report.findings),
+                    key=lambda pair: (kind_rank.get(pair[1].kind, 3),
+                                      confidence_rank.get(pair[1].confidence, 3),
+                                      pair[0]))
+    selected, seen_subjects = [], set()
+    for _index, finding in ranked:  # best finding per topic first
+        # Subject is "SYMBOL · title": diversity is by title/topic,
+        # not by symbol (every finding of one company shares that).
+        subject_key = normalized(
+            finding.subject.split('·', 1)[1]
+            if '·' in finding.subject else finding.subject)
+        if subject_key not in seen_subjects:
+            seen_subjects.add(subject_key)
+            selected.append(finding)
+        if len(selected) >= 3:
+            break
+    if len(selected) < 3:
+        for _index, finding in ranked:
+            if finding not in selected:
+                selected.append(finding)
+            if len(selected) >= 3:
+                break
+    kind_labels = {'fact': '관측 사실', 'inference': '해석', 'scenario': '조건부 시나리오'}
+    paragraphs, takeaways = [], []
+    for finding in selected:
+        message = _first_sentence(finding_takeaway(finding.claim))
+        if not message or any(is_similar_text(message, seen) for seen in takeaways):
+            continue
+        takeaways.append(message)
+        paragraph = (finding.subject + ' · ' + message +
+                     f" ({kind_labels.get(finding.kind, finding.kind)} · 신뢰도 {finding.confidence}"
+                     f" · 근거 {len(finding.evidence_ids)}개)")
+        counter = _first_sentence(finding.counterpoint, 160)
+        if counter and not is_similar_text(counter, message):
+            paragraph += ' 반대 설명: ' + counter
+        paragraphs.append(paragraph)
     report.summary = '\n\n'.join(paragraphs) or '근거 검토를 통과한 분석이 없습니다.'
-    report.watchlist = list(dict.fromkeys(f.revisit_when for f in report.findings if f.revisit_when))[:5]
+    report.watchlist = deduplicate_texts(
+        [f.revisit_when for f in report.findings if f.revisit_when])[:5]
     return report
 
 
@@ -919,14 +1187,27 @@ def validate_references(report, sources, *, preserve_finding_variants=False):
                 report.limitations.append('유효하지 않거나 누락된 출처를 가진 논점을 제외했습니다.')
                 continue
             item.evidence_ids = list(dict.fromkeys(item.evidence_ids))
-            if field == 'findings':
-                signature = finding_review_key(item) if preserve_finding_variants else normalized(item.claim)
+            if field == 'findings' and preserve_finding_variants:
+                # Variants sharing a body but differing in countercase or
+                # monitor still need separate review verdicts.
+                signature = finding_review_key(item)
+                duplicate = signature in signatures
+                signatures.add(signature)
+            elif field == 'findings':
+                duplicate = any(
+                    normalized(item.claim) == normalized(other.claim)
+                    or (is_similar_text(item.claim, other.claim)
+                        and (is_similar_text(item.subject, other.subject, 0.7)
+                             or set(item.evidence_ids) & set(other.evidence_ids)))
+                    for other in kept)
             else:
-                signature = normalized(item.portfolio_view + ' ' + item.macro_view + ' ' + item.assessment)
-            if signature in signatures:
-                report.limitations.append('동일한 문장의 중복 논점을 제외했습니다.')
+                text = item.portfolio_view + ' ' + item.macro_view + ' ' + item.assessment
+                duplicate = any(is_similar_text(
+                    text, other.portfolio_view + ' ' + other.macro_view + ' ' + other.assessment)
+                    for other in kept)
+            if duplicate:
+                report.limitations.append('동일하거나 유사한 문장의 중복 논점을 제외했습니다.')
                 continue
-            signatures.add(signature)
             kept.append(item)
         setattr(report, field, kept[:8 if field == 'findings' else 4])
     report.limitations = list(dict.fromkeys(report.limitations))
@@ -1060,12 +1341,16 @@ def review_report(model, role, draft, payload, *, preserve_finding_variants=Fals
             continue
         accepted[key] = item
         if item['type'] == 'finding':
-            # Self-review does not justify raising confidence.
             f = Finding(**{k: item[k] for k in (
                 'subject', 'claim', 'kind', 'evidence_ids', 'confidence',
                 'counterpoint', 'revisit_when')})
-            if f.confidence == 'high':
-                f.confidence = 'medium'
+            # Confidence is differentiated by cited-source strength and
+            # claim kind; self-review never raises it above that cap or
+            # above the model's own lower rating.
+            f.confidence, confidence_reason = evidence_confidence(
+                f.kind, cited, f.confidence)
+            entry['confidence'] = f.confidence
+            entry['confidence_reason'] = confidence_reason
             entry['finding_digest'] = finding_review_digest(f)
             kept['finding'].append(f)
         else:
@@ -1260,9 +1545,14 @@ def run_legacy_agents(model, snapshot, portfolio, macro):
                    'source_groups': {'portfolio': sorted(p_ids), 'macro': sorted(m_ids)},
                    'warnings': warnings}
         final = safe_analyze(model, 'synthesis', payload)
+    from diagnostics import build_collection_status
+    collection = build_collection_status(
+        portfolio, macro, symbols=[p['symbol'] for p in positions],
+        dossiers=portfolio.get('dossiers'))
     return dict(portfolio=first, macro=second, synthesis=final, sources=sources,
-                warnings=warnings, created_at=now(),
-                complete=all(x['status'] == 'ok' for x in (first, second, final)))
+                warnings=warnings, created_at=now(), collection_status=collection,
+                complete=all(x['status'] == 'ok' for x in (first, second, final))
+                and collection['status'] == 'completed')
 
 
 

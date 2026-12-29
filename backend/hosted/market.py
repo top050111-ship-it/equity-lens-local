@@ -236,9 +236,11 @@ class RealMarket(MarketData):
                     params={**params, "sort_order": "desc",
                             "limit": 40},
                     ttl=3600)
-                sources.append(fred_evidence(
+                source = fred_evidence(
                     series_id, metadata["seriess"][0],
-                    observations["observations"]))
+                    observations["observations"])
+                sources.append(source)
+                warnings.extend(source.get("warnings") or [])
             except _OfficialError as exc:
                 warnings.append(
                     f"FRED {series_id}: 수집 실패 [{exc.code}]")
@@ -356,7 +358,7 @@ class RealMarket(MarketData):
             records = recent_records(records)
             out["sources"] += financial_evidence(
                 records, symbol, out.get("cik"))
-            metrics, calcs = compute_metrics(records, symbol)
+            metrics, calcs = compute_metrics(records, symbol, out["warnings"])
             out["sources"] += calcs
             out["sources"] += financial_summaries(records, symbol)
             if not records and asset_type == "company":
@@ -533,6 +535,10 @@ class RealMarket(MarketData):
             _check_identity(parsed, symbol, yahoo_symbol, market)
         except (ValueError, KeyError, TypeError, IndexError):
             return None
+        # Original collection time, so _history can name the cache
+        # age. Hosted has no expired-cache fallback: the expiry check
+        # above already refused an expired record.
+        parsed["fetched_at"] = fetched_at
         return parsed
 
     def _store_series(self, provider, symbol, yahoo_symbol,
@@ -679,7 +685,7 @@ class RealMarket(MarketData):
                         if failures else None)
                 return _history(symbol, yahoo_symbol, cached, provider,
                                 attempts, chart_range, cached=True,
-                                note=note)
+                                note=note, now_epoch=now_epoch)
             attempts += 1
             try:
                 if provider == YAHOO_SOURCE:
