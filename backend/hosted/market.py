@@ -415,7 +415,7 @@ class RealMarket(MarketData):
     # -- daily prices ---------------------------------------------------
     def _price_key(self, provider, symbol, yahoo_symbol, chart_range):
         identity = json.dumps(
-            ["price-v1", provider, symbol, yahoo_symbol, chart_range],
+            ["price-v2", provider, symbol, yahoo_symbol, chart_range],
             sort_keys=True)
         return hashlib.sha256(identity.encode()).hexdigest()
 

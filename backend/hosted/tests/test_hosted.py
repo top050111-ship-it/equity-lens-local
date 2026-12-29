@@ -400,6 +400,21 @@ class HostedTests(unittest.TestCase):
 
 
 class PortfolioDateTests(unittest.TestCase):
+    def test_review_available_before_nine_am_kst(self):
+        from hosted.portfolio import Portfolio
+        from portfolio_review import portfolio_review
+        result = {"research_v2": {}, "created_at": "2025-01-31T16:00:00Z"}
+        for basis, field in (("weight", "weight_pct"), ("value", "value_krw"), ("priced", "quantity")):
+            rows = [{**row, field: n} for row, n in zip(SYNTH["positions"], (60, 40))]
+            if basis != "priced":
+                for row in rows:
+                    del row["price"], row["quantity"]
+            portfolio = Portfolio.model_validate({**SYNTH, "basis": basis, "positions": rows,
+                                                   "fx": 1400 if basis == "priced" else None})
+            review = portfolio_review(result, portfolio.freeze())
+            self.assertEqual(review["status"], "ok", review)
+            self.assertEqual(review["usd_pct"], 100)
+
     def test_kst_today_is_not_a_future_valuation_date(self):
         # Judging "future" in UTC rejected a KST-today portfolio every
         # Korean morning (00:00-09:00 KST is still yesterday in UTC).

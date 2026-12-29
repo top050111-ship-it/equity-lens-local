@@ -196,6 +196,11 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
     if original['macro'] != result['macro'] or original['sources'] != result['sources']:
         raise ValueError('보존해야 하는 거시 분석 또는 원자료가 변경되었습니다.')
     record_section_status(result, preserve_stages=('macro',) if repaired_issuers else ('macro', 'portfolio'))
+    # Never carry over pre-repair coverage or apply old scenario weights to a new snapshot.
+    from portfolio_review import attach_portfolio_review
+    deep.pop('portfolio_review', None)
+    if snapshot is not None:
+        attach_portfolio_review(result, snapshot)
     validate_deep_result(deep, set(sources))
     return result
 

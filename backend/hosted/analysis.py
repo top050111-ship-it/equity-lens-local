@@ -715,6 +715,8 @@ def deep_report(snapshot, base, market, call, deadline=None,
                            or result.get("partial_reasons")):
         has_result = True
     status = "completed" if complete else "partial" if has_result else "failed"
+    from portfolio_review import attach_portfolio_review
+    attach_portfolio_review(result, snapshot)
     return status, {"report": result, "markdown": render_deep_report(result, snapshot)}
 
 
