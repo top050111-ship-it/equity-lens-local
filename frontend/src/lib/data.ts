@@ -243,6 +243,12 @@ const historicalRiskSchema = z.array(z.object({
   months: z.number().int().positive(), start: month, end: month,
   cumulative_return: change, annualized_volatility: change.nonnegative().nullable(),
   max_drawdown: change.min(-1).max(0), peak_month: scenarioMonth, trough_month: scenarioMonth,
+  drawdown: z.object({
+    recovery_month: scenarioMonth,
+    holdings: z.array(z.object({
+      symbol: short, peak_weight: change.min(0).max(1), krw_return: change.min(-1), contribution: change,
+    })).min(1).max(100),
+  }).optional().catch(undefined),
   worst_month: month, worst_month_return: change, local_contribution: change,
   fx_contribution: change, interaction_contribution: change,
   holdings: z.array(z.object({

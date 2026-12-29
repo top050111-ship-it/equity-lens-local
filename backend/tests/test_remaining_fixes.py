@@ -253,6 +253,20 @@ class BoundedLinkRewriteTests(unittest.TestCase):
         self.model.review.assert_called_once()
         self.model.analyze.assert_called_once()
 
+    def test_direct_candidate_within_source_scope_must_also_fit_link_budget(self):
+        from deep_research import analyze_synthesis
+        rate = next(s for s in self.payload['sources'] if s.get('url', '').endswith('/DGS10'))
+        official = {'id': 'EXPOSURE', 'provider': 'DART', 'kind': 'filing_excerpt', 'primary': True,
+                    'symbols': ['005930'], 'title': '005930 공시',
+                    'content': '해외 종속기업이 활용할 수 있는 차입한도를 확보하고 있습니다.'}
+        payload = {**self.payload, 'asset_type': 'company', 'positions': [{'symbol': '005930'}],
+                   'sources': [], 'source_groups': {'portfolio': [], 'macro': []}}
+        result = analyze_synthesis(self.model, payload, [official], [rate],
+                                   settings={'link_char_budget': 100, 'profile': 'ollama'})
+        self.assertEqual(result['status'], 'failed')
+        self.model.review.assert_not_called()
+        self.model.analyze.assert_not_called()
+
     def test_empty_fund_link_uses_one_candidate_and_requires_original_quotes(self):
         original = self.payload['sources']
         rate = next(s for s in original if s['id'] == self.payload['source_groups']['macro'][0])

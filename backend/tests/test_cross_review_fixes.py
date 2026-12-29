@@ -197,7 +197,8 @@ class DuplicateInsightTests(unittest.TestCase):
                    'sources': [{'id': 's1', 'content': '매출이 증가했다'}],
                    'asset_type': 'company'}
 
-        def review(model, role, report, payload):
+        def review(model, role, report, payload, *, preserve_finding_variants=False):
+            self.assertTrue(preserve_finding_variants)
             return report.model_copy(update={
                 'findings': report.findings[:1]}), []
 

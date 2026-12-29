@@ -128,7 +128,9 @@ def usage_summary_lines(result):
     """Model usage/cost section; unmeasured cost is never shown as zero."""
     from model_usage import usage_lines
     summary = result.get('usage') or (result.get('diagnostics') or {}).get('usage')
-    lines = ['## 모델 사용량·비용', '']
+    repair = (result.get('research_v2') or {}).get('link_repair') or {}
+    heading = '이번 복구의 모델 사용량·비용' if repair.get('usage_scope') == 'link_repair' else '모델 사용량·비용'
+    lines = ['## ' + heading, '']
     lines += ['- ' + esc(line) for line in usage_lines(summary, result.get('model'))]
     budget = result.get('budget') or (result.get('diagnostics') or {}).get('budget')
     if isinstance(budget, dict) and budget.get('caps'):
@@ -206,14 +208,17 @@ def historical_risk_lines(scenario, heading):
     lines = [heading + ' 현재 비중을 과거에 적용한 원화 수익과 위험', '',
              '각 기간 시작에 보고서 비중으로 투자한 뒤 리밸런싱 없이 보유한 가상 경로입니다. '
              '실제 계좌 수익률이나 예측이 아닙니다. 완료월 조정종가와 월말 환율 기준입니다.', '',
-             '| 기간 | 시작~종료 월말 | 누적 수익률 | 연환산 변동성 | 최대 낙폭 | 고점 → 저점 | 최저 수익 월 |',
-             '|---|---|---:|---:|---:|---|---|']
+             '| 기간 | 시작~종료 월말 | 누적 수익률 | 연환산 변동성 | 최대 낙폭 | 고점 → 저점 | 최저 수익 월 | 고점 회복 |',
+             '|---|---|---:|---:|---:|---|---|---|']
     for row in rows:
         vol = row['annualized_volatility']
         drawdown = f"{row['peak_month']} → {row['trough_month']}" if row['peak_month'] else '—'
+        recovery = '—'
+        if row.get('drawdown'):
+            recovery = row['drawdown']['recovery_month'] or '종료 월말까지 미회복'
         lines.append(f"| {row['months']}개월 | {row['start']}~{row['end']} | {row['cumulative_return']:+.2%} | "
                      f"{format(vol, '.2%') if vol is not None else '—'} | {row['max_drawdown']:.2%} | {drawdown} | "
-                     f"{row['worst_month']} ({row['worst_month_return']:+.2%}) |")
+                     f"{row['worst_month']} ({row['worst_month_return']:+.2%}) | {recovery} |")
     lines += ['', '연환산 변동성은 12개월 이상 월수익률의 표본 표준편차에 √12를 곱했습니다. '
               '월말 최대 낙폭은 월중 하락을 놓칠 수 있습니다. 연속 공통 이력이 있는 기간만 표시합니다.', '',
               '| 누적 수익 기여도(%p) | 현지 가격·배당 | 환율 | 가격·환율 교차효과 |', '|---|---:|---:|---:|']
@@ -227,6 +232,15 @@ def historical_risk_lines(scenario, heading):
         fx = f"{item['fx_return']:+.2%}" if item['currency'] == 'USD' else '—'
         lines.append(f"| {esc(item['symbol'])} | {item['weight']:.2%} | {item['local_return']:+.2%} | "
                      f"{fx} | {item['krw_return']:+.2%} | {item['contribution']*100:+.2f} |")
+    if episode := focus.get('drawdown'):
+        lines += ['', f"**최근 {focus['months']}개월 최대 낙폭의 종목별 기여도** "
+                  f"· {focus['peak_month']} 고점에서 {focus['trough_month']} 저점까지 {focus['max_drawdown']:.2%}", '',
+                  '고점 당시 비중에 고점부터 저점까지의 원화 수익률을 곱했습니다. '
+                  '양의 기여도는 같은 기간 포트폴리오 손실을 줄인 효과입니다.', '',
+                  '| 종목 | 고점 비중 | 고점~저점 원화 수익률 | 낙폭 기여도(%p) |', '|---|---:|---:|---:|']
+        for item in sorted(episode['holdings'], key=lambda h: h['contribution']):
+            lines.append(f"| {esc(item['symbol'])} | {item['peak_weight']:.2%} | {item['krw_return']:+.2%} | "
+                         f"{item['contribution']*100:+.2f} |")
     return lines + ['']
 
 
@@ -515,7 +529,8 @@ def render_deep_report(result,snapshot):
         if result['macro']['status'] != 'ok':
             lines += ['- ' + esc(note) for note in result['macro']['report'].get('limitations', [])]
         lines += ['', '</details>', '']
-    source_ids = {source['id'] for source in result['sources']}
+    from research_cross_review import cross_review
+    sources_by_id = {source['id']: source for source in result['sources']}
     for c in deep['companies']:
         symbol=c['symbol']
         is_fund = c.get('asset_type') == 'fund'
@@ -555,7 +570,7 @@ def render_deep_report(result,snapshot):
             lines+=['| 지표 | 기간 | 유형·범위 | 값 | 단위 | 계산 입력·원자료 | 계산 근거 |','|---|---|---|---:|---|---|---|']
             for r in c['metrics']:
                 cells = [esc(r['label']), _period(r), esc(period_name(r)) + ' · ' + esc(r.get('scope') or '미확인'),
-                         amount(r['value']), esc(r['unit']), _metric_inputs(r, source_ids), evidence_ref(r['evidence_id'])]
+                         amount(r['value']), esc(r['unit']), _metric_inputs(r, sources_by_id), evidence_ref(r['evidence_id'])]
                 lines.append('| ' + ' | '.join(cells) + ' |')
             if any('fcf' in r.get('name','').lower() for r in c['metrics']):
                 lines+=['','FCF 참고치는 영업현금흐름에서 유형자산 취득 현금유출만 차감합니다. 회사가 발표한 FCF와 다를 수 있습니다. 금융업 해석에는 별도 검토가 필요합니다.']
@@ -592,9 +607,28 @@ def render_deep_report(result,snapshot):
         if not c['macro_links']:lines+=['실제 연결을 뒷받침하는 검토 통과 논점 없음.','']
         lines+=['### 재확인 조건','']
         checks = recheck_conditions(c)
+        comparisons = cross_review(c, result['macro'], deep.get('source_groups', {}), sources_by_id)
+        if comparisons:
+            lines += ['**종목·거시 해석과 조건부 연결 대조**', '',
+                      '종목·거시 분석에서 각각 검토한 관측값과 본문 인용을 연결 단계에서 다시 사용한 경우입니다. '
+                      '같은 자료를 재사용하므로 세 해석이 서로 독립적으로 검증됐다고 볼 수 없습니다.', '']
+            displayed = set()
+            for rows in comparisons:
+                lines += ['| 구분 | 해석·전달 경로 | 반대 설명 | 다음 확인 | 근거 |', '|---|---|---|---|---|']
+                for label, claim, counter, check, ids in rows:
+                    cells = [esc(value) or '—' for value in (label, claim, counter, check)]
+                    cells.append(', '.join(evidence_ref(eid) for eid in ids))
+                    lines.append('| ' + ' | '.join(cells) + ' |')
+                    displayed.add(check)
+                lines.append('')
+            checks = [check for check in checks if check not in displayed]
+            if checks:
+                lines += ['그 밖의 재확인 조건', '']
+        elif c.get('insights') and c.get('macro_links'):
+            lines += ['세 분석의 관측값과 본문 인용을 함께 대조할 수 없어 개별 확인 조건만 표시합니다.', '']
         if checks:
             lines+=['- '+esc(x) for x in checks]
-        else:
+        elif not comparisons:
             lines+=['재확인 조건이 없습니다. 검토 통과 논점이 없어 다음 확인할 항목을 정할 수 없습니다.']
         lines+=['']
         for note in c.get('macro_warnings', []):

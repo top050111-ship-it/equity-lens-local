@@ -16,6 +16,7 @@ from price_history import YAHOO_SOURCE
 
 HORIZONS = (12, 60, 120)
 TRAILING_MONTHS = (1, 3, 6, 12, 36, 60, 120)
+RETURN_TOLERANCE = 1e-12  # Ignore roundoff on equal highs, recoveries and flat returns.
 BASE_CURRENCY = 'KRW'
 FX_SYMBOL = 'KRW=X'  # KRW per USD
 MONTH_END_LAG_DAYS = 7
@@ -143,6 +144,45 @@ def _compound_columns(rows):
     return tuple(math.prod(column) for column in zip(*rows))
 
 
+def _drawdown(path, start, weights, levels_by_asset):
+    """First deepest trough, measured from the latest equal high before it."""
+    peak = 0
+    high = path[0]
+    worst = 0.0
+    episode = None
+    for index, value in enumerate(path[1:], 1):
+        if value >= high or math.isclose(value, high, rel_tol=RETURN_TOLERANCE):
+            high = max(high, value)
+            peak = index
+            continue
+        decline = value / path[peak] - 1
+        if decline < worst - RETURN_TOLERANCE:
+            worst = decline
+            episode = peak, index
+    if episode is None:
+        return {'max_drawdown': 0.0, 'peak_month': None, 'trough_month': None}
+
+    peak, trough = episode
+    recovery = next((_month_label(start + i) for i in range(trough + 1, len(path))
+                     if path[i] >= path[peak] or math.isclose(path[i], path[peak], rel_tol=RETURN_TOLERANCE)), None)
+    holdings = []
+    for symbol, levels in levels_by_asset.items():
+        # All prices already include FX. Use the weight that drifted to the
+        # portfolio peak, and the same pair of months for every holding.
+        peak_level = levels[start + peak]
+        peak_weight = weights[symbol] * (peak_level / levels[start]) / path[peak]
+        krw_return = levels[start + trough] / peak_level - 1
+        if not math.isfinite(krw_return):
+            raise ArithmeticError('non-finite drawdown attribution')
+        holdings.append({'symbol': symbol, 'peak_weight': peak_weight, 'krw_return': krw_return,
+                         'contribution': peak_weight * krw_return})
+    if abs(math.fsum(h['contribution'] for h in holdings) - worst) > RETURN_TOLERANCE:
+        raise ArithmeticError('inconsistent drawdown attribution')
+    return {'max_drawdown': worst, 'peak_month': _month_label(start + peak),
+            'trough_month': _month_label(start + trough),
+            'drawdown': {'recovery_month': recovery, 'holdings': holdings}}
+
+
 def _historical_window(months, end, weights, levels_by_asset, usd_levels, fx_levels):
     """Hypothetical trailing path, using the latest portfolio weights only at inception.
 
@@ -157,19 +197,7 @@ def _historical_window(months, end, weights, levels_by_asset, usd_levels, fx_lev
             for month in range(start, end + 1)]
     if any(not math.isfinite(value) or value <= 0 for value in path):
         raise ArithmeticError('invalid historical portfolio value')
-    returns = []
-    peak = 0
-    drawdown = 0.0
-    peak_month = trough_month = None
-    for index in range(1, len(path)):
-        returns.append(path[index] / path[index - 1] - 1)
-        if path[index] > path[peak]:
-            peak = index
-        decline = path[index] / path[peak] - 1
-        if decline < drawdown and decline < -1e-12:
-            drawdown = decline
-            peak_month = _month_label(start + peak)
-            trough_month = _month_label(start + index)
+    returns = [value / previous - 1 for previous, value in zip(path, path[1:])]
     worst = returns.index(min(returns))
     holdings = []
     for symbol, levels in levels_by_asset.items():
@@ -191,7 +219,7 @@ def _historical_window(months, end, weights, levels_by_asset, usd_levels, fx_lev
         'months': months, 'start': _month_label(start), 'end': _month_label(end),
         'cumulative_return': math.fsum(h['contribution'] for h in holdings),
         'annualized_volatility': volatility,
-        'max_drawdown': drawdown, 'peak_month': peak_month, 'trough_month': trough_month,
+        **_drawdown(path, start, weights, levels_by_asset),
         'worst_month': _month_label(start + worst + 1), 'worst_month_return': returns[worst],
         'local_contribution': math.fsum(h['weight'] * h['local_return'] for h in holdings),
         'fx_contribution': math.fsum(h['weight'] * h['fx_return'] for h in holdings),
@@ -232,7 +260,7 @@ def _distribution(factors, weights, months):
         raise ArithmeticError('non-finite terminal portfolio value')
     # Compounding a sequence and its inverse can leave a tiny floating-point
     # residual on an otherwise flat path.
-    gains = [0.0 if abs(value) <= 1e-12 else value for value in gains]
+    gains = [0.0 if abs(value) <= RETURN_TOLERANCE else value for value in gains]
     returns = gains if months == 12 else [
         math.expm1(math.log1p(v) * (12 / months)) if v > -1 else -1.0 for v in gains]
     ordered = sorted(returns)

@@ -111,6 +111,9 @@ try {
    holdings:[{symbol:"TEST",currency:"USD",weight:1,local_return:-.1,fx_return:-.05,krw_return:-.145,contribution:-.145}]};
  const withHistory = historical_risk=>reportSchema.parse({...report,portfolio_scenarios:{...scenario,historical_risk}}).portfolio_scenarios;
  assert.deepEqual(withHistory([risk]).historical_risk,[risk]);
+ const drawdown={recovery_month:null,holdings:[{symbol:"TEST",peak_weight:1,krw_return:-.145,contribution:-.145}]};
+ assert.deepEqual(withHistory([{...risk,drawdown}]).historical_risk[0].drawdown,drawdown);
+ assert.equal(withHistory([{...risk,drawdown:{...drawdown,holdings:[]}}]).historical_risk[0].cumulative_return,-.145);
  assert.equal(withHistory([{...risk,max_drawdown:1}]).historical_risk,undefined);
  assert.deepEqual(withHistory([{...risk,start:"bad"}]).horizons,scenario.horizons);
  const review = {status:"ok",basis:"priced",as_of:at,top_three_pct:100,usd_pct:100,hhi:1,effective_holdings:1,
