@@ -4,7 +4,7 @@
 from __future__ import annotations
 from common import decimal, now, write_private
 from datetime import date
-from financials import LABELS, comparable_period
+from financials import LABELS, comparable_period, form_mismatch_note
 from deep_research import TOPIC_LABELS
 import json
 import re
@@ -38,33 +38,219 @@ def evidence_ref(eid):
     return '['+eid+'](#'+eid.lower()+')'
 
 
+def source_nature(source):
+    """Plain label for what a cited source actually is, incl. primary status.
+
+    A claim citing a filing body, a filing index title, a news summary
+    and a code calculation must not look equally grounded, so the label
+    travels next to the citation wherever a claim is printed.  The
+    content scope wins over the kind: a title/summary-only excerpt is
+    never labelled a body excerpt, and a user-supplied URL is never
+    labelled official primary material.
+    """
+    if not isinstance(source, dict):
+        return '출처 성격 미확인 · primary 미확인'
+    kind = source.get('kind')
+    scope = str(source.get('content_scope') or '')
+    provider = str(source.get('provider') or '').strip()
+    primary = source.get('primary')
+    user_supplied = '사용자 지정' in provider
+    primary_label = ('primary 미확인(사용자 지정 URL)' if user_supplied
+                     else 'primary' if primary is True
+                     else 'non-primary' if primary is False else 'primary 미표시')
+    official_provider = provider.upper().startswith(('SEC', 'DART', 'FRED')) \
+        or '공식' in provider
+    if kind == 'filing_index' or '접수 사실만' in scope:
+        label = '공식 공시 접수 목록(제목·접수 사실만, 본문 아님)'
+    elif '제목·요약' in scope or kind == 'news':
+        label = '보도·RSS 제목 요약(원문 미확인)'
+    elif user_supplied:
+        label = '사용자 지정 URL 발췌(공식 여부 미확인)'
+    elif kind == 'filing_excerpt':
+        label = ('공식 공시·회사 발표 본문 발췌' if official_provider
+                 or primary is True else '공시·문서 본문 발췌(공급처 미확인)')
+    elif kind == 'fund_document':
+        label = '공식 상품 문서' if official_provider or primary is True \
+            else '상품 문서(공급처 미확인)'
+    elif kind == 'financial':
+        label = '공식 재무 API 수치' if official_provider or primary is True \
+            else '재무 수치(공급처 미확인)'
+    elif kind == 'financial_summary':
+        label = '공식 재무 재배열 요약'
+    elif kind == 'calculation':
+        label = '코드 계산(공식 발표 지표 아님)'
+    elif kind == 'indicator':
+        label = '공식 지표 시계열' if official_provider else '지표 시계열(공급처 미확인)'
+    elif kind == 'quote':
+        label = '시세 관측'
+    else:
+        label = '출처 성격 미확인'
+    label += ' · ' + primary_label
+    if provider:
+        label += ' · 공급처 ' + provider
+    return label
+
+
+def evidence_refs(eids, sources_by_id=None):
+    """Citation links annotated with each source's nature.
+
+    A citation whose source cannot be found is labelled unconfirmed
+    rather than printed bare, which would look as grounded as a
+    verified primary citation.
+    """
+    refs = []
+    for eid in eids or []:
+        source = (sources_by_id or {}).get(eid)
+        refs.append(evidence_ref(eid) + ' (' + esc(source_nature(source)) + ')')
+    return ', '.join(refs)
+
+
 IMPACT_LABELS = {'positive': '긍정적일 가능성(조건부)', 'negative': '부정적일 가능성(조건부)',
                  'mixed': '방향이 엇갈림(조건부)', 'uncertain': '불확실'}
 
 
-def conclusion_text(c):
-    """One plain-language conclusion per company: what passed review, and its limits."""
-    n = len(c.get('insights', []))
+def _first_sentence(text, limit=220):
+    """First sentence, truncated only at a sentence/word boundary."""
+    message = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if len(message) <= limit:
+        return message
+    first = re.split(r'(?<=[.!?。])\s+', message, maxsplit=1)[0]
+    if len(first) <= limit:
+        return first
+    window = message[:limit]
+    boundaries = [m.end() for m in re.finditer(r'[.!?。](?=\s|$)', window)]
+    if boundaries:
+        return window[:boundaries[-1]].rstrip()
+    cut = window.rfind(' ')
+    return (window[:cut].rstrip() if cut > 0 else window.rstrip()) + '…'
+
+
+def _insight_confidence(item, sources_by_id=None):
+    """(confidence, best source strength) for one insight."""
+    from agents import evidence_confidence, source_strength
+    cited = [(sources_by_id or {}).get(eid)
+             for eid in item.get('evidence_ids', [])]
+    cited = [source for source in cited if isinstance(source, dict)]
+    if cited:
+        confidence = evidence_confidence(item.get('kind'), cited)[0]
+        strength = max(source_strength(source)[0] for source in cited)
+    else:
+        confidence = item.get('confidence') or 'low'
+        strength = 0
+    return confidence, strength
+
+
+def _ranked_insights(c, sources_by_id=None):
+    """Core-judgment order: facts, confidence and source strength first.
+
+    A low-confidence downside claim no longer outranks a corroborated
+    fact just for being negative; impact direction breaks ties after
+    evidence quality.
+    """
+    kind_rank = {'fact': 0, 'inference': 1, 'scenario': 2}
+    impact_rank = {'negative': 0, 'mixed': 1, 'positive': 2, 'uncertain': 3}
+    confidence_rank = {'high': 0, 'medium': 1, 'low': 2}
+
+    def key(pair):
+        index, item = pair
+        confidence, strength = _insight_confidence(item, sources_by_id)
+        return (kind_rank.get(item.get('kind'), 3),
+                confidence_rank.get(confidence, 3), -strength,
+                impact_rank.get(item.get('impact'), 4), index)
+
+    return sorted(enumerate(c.get('insights', [])), key=key)
+
+
+def conclusion_text(c, sources_by_id=None, macro=None, collection=None):
+    """Evidence-based core judgment per company, without a recommendation.
+
+    Synthesises the reviewed insights themselves — topic, interpretation,
+    conditional impact, strongest countercase and next check — instead
+    of only counting them, and keeps the coverage limits explicit.
+    """
+    insights = c.get('insights', [])
     missing = [row['label'] for row in c.get('coverage', []) if row.get('status') != '검토 통과']
-    if c.get('status') != 'ok' or not n:
-        return '검토를 통과한 논점이 없어 결론을 내릴 수 없습니다. 아래 누락 항목의 자료가 확보되면 다시 검토합니다.'
-    base = f'검토를 통과한 논점 {n}개에 근거한 조건부 해석입니다. 확정적 결론이 아니며, 반대 설명과 재확인 조건을 함께 봐야 합니다.'
+    if c.get('status') != 'ok' or not insights:
+        text = '검토를 통과한 논점이 없어 결론을 내릴 수 없습니다. 아래 누락 항목의 자료가 확보되면 다시 검토합니다.'
+        if missing:
+            text += f' 미충족 주제 {len(missing)}개({", ".join(missing)})의 자료가 필요합니다.'
+        return text
+    ranked = [item for _index, item in _ranked_insights(c, sources_by_id)]
+    impacts = {}
+    for item in insights:
+        impacts[item.get('impact', 'uncertain')] = impacts.get(item.get('impact', 'uncertain'), 0) + 1
+    balance = ' · '.join(f"{IMPACT_LABELS.get(key, key)} {count}개"
+                         for key, count in sorted(impacts.items()))
+    parts = [f'핵심 판단은 검토 통과 논점 {len(insights)}개({balance})에 근거한 조건부 해석이며, '
+             '매수·매도 권고가 아닙니다.']
+    for item in ranked[:3]:
+        topic = TOPIC_LABELS.get(item.get('topic'), item.get('topic', ''))
+        judgment = _first_sentence(item.get('interpretation') or item.get('observation'))
+        if judgment:
+            confidence, _strength = _insight_confidence(item, sources_by_id)
+            parts.append(f"{topic}: {judgment} "
+                         f"({IMPACT_LABELS.get(item.get('impact'), '불확실')} · "
+                         f"신뢰도 {confidence})")
+    counter = next((_first_sentence(item.get('countercase'), 180)
+                    for item in ranked if item.get('countercase')), '')
+    if counter:
+        parts.append('가장 중요한 반대 설명: ' + counter)
+    monitor = next((_first_sentence(item.get('monitor'), 180)
+                    for item in ranked if item.get('monitor')), '')
+    if monitor:
+        parts.append('다음 확인: ' + monitor)
+    links = c.get('macro_links', [])
+    if links:
+        parts.append(f'기업·거시 조건부 연결 {len(links)}개가 함께 검토됐으나, '
+                     '전달 조건이 성립할 때의 가능성일 뿐 실현된 영향이 아닙니다.')
+    elif c.get('macro_status') not in (None, 'ok'):
+        parts.append('기업·거시 연결이 검토를 통과하지 못해 거시 영향은 '
+                     '이 결론에 반영되지 않았습니다.')
+    # A failed/partial macro collection limits the conclusion even
+    # when the issuer side is complete.
+    macro_gaps = [entry for entry in (collection or {}).get('entries', [])
+                  if isinstance(entry, dict) and entry.get('scope') == 'macro'
+                  and entry.get('status') != 'success']
+    if macro is not None and macro.get('status') != 'ok':
+        parts.append('독립 거시 분석이 완료되지 않아 거시 조건은 결론의 '
+                     '범위에서 제외됐습니다.')
+    elif macro_gaps:
+        parts.append(f'거시 자료 수집이 부분 완료·실패한 항목 {len(macro_gaps)}건이 있어 '
+                     '확보되지 않은 거시 자료가 결론을 바꿀 수 있습니다.')
     if missing:
-        base += f' 미충족 주제 {len(missing)}개({", ".join(missing)})가 있어 결론의 범위가 제한됩니다.'
-    return base
+        parts.append(f'미충족 주제 {len(missing)}개({", ".join(missing)})가 있어 결론의 범위가 제한됩니다.')
+    collection_gaps = [entry for entry in c.get('collection_status', [])
+                       if isinstance(entry, dict) and entry.get('status') != 'success']
+    if collection_gaps:
+        parts.append(f"수집이 부분 완료·실패한 항목 {len(collection_gaps)}건이 있어 "
+                     '확보되지 않은 자료가 결론을 바꿀 수 있습니다.')
+    return ' '.join(parts)
+
+
+def conclusion_lines(c, sources_by_id=None, macro=None, collection=None):
+    """Conclusion with annotated citations next to each core judgment."""
+    insights = c.get('insights', [])
+    text = conclusion_text(c, sources_by_id, macro=macro, collection=collection)
+    if c.get('status') != 'ok' or not insights:
+        return [esc(text), '']
+    lines = [esc(text), '']
+    for _index, item in _ranked_insights(c, sources_by_id)[:3]:
+        topic = TOPIC_LABELS.get(item.get('topic'), item.get('topic', ''))
+        lines.append('- ' + esc(topic) + ' · ' + esc(item.get('title', '')) + ' — 근거: '
+                     + evidence_refs(item.get('evidence_ids', []), sources_by_id))
+    return lines + ['']
 
 
 def recheck_conditions(c):
-    """Deduplicated re-check conditions from accepted insights and macro links."""
-    seen = []
-    for item in c.get('insights', []):
-        if item.get('monitor'):
-            seen.append(item['monitor'])
-    for f in c.get('macro_links', []):
-        if f.get('revisit_when'):
-            seen.append(f['revisit_when'])
-    return list(dict.fromkeys(seen))
+    """Deduplicated re-check conditions from accepted insights and macro links.
 
+    Exact and near-duplicate wordings collapse to the first occurrence;
+    conditions differing in numbers or direction are kept separate.
+    """
+    from agents import deduplicate_texts
+    values = [item['monitor'] for item in c.get('insights', []) if item.get('monitor')]
+    values += [f['revisit_when'] for f in c.get('macro_links', []) if f.get('revisit_when')]
+    return deduplicate_texts(values)
 
 def update_changes(result,output,*,persist=True):
     deep=result.get('research_v2')
@@ -103,6 +289,22 @@ def partial_summary_lines(result):
     named separately as a checklist, not silently dropped.
     """
     reasons = [str(reason) for reason in result.get('partial_reasons', []) if reason]
+    # Collection gaps are partial reasons even before the runtime
+    # folds them into partial_reasons.  Older reports may carry no
+    # structured status at all, so derive it from the saved warnings
+    # (merged with any stored status) instead of trusting `complete`.
+    from diagnostics import collection_status_for_result
+    try:
+        collection = collection_status_for_result(result)
+    except (AttributeError, TypeError, ValueError):
+        collection = {}
+    for entry in collection.get('entries', []) if isinstance(collection, dict) else []:
+        if isinstance(entry, dict) and entry.get('status') != 'success':
+            label = '수집 ' + ('실패' if entry.get('status') == 'failed'
+                               else '부분 완료') + ': '
+            reason = label + str(entry.get('reason', ''))
+            if reason not in reasons and str(entry.get('reason', '')) not in reasons:
+                reasons.append(reason)
     coverage = {}
     for item in result.get('missing_items', []):
         if isinstance(item, dict) and item.get('section') == 'coverage':
@@ -451,7 +653,8 @@ def financial_summary(records):
         '계정·기간 유형별 최신 금액을 원 통화 기본단위로 표시합니다. 환산·연율화하지 않았습니다. '
         '전년 비교는 계정 태그·기간 유형·통화·연결 범위가 같고, 시작일과 종료일이 각각 357~374일 차이이면서 기간 길이 차이가 8일 이내일 때 계산합니다. '
         '기말 시점 계정은 종료일만 비교합니다. '
-        '전년 값이 0 이하이면 금액 차이만 표시합니다. — 표시는 비교 자료 부족 또는 산출 제외를 뜻합니다.', '',
+        '전년 값이 0 이하이면 금액 차이만 표시합니다. — 표시는 비교 자료 부족 또는 산출 제외를 뜻합니다. '
+        '한쪽이 상장 전 등록신고서(S-1 등)이고 다른 쪽이 정기보고서인 비교는 증감률 옆에 양식 차이를 표시합니다.', '',
         '| 계정 | 유형·범위 | 통화 | 최근 기간 | 최근 금액·근거 | 전년 동기·동일 시점 | 전년 금액·근거 | 증감액 | 증감률 |',
         '|---|---|---|---|---:|---|---:|---:|---:|']
     latest = {}
@@ -464,9 +667,12 @@ def financial_summary(records):
         if prior:
             current, base = decimal(row['value']), decimal(prior['value'])
             delta = current - base
+            mismatch = form_mismatch_note(row, prior)
             cells += [_period(prior), amount(base) + ' ' + evidence_ref(prior['evidence_id']),
                       ('+' if delta > 0 else '') + amount(delta),
-                      f'{(current / base - 1) * 100:+.2f}%' if base > 0 else '—']
+                      (f'{(current / base - 1) * 100:+.2f}%' if base > 0 else '—')
+                      + (' (양식 차이: ' + esc(prior.get('form')) + '→' + esc(row.get('form')) + ')'
+                         if mismatch else '')]
         else:
             cells += ['—'] * 4
         lines.append('| ' + ' | '.join(cells) + ' |')
@@ -480,7 +686,9 @@ def _metric_inputs(metric, source_ids):
             return '원자료 연결 미확인'
         label = LABELS.get(item.get('metric'), item.get('metric'))
         period = _period(item) + ' ' if item.get('end') and item['end'] != metric['end'] else ''
-        parts.append(f"{period}{esc(label)} {amount(item.get('value'))} {esc(item.get('unit'))} "
+        form = (' (' + esc(item.get('form')) + ' 등록신고서)'
+                if item.get('registration_statement') else '')
+        parts.append(f"{period}{esc(label)} {amount(item.get('value'))} {esc(item.get('unit'))}{form} "
                      + evidence_ref(item['evidence_id']))
     return ' · '.join(parts) or '—'
 
@@ -513,13 +721,14 @@ def render_deep_report(result,snapshot):
     for key in changes.get('new_event_keys',[]):lines.append('- '+esc(key))
     lines+=['','## 독립 거시 분석','']
     lines += indicator_summary(result['sources'])
+    sources_by_id = {source['id']: source for source in result['sources']}
     macro_findings = result['macro']['report']['findings']
     lines += ['', '### 근거 검토를 통과한 거시 해석', '',
               f'검토 통과 논점 {len(macro_findings)}개', '']
     for f in macro_findings:
         lines+=['### '+esc(f['subject']),'',esc(f['claim']),'',
             '- 반대 설명: '+esc(f['counterpoint']),'- 재검토 조건: '+esc(f['revisit_when']),
-            '- 근거: '+', '.join(evidence_ref(e) for e in f['evidence_ids']),'']
+            '- 근거: '+evidence_refs(f['evidence_ids'], sources_by_id),'']
     if not result['macro']['report']['findings']:lines+=['검토를 통과한 거시 논점 없음. 기업 분석과 구분해 보존합니다.','']
     if result['macro'].get('quality_audit') or result['macro']['status'] != 'ok':
         lines += ['<details><summary>거시 분석 진단</summary>', '',
@@ -529,14 +738,16 @@ def render_deep_report(result,snapshot):
         if result['macro']['status'] != 'ok':
             lines += ['- ' + esc(note) for note in result['macro']['report'].get('limitations', [])]
         lines += ['', '</details>', '']
-    from research_cross_review import cross_review
-    sources_by_id = {source['id']: source for source in result['sources']}
+    from research_cross_review import cross_review_diagnostic
     for c in deep['companies']:
         symbol=c['symbol']
         is_fund = c.get('asset_type') == 'fund'
         lines+=['','## '+esc(symbol)+' · '+esc(by_symbol[symbol].get('name','')),'',
                 ('ETF·펀드' if is_fund else '기업 주식')+' · '+esc(c['sector']),'',
-                '### 결론','',esc(conclusion_text(c)),'',
+                '### 결론','',*conclusion_lines(
+                    c, sources_by_id, macro=result.get('macro'),
+                    collection=result.get('collection_status')
+                    or deep.get('collection_status')),
                 '불확실성: 단일 시점 수치만으로 방향을 단정하지 않습니다. 각 논점의 영향은 조건부이며, 아래 재확인 조건이 충족되지 않으면 해석을 유지할 수 없습니다. 이 보고서는 매수·매도 권고가 아닙니다.','']
         if is_fund:
             fund_docs = [s for s in result['sources'] if s['id'] in c.get('source_ids',[])
@@ -574,11 +785,21 @@ def render_deep_report(result,snapshot):
                 lines.append('| ' + ' | '.join(cells) + ' |')
             if any('fcf' in r.get('name','').lower() for r in c['metrics']):
                 lines+=['','FCF 참고치는 영업현금흐름에서 유형자산 취득 현금유출만 차감합니다. 회사가 발표한 FCF와 다를 수 있습니다. 금융업 해석에는 별도 검토가 필요합니다.']
+                for r in c['metrics']:
+                    if r.get('note'):
+                        lines+=['', esc(r['note'])]
         elif not is_fund:lines+=['기간·통화·계정 조건이 맞는 계산 입력이 부족하거나 계산 적용 대상이 아닙니다.']
         lines+=['','### 검토를 통과한 투자 논점','']
         for item in c['insights']:
-            refs = ', '.join(evidence_ref(e) for e in item['evidence_ids'])
-            lines+=['#### '+esc(item['title']),'']
+            refs = evidence_refs(item['evidence_ids'], sources_by_id)
+            from agents import evidence_confidence
+            cited = [sources_by_id[eid] for eid in item['evidence_ids']
+                     if eid in sources_by_id]
+            confidence, confidence_reason = evidence_confidence(
+                item['kind'], cited)
+            lines+=['#### '+esc(item['title']),'',
+                    '**분석 신뢰도(근거 강도 기준)**  ',
+                    esc(confidence + ' — ' + confidence_reason), '']
             lines+=['**관측 사실**  ',esc(item['observation'])+' '+refs,'']
             prose = ' '.join(dict.fromkeys(esc(item[k]) for k in ('interpretation','mechanism') if item[k]))
             lines+=['**'+('조건부 시나리오' if item['kind']=='scenario' else '해석')+'**  ',prose,'',
@@ -603,29 +824,66 @@ def render_deep_report(result,snapshot):
             else:
                 lines+=[esc(claim),'']
             lines+=['- 반대 설명 · '+esc(f['counterpoint']),'- 다음 확인 · '+esc(f['revisit_when']),
-                    '- 근거 · '+', '.join(evidence_ref(e) for e in f['evidence_ids']),'']
+                    '- 근거 · '+evidence_refs(f['evidence_ids'], sources_by_id),'']
         if not c['macro_links']:lines+=['실제 연결을 뒷받침하는 검토 통과 논점 없음.','']
         lines+=['### 재확인 조건','']
         checks = recheck_conditions(c)
-        comparisons = cross_review(c, result['macro'], deep.get('source_groups', {}), sources_by_id)
+        diagnostic = cross_review_diagnostic(c, result['macro'], deep.get('source_groups', {}), sources_by_id)
+        comparisons = diagnostic['comparisons']
         if comparisons:
             lines += ['**종목·거시 해석과 조건부 연결 대조**', '',
                       '종목·거시 분석에서 각각 검토한 관측값과 본문 인용을 연결 단계에서 다시 사용한 경우입니다. '
-                      '같은 자료를 재사용하므로 세 해석이 서로 독립적으로 검증됐다고 볼 수 없습니다.', '']
-            displayed = set()
+                      '같은 자료를 재사용하므로 세 해석이 서로 독립적으로 검증됐다고 볼 수 없습니다. '
+                      '아래에는 차이·충돌만 요약하고, 전체 대조 표는 접어 둡니다.', '']
+            from agents import deduplicate_texts, is_similar_text
+            displayed = []
+            for rows in comparisons:
+                # Difference summary: one short line per perspective, the
+                # distinct countercases, and the distinct next checks.
+                for label, claim, counter, check, ids in rows:
+                    lines.append('- ' + esc(label) + ': ' + esc(_first_sentence(claim, 180))
+                                 + ' — 근거: ' + evidence_refs(ids, sources_by_id))
+                    if check:
+                        displayed.append(check)
+                # Near-duplicate countercases are one countercase,
+                # not a "difference" between perspectives.
+                counters = deduplicate_texts(
+                    [_first_sentence(counter, 160)
+                     for _label, _claim, counter, _check, _ids in rows])
+                if len(counters) > 1:
+                    lines.append('- 반대 설명의 차이: ' + esc(' / '.join(counters)))
+                elif counters:
+                    lines.append('- 공통 반대 설명: ' + esc(counters[0]))
+                row_checks = deduplicate_texts(
+                    [check for _label, _claim, _counter, check, _ids in rows])
+                if row_checks:
+                    lines.append('- 다음 확인: ' + esc(' / '.join(row_checks)))
+                lines.append('')
+            remaining = [check for check in checks
+                         if not any(is_similar_text(check, shown)
+                                    for shown in displayed)]
+            if remaining:
+                lines += ['그 밖의 재확인 조건', '',
+                          *('- ' + esc(check) for check in remaining), '']
+            checks = []
+            lines += ['<details><summary>교차 검토 상세 표 접기</summary>', '']
             for rows in comparisons:
                 lines += ['| 구분 | 해석·전달 경로 | 반대 설명 | 다음 확인 | 근거 |', '|---|---|---|---|---|']
                 for label, claim, counter, check, ids in rows:
                     cells = [esc(value) or '—' for value in (label, claim, counter, check)]
-                    cells.append(', '.join(evidence_ref(eid) for eid in ids))
+                    cells.append(evidence_refs(ids, sources_by_id))
                     lines.append('| ' + ' | '.join(cells) + ' |')
-                    displayed.add(check)
                 lines.append('')
-            checks = [check for check in checks if check not in displayed]
-            if checks:
-                lines += ['그 밖의 재확인 조건', '']
-        elif c.get('insights') and c.get('macro_links'):
+            lines += ['</details>', '']
+        elif c.get('insights') or c.get('macro_links'):
+            # Either side alone is enough to owe the reader the reason
+            # the cross-review table is empty.
+            reasons = diagnostic.get('empty_reasons') or \
+                (c.get('cross_review_diagnostic') or {}).get('empty_reasons') or []
             lines += ['세 분석의 관측값과 본문 인용을 함께 대조할 수 없어 개별 확인 조건만 표시합니다.', '']
+            lines += ['- 교차 검토 빈 결과 이유: ' + esc(reason) for reason in reasons[:3]]
+            if reasons:
+                lines.append('')
         if checks:
             lines+=['- '+esc(x) for x in checks]
         elif not comparisons:

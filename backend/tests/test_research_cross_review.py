@@ -11,6 +11,8 @@ from deep_research import Insight, as_finding, run_deep_research
 from evidence_grounding import observation_choices
 from research_cross_review import cross_review
 from research_render import render_deep_report
+from tests.offline_fixtures import (FixedDecisionModel, dart_bundle,
+                                    dart_model, etf_bundle, etf_model)
 from tests.test_research import FixtureModel
 
 
@@ -199,3 +201,105 @@ class CrossReviewTests(unittest.TestCase):
         self.assertNotIn('| 조건부 연결 |', section)
         for text in (self.insight['monitor'], self.link['revisit_when'], extra['monitor']):
             self.assertIn('- ' + text, section)
+
+
+class SyntheticCrossReviewTests(unittest.TestCase):
+    """Offline DART-shaped and ETF fixtures beside the RKLB pilot.
+
+    The bundles are synthetic (see tests/offline_fixtures.py): they pin
+    gate behaviour for a Korean financial source and a fund document,
+    not any real company's or product's facts.
+    """
+
+    def run_bundle(self, bundle, model):
+        snapshot, portfolio, macro = bundle
+        report = run_deep_research(model, snapshot, portfolio, macro)
+        company = report['research_v2']['companies'][0]
+        sources = {s['id']: s for s in report['sources']}
+        groups = report['research_v2']['source_groups']
+        rows = cross_review(company, report['macro'], groups, sources)
+        return snapshot, report, company, sources, groups, rows
+
+    def test_dart_financial_source_pairs_with_macro_indicator(self):
+        model = dart_model()
+        snapshot, report, company, sources, groups, rows = self.run_bundle(
+            dart_bundle(), model)
+        self.assertTrue(report['complete'])
+        self.assertEqual(company['symbol'], '900001')
+        insight, = company['insights']
+        # The restored observation keeps the DART period basis and scope:
+        # a single quarter, consolidated, in KRW.
+        self.assertIn('2025-07-01 ~ 2025-09-30 / quarter / CFS', insight['observation'])
+        self.assertIn('매출액 1000000 KRW', insight['observation'])
+        self.assertEqual(insight['evidence_ids'], ['Edartfixture01'])
+        row, = rows
+        self.assertEqual([cell[0] for cell in row],
+                         ['종목 · 성장과 수요', '거시 · 미국 10년물 국채금리', '조건부 연결'])
+        self.assertEqual(row[-1][-1], ['Edartfixture01', 'Emacrofixture1'])
+        markdown = render_deep_report(report, snapshot)
+        self.assertIn('| 조건부 연결 |', markdown)
+        self.assertIn('기업 주식', markdown)
+        self.assertEqual(model.calls, ['macro', 'macro_review', 'issuer_research',
+                                       'portfolio_review', 'synthesis',
+                                       'synthesis_review'])
+
+    def test_dart_observation_basis_change_breaks_the_pairing(self):
+        _, report, company, sources, groups, rows = self.run_bundle(
+            dart_bundle(), dart_model())
+        self.assertEqual(len(rows), 1)
+        # Rewriting the quarter as a cumulative period must not pair,
+        # even though every evidence ID stays the same.
+        insight = company['insights'][0]
+        insight['observation'] = insight['observation'].replace('/ quarter /', '/ ytd /')
+        self.assertEqual(cross_review(company, report['macro'], groups, sources), [])
+        # A source re-bound to another symbol is not this holding's filing.
+        insight['observation'] = insight['observation'].replace('/ ytd /', '/ quarter /')
+        sources['Edartfixture01']['symbols'] = ['900002']
+        self.assertEqual(cross_review(company, report['macro'], groups, sources), [])
+
+    def test_etf_fund_document_pairs_without_company_financials(self):
+        model = etf_model()
+        snapshot, report, company, sources, groups, rows = self.run_bundle(
+            etf_bundle(), model)
+        self.assertTrue(report['complete'])
+        self.assertEqual(company['asset_type'], 'fund')
+        insight, = company['insights']
+        self.assertEqual(insight['topic'], 'fund_structure')
+        self.assertEqual(insight['evidence_ids'], ['Eetffixture001'])
+        row, = rows
+        self.assertEqual([cell[0] for cell in row],
+                         ['종목 · 상품 구조', '거시 · 미국 10년물 국채금리', '조건부 연결'])
+        markdown = render_deep_report(report, snapshot)
+        self.assertIn('ETF·펀드', markdown)
+        self.assertIn('### 상품 자료', markdown)
+        self.assertIn('| 조건부 연결 |', markdown)
+        # The fund is never rendered with a company financial table.
+        self.assertNotIn('### 공식 재무수치', markdown)
+
+    def test_etf_company_topic_is_rejected_by_the_gate(self):
+        # A growth/earnings topic on a fund must fail the issuer gate,
+        # leaving no insight and therefore no cross-review pairing.
+        model = FixedDecisionModel(
+            'growth', '매출이 유지된다면 현금 회수 여부를 함께 살펴야 한다.',
+            '매출채권 회수에 따라 현금 유입이 달라질 수 있다.',
+            '회수가 지연되면 현금 유입도 늦어질 수 있다.')
+        _, report, company, sources, groups, rows = self.run_bundle(
+            etf_bundle(), model)
+        self.assertFalse(report['complete'])
+        self.assertEqual(company['status'], 'failed')
+        self.assertEqual(company['insights'], [])
+        self.assertEqual(rows, [])
+        reasons = ' '.join(a['reason'] for a in company['quality_audit'])
+        self.assertIn('ETF 논점에 기업 재무·사업 주제를 적용함', reasons)
+
+    def test_non_primary_or_symbol_tagged_macro_source_does_not_pair(self):
+        _, report, company, sources, groups, rows = self.run_bundle(
+            etf_bundle(), etf_model())
+        self.assertEqual(len(rows), 1)
+        # A fund document that is not a primary source cannot anchor a pair.
+        sources['Eetffixture001']['primary'] = False
+        self.assertEqual(cross_review(company, report['macro'], groups, sources), [])
+        sources['Eetffixture001']['primary'] = True
+        # A macro indicator tagged with a holding symbol is not independent.
+        sources['Emacrofixture1']['symbols'] = ['SYNETF']
+        self.assertEqual(cross_review(company, report['macro'], groups, sources), [])

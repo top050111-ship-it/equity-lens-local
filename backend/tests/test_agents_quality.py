@@ -67,7 +67,9 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(out['status'], 'ok')
         self.assertNotIn('REMOVED', out['report']['summary'])
         self.assertNotIn('UNREVIEWED', str(out['report']['watchlist']))
-        self.assertEqual(out['report']['findings'][0]['confidence'], 'medium')
+        # The cited fixture is a news summary, so evidence-based
+        # confidence is low even though the model claimed high.
+        self.assertEqual(out['report']['findings'][0]['confidence'], 'low')
 
     def test_one_invalid_id_drops_entire_finding(self):
         r = validate_references(report([finding(ids=[P['id'], 'BAD'])]), SOURCES)

@@ -13,7 +13,8 @@ from broker import yahoo_symbol
 from collectors import yahoo, naver_matches_position, portfolio_bundle, macro_bundle
 from price_history_sources import NAVER_KR, NAVER_US
 from agents import run_agents, failure, progress_wait
-from diagnostics import issuer_failure_reason, macro_link_failure_reason
+from diagnostics import (classify_collection_warning, issuer_failure_reason,
+                         macro_link_failure_reason)
 from holdings_cache import research_snapshot, research_file
 from portfolio_scenarios import FX_SYMBOL, calculate_scenarios, position_history_issue, scenario_report
 
@@ -246,11 +247,15 @@ def build_section_status(result, portfolio=None, macro=None):
             continue
         count = len(bundle.get('sources', []))
         attempts = bundle.get('collection_attempts', 1)
-        # A retry that eventually succeeded is not a gap; every other
-        # collection warning names something that could not be collected.
+        # Gap judgement matches diagnostics: informational notes
+        # (retry success, ETF path, S-1 inclusion, TTL quote cache,
+        # loss-maker cash-conversion reason) are not gaps and never
+        # enter partial_reasons; every other bundle warning is a gap
+        # (fail-closed for unrecognised wording).
         gap_warnings = [warning for warning in bundle.get('warnings', [])
                         if isinstance(warning, str)
-                        and '회 시도 만에 자료 확보' not in warning]
+                        and classify_collection_warning(
+                            warning, assume_collection=True) is not None]
         entry = {'status': ('failed' if not count else
                             'partial' if gap_warnings or bundle.get('collection_error')
                             else 'completed'),
@@ -442,6 +447,12 @@ def _price_history_status_entry(history):
         entry['currency'] = str(history['currency'])
     if history.get('price_basis'):
         entry['price_basis'] = str(history['price_basis'])
+    if isinstance(history.get('cache_age_seconds'), (int, float)):
+        entry['cache_age_seconds'] = history['cache_age_seconds']
+    if history.get('cache_fetched_at'):
+        entry['cache_fetched_at'] = str(history['cache_fetched_at'])
+    if isinstance(history.get('warnings'), list) and history['warnings']:
+        entry['warnings'] = [str(w) for w in history['warnings']]
     return entry
 
 
@@ -537,6 +548,16 @@ def run_technical_agent(snapshot, sources, config=None, price_history_fn=None, *
         if excluded and isinstance(technical[symbol].get('warnings'), list):
             technical[symbol]['warnings'].append(
                 f'미완성 당일 세션({excluded})의 부분봉은 종가로 채택하지 않아 지표에서 제외했습니다.')
+        # The status entry must name the basis the indicators were
+        # actually calculated on (complete adjusted closes switch it),
+        # not only the collector's raw-series label.
+        if technical[symbol].get('price_basis'):
+            price_history_status[symbol]['price_basis'] = str(
+                technical[symbol]['price_basis'])
+        for warning in price_history_status[symbol].get('warnings') or []:
+            if isinstance(technical[symbol].get('warnings'), list) \
+                    and warning not in technical[symbol]['warnings']:
+                technical[symbol]['warnings'].append(warning)
     return {'technical_analysis': technical, 'price_history_status': price_history_status}
 
 
@@ -647,7 +668,8 @@ def record_section_status(result, portfolio=None, macro=None, *, preserve_stages
                     'reason': previous[key].get('reason', '수집된 출처 없음')})
             elif previous[key].get('status') == 'partial':
                 for warning in previous[key].get('warnings', []):
-                    if isinstance(warning, str) and '회 시도 만에 자료 확보' not in warning:
+                    if isinstance(warning, str) and classify_collection_warning(
+                            warning, assume_collection=True) is not None:
                         status['missing_items'].append({'section': key, 'reason': warning})
     result['section_status'] = sections
     for role, section_key in (('portfolio', 'companies'), ('macro', 'macro'), ('synthesis', 'synthesis')):

@@ -25,7 +25,8 @@ from research_runtime import attach_usage, record_section_status
 ISSUER_FIELDS = ('insights', 'quality_audit', 'source_budget', 'analyzed_source_ids',
                  'status', 'diagnostic_draft', 'coverage', 'warnings', 'failure_code')
 LINK_FIELDS = ('macro_status', 'macro_links', 'macro_audit', 'macro_warnings',
-               'macro_failure_code', 'macro_review_method')
+               'macro_failure_code', 'macro_review_method',
+               'synthesis_selection_audit', 'cross_review_diagnostic')
 
 
 def _issues(finding, sources):
@@ -185,6 +186,7 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
             issuer.sort(key=priority)
             macro = sorted(macro, key=priority)
         evidence = synthesis_evidence(issuer, macro, result['sources'], settings)
+        company['synthesis_selection_audit'] = evidence.pop('selection_audit', [])
         payload = {
             'as_of': now(), 'portfolio_as_of': (snapshot['as_of'] if held is not None else
                                                 result.get('portfolio_context', {}).get('holdings_as_of')),
@@ -297,12 +299,28 @@ def repair_result(previous, model, *, symbols=None, snapshot=None):
     usage_note = '모델 사용량과 비용에는 이번 복구에서 기록한 호출만 포함됩니다.'
     if usage_note not in result.setdefault('warnings', []):
         result['warnings'].append(usage_note)
+    # Refresh the cross-review diagnostic for every company whose
+    # issuer analysis or macro link changed; a saved diagnostic from
+    # before the repair would otherwise describe the old links.
+    from research_cross_review import cross_review_diagnostic
+    refreshed = {entry['symbol'] for entry in repairs} | repaired_issuers
+    for company in companies:
+        if company['symbol'] in refreshed:
+            diagnostic = cross_review_diagnostic(
+                company, result['macro'], deep.get('source_groups', {}), sources)
+            company['cross_review_diagnostic'] = {
+                key: diagnostic[key] for key in
+                ('status', 'comparison_count', 'checked_links', 'rejected',
+                 'empty_reasons')}
     # Runtime invariants protect the scope even if the implementation changes.
+    # Link fields may change only for companies actually repaired.
     for old, new in zip(original['research_v2']['companies'], companies):
-        preserved_keys = set(old) - set(LINK_FIELDS)
+        preserved_keys = set(old)
+        if old['symbol'] in refreshed:
+            preserved_keys -= set(LINK_FIELDS)
         if old['symbol'] in repaired_issuers:
             preserved_keys -= set(ISSUER_FIELDS)
-        if any(old[k] != new[k] for k in preserved_keys):
+        if any(old[k] != new.get(k) for k in preserved_keys):
             raise ValueError('보존해야 하는 기업 분석이 변경되었습니다.')
     if original['macro'] != result['macro'] or original['sources'] != result['sources']:
         raise ValueError('보존해야 하는 거시 분석 또는 원자료가 변경되었습니다.')

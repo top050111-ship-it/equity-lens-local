@@ -20,14 +20,14 @@ Thresholds (all explicit, all in the code below):
   Wording always states the actual window length and that the levels
   are closing-price extremes, not intraday highs/lows.
 
-Price basis: indicators are computed from the closes as supplied and
-the basis/currency are recorded on the output. Raw closes keep
-ex-dividend/split drops as apparent price moves; when adjusted closes
-are also supplied and the raw-vs-adjusted daily return gap exceeds
-``ADJUSTMENT_GAP_WARNING`` on any session, a warning names the largest
-gap instead of silently presenting distorted momentum. Switching the
-indicator basis to adjusted closes wholesale is a separate decision
-(adjustment conventions differ per provider), so it is not done here.
+Price basis: when a complete, aligned adjusted-close series is
+supplied, indicators are computed from the adjusted closes (dividend/
+split drops are not price moves) and the basis is recorded as such.
+When adjusted closes are absent or incomplete, indicators fall back
+to the supplied closes, the recorded basis says so, and a warning
+names the possible ex-dividend/split distortion instead of silently
+presenting it as momentum. A large raw-vs-adjusted return gap is
+still named either way.
 """
 from __future__ import annotations
 
@@ -190,6 +190,21 @@ def _adjustment_gap(closes, adjusted_closes):
     return gap
 
 
+def _complete_adjusted(closes, adjusted_closes):
+    """Adjusted series usable as the indicator basis, or None.
+
+    Complete means aligned and every session a positive finite
+    number; a partial series (missing sessions) must not be mixed
+    with raw closes, which would splice two price bases together.
+    """
+    if not isinstance(adjusted_closes, list) or len(adjusted_closes) != len(closes):
+        return None
+    if any(not isinstance(v, (int, float)) or isinstance(v, bool)
+           or not math.isfinite(v) or v <= 0 for v in adjusted_closes):
+        return None
+    return [float(v) for v in adjusted_closes]
+
+
 def _empty_indicators():
     return {
         "rsi_14": None,
@@ -222,33 +237,47 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
     warning is attached instead of presenting them as observations.
     """
     reason = _validate(closes, volumes, dates)
+    adjusted = _complete_adjusted(closes, adjusted_closes) if reason is None else None
+    # Indicator series: adjusted closes when complete, else supplied.
+    series = adjusted if adjusted is not None else closes
+    basis_label = ("조정종가(배당·분할 조정)" if adjusted is not None
+                   else price_basis or "종가(조정 여부 미확인)")
     base = {
         "symbol": symbol,
         "as_of": dates[-1] if dates else None,
         "data_points": len(closes) if isinstance(closes, list) else 0,
         "disclaimer": DISCLAIMER,
         # Recorded, never assumed: which closes these indicators used.
-        "price_basis": price_basis or "종가(조정 여부 미확인)",
+        "price_basis": basis_label,
         "currency": currency,
     }
     if reason is not None:
         return {**base, "status": "insufficient_data", "reason": reason,
                 "indicators": _empty_indicators(), "signals": [],
                 "warnings": [reason]}
-    last = closes[-1]
+    last = series[-1]
     warnings = []
 
-    rsi = _rsi(closes)
-    macd, signal, histogram, prev_hist = _macd(closes)
-    ma20, ma50, ma200 = (_sma(closes, p) for p in (MA_SHORT, MA_MID, MA_LONG))
-    upper, middle, lower, bandwidth, pct_b, prev_bandwidth = _bollinger(closes)
-    support, resistance = _support_resistance(closes)
-    level_window = min(len(closes), SUPPORT_RESISTANCE_LOOKBACK)
+    rsi = _rsi(series)
+    macd, signal, histogram, prev_hist = _macd(series)
+    ma20, ma50, ma200 = (_sma(series, p) for p in (MA_SHORT, MA_MID, MA_LONG))
+    upper, middle, lower, bandwidth, pct_b, prev_bandwidth = _bollinger(series)
+    support, resistance = _support_resistance(series)
+    level_window = min(len(series), SUPPORT_RESISTANCE_LOOKBACK)
     gap = _adjustment_gap(closes, adjusted_closes)
-    if gap is not None and gap > ADJUSTMENT_GAP_WARNING:
+    if adjusted is not None:
+        if gap is not None and gap > ADJUSTMENT_GAP_WARNING:
+            warnings.append(
+                f"원시 종가와 배당·분할 조정 종가의 일간 수익률 차이가 최대 {gap * 100:.2f}%포인트입니다. "
+                "배당락·분할 왜곡을 피하기 위해 지표를 조정종가 기준으로 계산했습니다.")
+    elif adjusted_closes is not None:
         warnings.append(
-            f"원시 종가와 배당·분할 조정 종가의 일간 수익률 차이가 최대 {gap * 100:.2f}%포인트로, "
-            "배당락·분할에 의한 왜곡이 지표에 포함될 수 있습니다. 지표는 기록된 가격 기준의 종가로 계산했습니다.")
+            "조정종가가 일부 세션에서 누락·무효라 조정종가 기준으로 전환하지 못하고 "
+            "공급된 종가로 지표를 계산했습니다. 배당락·분할에 의한 왜곡이 지표에 포함될 수 있습니다.")
+    else:
+        warnings.append(
+            "조정종가가 없어 공급된 종가로 지표를 계산했습니다. "
+            "배당락·분할에 의한 왜곡이 지표에 포함될 수 있습니다.")
 
     if last_bar_partial:
         warnings.append("마지막 봉이 장중 미완성 부분봉이라 종가가 아니며, "
@@ -296,7 +325,7 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
         "trend": {"ma_alignment": alignment, "price_vs_ma200": price_vs_ma200,
                   "trend_label": trend_label},
         "support_resistance": {"support": _round(support), "resistance": _round(resistance),
-                               "window_sessions": level_window, "basis": "종가 극값"},
+                               "window_sessions": level_window, "basis": ("조정종가 극값" if adjusted is not None else "종가 극값")},
     }
 
     signals = []
@@ -325,14 +354,14 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
         elif histogram < 0:
             add("macd", "MACD가 시그널 아래에 있음(관측)", "MACD < 시그널", "medium", "12/26/9")
     if price_vs_ma200 in ("above", "below"):
-        add("ma200", f"종가가 200일 이동평균 {'위에' if price_vs_ma200 == 'above' else '아래에'} 있음(관측)",
-            "종가 > MA200" if price_vs_ma200 == "above" else "종가 < MA200",
+        add("ma200", f"{'조정종가' if adjusted is not None else '종가'}가 200일 이동평균 {'위에' if price_vs_ma200 == 'above' else '아래에'} 있음(관측)",
+            ("조정종가" if adjusted is not None else "종가") + (" > MA200" if price_vs_ma200 == "above" else " < MA200"),
             "medium", "200일")
     if pct_b is not None:
         if pct_b > 1:
-            add("bollinger", "종가가 볼린저 상단 위에 있음(관측)", "%B > 1", "medium", "20일")
+            add("bollinger", ("조정종가" if adjusted is not None else "종가") + "가 볼린저 상단 위에 있음(관측)", "%B > 1", "medium", "20일")
         elif pct_b < 0:
-            add("bollinger", "종가가 볼린저 하단 아래에 있음(관측)", "%B < 0", "medium", "20일")
+            add("bollinger", ("조정종가" if adjusted is not None else "종가") + "가 볼린저 하단 아래에 있음(관측)", "%B < 0", "medium", "20일")
     if (bandwidth is not None and prev_bandwidth
             and bandwidth < BANDWIDTH_NARROW_RATIO * prev_bandwidth):
         add("bollinger", "볼린저 밴드폭이 전일 대비 축소됨(관측)",
@@ -345,19 +374,25 @@ def analyze_technical(symbol: str, closes: list[float], volumes: list[float] | N
             add("volume", f"당일 거래량이 20일 평균의 {volume_ratio:.2f}배로 위축됨(관측)",
                 "거래량 비율 <= 0.5", "low", "20일")
     if trend_label in ("uptrend", "downtrend"):
-        add("trend", f"이동평균 정렬과 MA200 대비 종가 위치가 {'상승' if trend_label == 'uptrend' else '하락'} 추세와 일치함(관측)",
-            "MA20 > MA50 > MA200이고 종가 > MA200" if trend_label == "uptrend"
-            else "MA20 < MA50 < MA200이고 종가 < MA200",
+        add("trend", f"이동평균 정렬과 MA200 대비 {'조정종가' if adjusted is not None else '종가'} 위치가 {'상승' if trend_label == 'uptrend' else '하락'} 추세와 일치함(관측)",
+            "MA20 > MA50 > MA200이고 " + ("조정종가" if adjusted is not None else "종가") + " > MA200" if trend_label == "uptrend"
+            else "MA20 < MA50 < MA200이고 " + ("조정종가" if adjusted is not None else "종가") + " < MA200",
             "medium", "20/50/200일")
     if support is not None and resistance is not None:
         if abs(last - support) / support <= LEVEL_PROXIMITY:
             add("support_resistance",
-                f"종가가 최근 {level_window}거래일 종가 최저(지지선)에 근접함(관측)",
-                "종가와 지지선(종가 극값) 차이 <= 1%", "low", f"{level_window}일")
+                f"{'조정종가' if adjusted is not None else '종가'}가 최근 {level_window}거래일 "
+                f"{'조정종가' if adjusted is not None else '종가'} 최저(지지선)에 근접함(관측)",
+                f"{'조정종가' if adjusted is not None else '종가'}와 지지선"
+                f"({'조정종가' if adjusted is not None else '종가'} 극값) 차이 <= 1%",
+                "low", f"{level_window}일")
         if abs(last - resistance) / resistance <= LEVEL_PROXIMITY:
             add("support_resistance",
-                f"종가가 최근 {level_window}거래일 종가 최고(저항선)에 근접함(관측)",
-                "종가와 저항선(종가 극값) 차이 <= 1%", "low", f"{level_window}일")
+                f"{'조정종가' if adjusted is not None else '종가'}가 최근 {level_window}거래일 "
+                f"{'조정종가' if adjusted is not None else '종가'} 최고(저항선)에 근접함(관측)",
+                f"{'조정종가' if adjusted is not None else '종가'}와 저항선"
+                f"({'조정종가' if adjusted is not None else '종가'} 극값) 차이 <= 1%",
+                "low", f"{level_window}일")
 
     return {**base, "status": "ok", "indicators": indicators,
             "signals": signals, "warnings": warnings}

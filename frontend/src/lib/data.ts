@@ -71,8 +71,87 @@ const rawSnapshotSchema = z.object({
 }).transform(s => ({...s, positions:s.positions.map(p=>({...p,weight_pct:s.calculated_equity_value_krw ? p.value_krw/s.calculated_equity_value_krw*100 : 0}))}));
 export const snapshotSchema = z.preprocess(convertHostedSnapshot, rawSnapshotSchema);
 const ids = z.array(short).max(50);
-const findingSchema=z.object({subject:short,claim:prose,kind:z.enum(["fact","inference","scenario"]),evidence_ids:ids,confidence:z.enum(["low","medium","high"]),counterpoint:prose,revisit_when:prose});
+const findingSchema=z.object({subject:short,claim:prose,kind:z.enum(["fact","inference","scenario"]),evidence_ids:ids,confidence:z.enum(["low","medium","high"]),confidence_reason:prose.optional(),counterpoint:prose,revisit_when:prose});
 const conflictSchema=z.object({issue:short,portfolio_view:prose,macro_view:prose,assessment:prose,evidence_ids:ids});
+
+/* --- Collection status / cross-review diagnostics (added, backward compatible) --- */
+/** Structured collection outcome (backend diagnostics.build_collection_status,
+ *  stored top-level and under research_v2; per-company entries under
+ *  research_v2.companies[].collection_status).  Older reports omit these
+ *  fields, so they are optional everywhere; unknown extra keys pass
+ *  through instead of being stripped, but the known fields are typed so
+ *  the display path cannot silently drift from the backend contract. */
+export const collectionStatusEntrySchema = z.object({
+  scope: short, symbol: short.nullable().optional(), provider: short,
+  status: z.enum(["success", "partial", "failed"]),
+  // Reason/warning carry the original collection warning verbatim,
+  // which can be long; no length cap, so a verbose warning cannot
+  // make the whole report unparseable.
+  reason: z.string(), warning: z.string().nullable().optional(),
+  sources: z.number().int().nonnegative().default(0),
+}).passthrough();
+export type CollectionStatusEntry = z.infer<typeof collectionStatusEntrySchema>;
+export const collectionStatusSchema = z.object({
+  status: z.enum(["completed", "partial", "failed"]),
+  entries: z.array(collectionStatusEntrySchema).max(1000),
+  summary: z.object({
+    success: z.number().int().nonnegative(),
+    partial: z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(),
+  }).passthrough().optional(),
+  sources: z.number().int().nonnegative().optional(),
+}).passthrough();
+export type CollectionStatus = z.infer<typeof collectionStatusSchema>;
+/** Why a company's cross-review table matched or is empty
+ *  (backend research_cross_review.cross_review_diagnostic). */
+export const crossReviewDiagnosticSchema = z.object({
+  status: z.enum(["ok", "empty"]),
+  comparison_count: z.number().int().nonnegative().default(0),
+  checked_links: z.number().int().nonnegative().default(0),
+  rejected: z.array(z.object({
+    link_index: z.number().int().nullable().optional(),
+    reason_code: short, reason: prose.optional(),
+  }).passthrough()).max(100).default([]),
+  empty_reasons: z.array(prose).max(100).default([]),
+}).passthrough();
+export type CrossReviewDiagnostic = z.infer<typeof crossReviewDiagnosticSchema>;
+export const synthesisSelectionAuditEntrySchema = z.object({
+  side: z.enum(["portfolio", "macro"]), selected: z.boolean(),
+  subject: short.optional(), exclusion_reason: prose.optional(),
+  reasons: z.array(prose).max(20).optional(),
+}).passthrough();
+export type SynthesisSelectionAuditEntry =
+  z.infer<typeof synthesisSelectionAuditEntrySchema>;
+/** Review audit rows; accepted rows carry the evidence-based confidence
+ *  and its reason (backend agents.review_report). */
+export const qualityAuditEntrySchema = z.object({
+  accepted: z.boolean().optional(),
+  confidence: z.enum(["low", "medium", "high"]).optional(),
+  confidence_reason: prose.optional(), reason: prose.optional(),
+}).passthrough();
+export type QualityAuditEntry = z.infer<typeof qualityAuditEntrySchema>;
+const researchCompanySchema = z.object({
+  symbol: short,
+  collection_status: z.array(collectionStatusEntrySchema).max(200).optional(),
+  cross_review_diagnostic: crossReviewDiagnosticSchema.optional(),
+  synthesis_selection_audit:
+    z.array(synthesisSelectionAuditEntrySchema).max(100).optional(),
+  quality_audit: z.array(qualityAuditEntrySchema).max(100).optional(),
+  macro_audit: z.array(qualityAuditEntrySchema).max(100).optional(),
+  macro_links: z.array(findingSchema).max(50).optional(),
+}).passthrough();
+export type ResearchCompany = z.infer<typeof researchCompanySchema>;
+export const researchV2Schema = z.object({
+  companies: z.array(researchCompanySchema).max(100).optional(),
+  collection_status: collectionStatusSchema.optional(),
+  quality: z.record(z.unknown()).optional(),
+  portfolio_review: z.unknown().optional(),
+  missing_items: z.array(z.union([prose, z.object({
+    symbol: short.optional(), section: short.optional(), reason: z.string(),
+  }).passthrough()])).max(200).optional(),
+  link_repair: z.unknown().optional(),
+}).passthrough();
+export type ResearchV2 = z.infer<typeof researchV2Schema>;
 
 /* --- Section status / diagnostics (added, backward compatible) --- */
 /** Per-section completion state. `completed` = all expected content present,
@@ -103,6 +182,7 @@ const stageSchema=z.object({
   // Added (all optional / defaulted): finer-grained status than ok/failed,
   // a human-readable reason, and the list of items that could not be produced.
   section_status: sectionStatusSchema.optional(),
+  quality_audit: z.array(qualityAuditEntrySchema).max(100).optional(),
   reason: prose.optional(),
   missing_items: z.array(short).max(100).default([]),
 });
@@ -298,12 +378,12 @@ export type PortfolioScenarios = z.infer<typeof portfolioScenariosSchema>;
 
 export const reportSchema=z.object({
   created_at:timestamp,complete:z.boolean(),portfolio:stageSchema,macro:stageSchema,synthesis:stageSchema,
-  sources:z.array(z.object({id:short,provider:short,title:short,content:prose,url:safeUrl,kind:short,observed_at:z.union([timestamp,z.number().finite(),z.null()]).optional(),retrieved_at:timestamp.optional(),quality:short.optional()}).passthrough()).max(3000),
+  sources:z.array(z.object({id:short,provider:short,title:short,content:prose,url:safeUrl,kind:short,primary:z.boolean().optional(),content_scope:prose.optional(),observed_at:z.union([timestamp,z.number().finite(),z.null()]).optional(),retrieved_at:timestamp.optional(),quality:short.optional()}).passthrough()).max(3000),
   warnings: z.preprocess(value => Array.isArray(value)
     ? value.filter((warning): warning is string => typeof warning === "string").slice(0, 300)
       .map(warning => warning.slice(0, 10000))
     : [], z.array(prose)),
-  research_v2:z.record(z.unknown()).optional(), model:z.record(z.unknown()).optional(), portfolio_context:z.record(z.unknown()).optional(), run_id:short.optional(),
+  research_v2:researchV2Schema.optional(), collection_status:collectionStatusSchema.optional(), model:z.record(z.unknown()).optional(), portfolio_context:z.record(z.unknown()).optional(), run_id:short.optional(),
   portfolio_scenarios: portfolioScenariosSchema.optional().catch(undefined),
   technical_analysis: z.preprocess((value) =>
     symbolEntries(value).flatMap(entry => {
@@ -444,6 +524,104 @@ export function priceHistoryDiagnostic(
   };
 }
 
+/** Structural minimum the diagnostic line helpers need, so both the
+ *  local report and the hosted deep report can render them. */
+export type CollectionDiagnosticSource = {
+  collection_status?: CollectionStatus;
+  research_v2?: {
+    collection_status?: CollectionStatus;
+    companies?: ResearchCompany[];
+  };
+};
+
+/** Collection outcome lines for display: the verdict with entry counts,
+ *  then every partial/failed entry with its reason.  Empty when the
+ *  report predates structured collection status. */
+export function collectionDiagnosticLines(
+  report: CollectionDiagnosticSource,
+): string[] {
+  const collection = report.collection_status ??
+    report.research_v2?.collection_status;
+  if (!collection) return [];
+  const count = (status: CollectionStatusEntry["status"]) =>
+    collection.summary?.[status] ??
+    collection.entries.filter(entry => entry.status === status).length;
+  const verdict = {completed: "완료", partial: "부분 완료", failed: "실패"}[collection.status];
+  const lines = [
+    `수집 상태 ${verdict} · 성공 ${count("success")} · 부분 ${count("partial")} · 실패 ${count("failed")}` +
+    (collection.sources != null ? ` · 출처 ${collection.sources}개` : ""),
+  ];
+  for (const entry of collection.entries) {
+    if (entry.status === "success") continue;
+    const label = entry.status === "partial" ? "부분" : "실패";
+    lines.push(`${entry.symbol ? entry.symbol + " · " : ""}${entry.provider} ${label}: ${entry.reason}`);
+  }
+  return lines;
+}
+
+/** Per-company cross-review outcome lines: how many comparisons matched,
+ *  or why the table is empty, plus synthesis-selection exclusions. */
+export function crossReviewDiagnosticLines(
+  report: CollectionDiagnosticSource,
+): string[] {
+  const lines: string[] = [];
+  for (const company of report.research_v2?.companies ?? []) {
+    const diagnostic = company.cross_review_diagnostic;
+    if (diagnostic) {
+      lines.push(
+        `${company.symbol} 기업·거시 대조 ` +
+        (diagnostic.status === "ok"
+          ? `${diagnostic.comparison_count}건`
+          : "없음") +
+        (diagnostic.empty_reasons.length
+          ? ` · ${diagnostic.empty_reasons.join(" ")}` : ""));
+    }
+    const excluded = (company.synthesis_selection_audit ?? [])
+      .filter(entry => !entry.selected && entry.exclusion_reason);
+    if (excluded.length) {
+      lines.push(
+        `${company.symbol} 종합 근거 선택 제외 ${excluded.length}건: ` +
+        excluded.map(entry => entry.exclusion_reason).join(" · "));
+    }
+  }
+  return lines;
+}
+
+/** Plain label for what a cited source actually is, incl. primary
+ *  status.  Mirrors backend research_render.source_nature wording; the
+ *  frontend contracts pin these labels so the two cannot drift apart
+ *  silently. */
+export function sourceNatureLabel(source: {
+  kind: string; primary?: boolean; content_scope?: string;
+}): string {
+  const scope = source.content_scope ?? "";
+  const primary = source.primary === true ? "primary"
+    : source.primary === false ? "non-primary" : "primary 미표시";
+  let label: string;
+  if (source.kind === "filing_index" || scope.includes("접수 사실만")) {
+    label = "공식 공시 접수 목록(제목·접수 사실만, 본문 아님)";
+  } else if (source.kind === "filing_excerpt") {
+    label = "공식 공시·회사 발표 본문 발췌";
+  } else if (source.kind === "fund_document") {
+    label = "공식 상품 문서";
+  } else if (source.kind === "financial") {
+    label = "공식 재무 API 수치";
+  } else if (source.kind === "financial_summary") {
+    label = "공식 재무 재배열 요약";
+  } else if (source.kind === "calculation") {
+    label = "코드 계산(공식 발표 지표 아님)";
+  } else if (source.kind === "indicator") {
+    label = "공식 지표 시계열";
+  } else if (source.kind === "news" || scope.includes("제목·요약")) {
+    label = "보도·RSS 제목 요약(원문 미확인)";
+  } else if (source.kind === "quote") {
+    label = "시세 관측";
+  } else {
+    label = "출처 성격 미확인";
+  }
+  return `${label} · ${primary}`;
+}
+
 /** All per-section diagnostics for a report, in display order:
  *  portfolio / macro / synthesis, then technical analysis and price
  *  history when present. */
@@ -464,6 +642,11 @@ export function mainReportComplete(report: ResearchReport): boolean {
   // price history included) means the report is not complete, even when
   // an older saved report claims complete=true.
   if (!report.complete || report.preliminary || report.partial_reasons.length) return false;
+  // A partial/failed structured collection is not complete either,
+  // even in an older saved report that stored complete=true.
+  const collection = report.collection_status ??
+    report.research_v2?.collection_status;
+  if (collection && collection.status !== "completed") return false;
   return sectionDiagnostics(report).every(row => row.status === "completed") &&
     researchRoles.every(key => report[key].status === "ok" && report[key].report.findings.length > 0);
 }

@@ -1,7 +1,9 @@
 import { Download, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { PortfolioReview, HistoricalRisk } from "../components/portfolio-review";
-import { type PortfolioScenarios } from "@/lib/data";
+import { collectionDiagnosticLines, crossReviewDiagnosticLines,
+  sourceNatureLabel, type CollectionStatus, type PortfolioScenarios,
+  type ResearchCompany } from "@/lib/data";
 import { describe, downloadExport, reasonLabel, timestamp, won } from "./client";
 
 export type Job = {id: string; report_id: string; kind: "summary" | "deep"; status: string; reason: string | null; cancel_requested: boolean; funding?: string};
@@ -16,8 +18,13 @@ type Technical = {status: string; indicators?: {rsi_14?: number}; reason?: strin
   signals?: {indicator: string; observation: string}[]};
 type DeepData = {
   portfolio?: Stage; macro?: Stage; synthesis?: Stage; technical_analysis?: Record<string, Technical>;
-  sources?: {id: string; title: string; provider: string; content?: string; observed_at?: string; url?: string}[];
-  research_v2?: {portfolio_review?: unknown; missing_items?: {symbol?: string; reason: string}[]};
+  sources?: {id: string; title: string; provider: string; kind?: string;
+    primary?: boolean; content_scope?: string; content?: string;
+    observed_at?: string; url?: string}[];
+  collection_status?: CollectionStatus;
+  research_v2?: {portfolio_review?: unknown;
+    collection_status?: CollectionStatus; companies?: ResearchCompany[];
+    missing_items?: {symbol?: string; reason: string}[]};
   partial_reasons?: string[]; warnings?: string[]; complete?: boolean;
   synthetic?: boolean;
 };
@@ -86,6 +93,14 @@ function Deep({value}: {value: NonNullable<SavedReport["deep"]>}) {
       <strong>{data.complete ? "확인 사항" : "부분 완료 사유"}</strong>
       <ul>{partial.map((reason, index) => <li key={index}>{reason}</li>)}</ul>
     </div>}
+    {!!collectionDiagnosticLines(data).length && <div>
+      {collectionDiagnosticLines(data).map(line =>
+        <p key={line} className="muted">{line}</p>)}
+    </div>}
+    {!!crossReviewDiagnosticLines(data).length && <div>
+      {crossReviewDiagnosticLines(data).map(line =>
+        <p key={line} className="muted">{line}</p>)}
+    </div>}
     <PortfolioReview raw={data.research_v2?.portfolio_review}/>
     <div className="analysis-grid">
       {(["portfolio", "macro", "synthesis"] as const).map((key, index) => <article key={key}>
@@ -126,6 +141,8 @@ function Deep({value}: {value: NonNullable<SavedReport["deep"]>}) {
     </div>
     {!!data.sources?.length && <details><summary>근거 자료</summary><ul className="sources">{data.sources.map(source =>
       <li key={source.id}><strong>{source.title}</strong> · {source.provider} · {source.id}
+        {source.kind && <> · {sourceNatureLabel({kind: source.kind,
+          primary: source.primary, content_scope: source.content_scope})}</>}
         {source.observed_at && ` · ${source.observed_at.slice(0, 10)}`}
         {source.content && <small>{source.content.slice(0, 280)}</small>}
         {!data.synthetic && source.url?.startsWith("https://") &&

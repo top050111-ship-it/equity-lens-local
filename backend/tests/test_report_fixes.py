@@ -110,7 +110,17 @@ class ReportFixTests(unittest.TestCase):
         def analyze(role,payload):
             report=original(role,payload)
             base=report.findings[0]
-            report.findings=[base.model_copy(update={'subject':'각기다른논점'+chr(65+i),'claim':base.claim+chr(65+i)}) for i in range(8)]
+            checks=['다음 보고기간의 현금흐름을 확인합니다.',
+                    '다음 공시의 차입 잔액과 만기 구조를 살펴봅니다.',
+                    '분기 매출채권 회수 속도와 재고 수준을 대조합니다.',
+                    '설비투자 집행액과 감가상각 추이를 비교합니다.',
+                    '고객 집중도와 수주잔고 변화를 추적합니다.',
+                    '영업이익률과 원가 구성의 변화를 분해합니다.',
+                    '자본배분 계획과 주주환원 실행 여부를 점검합니다.',
+                    '환율 노출과 해외 매출 비중을 다시 계산합니다.']
+            subjects=['현금흐름','차입구조','매출채권','설비투자','고객집중','이익률','자본배분','환율노출']
+            report.findings=[base.model_copy(update={'subject':'각기다른논점 '+subjects[i],
+                'claim':base.claim.split('다음 보고기간')[0]+checks[i]}) for i in range(8)]
             return report
         original_review=model.review
         def review(role,payload):

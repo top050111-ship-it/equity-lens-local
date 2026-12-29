@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from threading import local
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlencode, quote
 from defusedxml import ElementTree as ET
@@ -367,37 +367,113 @@ def yahoo(symbol, news_count=8, *, allow_naver=True, market=None):
     Worker starts are spaced by the process-wide provider gate (the
     worker subprocess has its own gate for its inner requests, so the
     parent spacing is what bounds symbol-level bursts).
+
+    Cache entries are ``(yahoo_at, (items, warnings), quote_at)``:
+    ``yahoo_at`` bounds the Yahoo/news (or negative-cache) TTL, while
+    ``quote_at`` is when the quote itself was collected. A merged
+    result (cached quote + fresh news, cached failure + fresh Naver
+    quote) keeps the quote's original collection time, so the named
+    cache age is the quote's age -- never reset to the merge time,
+    which understated it, and never the older failure time, which
+    overstated a fresh Naver quote's age.
     """
     import copy
     key = (str(symbol), int(news_count), allow_naver, market)
+
+    def _unpack(entry):
+        # Legacy two-tuples (tests, older entries): the quote, if
+        # any, was collected when the entry was stored.
+        if len(entry) > 2:
+            return entry[0], entry[1], entry[2]
+        return entry[0], entry[1], entry[0]
+
+    def _has_quote(items):
+        return any(item.get('kind') == 'quote' for item in items)
+
+    def _cache_freshness(items, age_seconds):
+        # A cached quote must not look freshly fetched: re-grade its
+        # freshness from its own observed_at and name the cache age.
+        # Only ever called when a quote is actually present: a
+        # quote-less failure cache gets no quote-cache warning.
+        for item in items:
+            if item.get('kind') == 'quote' and item.get('observed_at'):
+                item['quality'] = freshness(item['observed_at'])
+        return (f'{symbol}: 시세 캐시 사용 (약 {age_seconds:.0f}초 전 수집, TTL 300초); '
+                '신선도는 각 시세 근거의 관측 시각(observed_at) 기준입니다.')
+
     cached = _YAHOO_CACHE.get(key)
     if cached and time.monotonic() - cached[0] < 300:
-        items, warnings = copy.deepcopy(cached[1])
-        if allow_naver and not any(item.get('kind') == 'quote' for item in items):
-            items, warnings = _try_naver_quote(symbol, market, items, warnings)
-            warnings = list(dict.fromkeys(warnings))
-            # Keep the original Yahoo-failure timestamp: refreshing it
-            # on every Naver attempt would push the 300s negative-cache
-            # expiry forward forever and Yahoo would never be retried.
-            _YAHOO_CACHE[key] = (cached[0], copy.deepcopy((items, warnings)))
-        return items, warnings
+        yahoo_at, payload, quote_at = _unpack(cached)
+        items, warnings = copy.deepcopy(payload)
+        if _has_quote(items) and quote_at is not None \
+                and time.monotonic() - quote_at >= 300:
+            pass  # quote itself expired inside a fresher merged entry: refetch below
+        else:
+            if allow_naver and not _has_quote(items):
+                items, warnings = _try_naver_quote(symbol, market, items, warnings)
+                warnings = list(dict.fromkeys(warnings))
+                # Keep the original Yahoo-failure timestamp:
+                # refreshing it on every Naver attempt would push
+                # the 300s negative-cache expiry forward forever and
+                # Yahoo would never be retried. A Naver quote fetched
+                # just now records its own collection time.
+                fresh_naver = _has_quote(items)
+                quote_at = time.monotonic() if fresh_naver else None
+                _YAHOO_CACHE[key] = (yahoo_at, copy.deepcopy((items, warnings)),
+                                     quote_at)
+                if fresh_naver:
+                    # Name it as what it is: newly collected, not
+                    # a cache hit of the stated failure age.
+                    return items, list(dict.fromkeys(
+                        [*warnings,
+                         f'{symbol}: 네이버 시세는 이번 조회에서 새로 수집했습니다 (캐시 아님).']))
+                return items, warnings
+            if not _has_quote(items):
+                return items, warnings
+            age = time.monotonic() - (quote_at if quote_at is not None else yahoo_at)
+            # Freshness note is added to the returned copy only,
+            # never stored, so it cannot accumulate across hits.
+            return items, list(dict.fromkeys([*warnings, _cache_freshness(items, age)]))
     quote_key = (str(symbol), 0, allow_naver, market)
     quote_cached = _YAHOO_CACHE.get(quote_key)
     if news_count and quote_cached and time.monotonic() - quote_cached[0] < 300:
-        news, warnings = _run_yahoo_worker(symbol, news_count, news_only=True)
-        items = copy.deepcopy(quote_cached[1][0]) + news
-        warnings = list(dict.fromkeys(quote_cached[1][1] + warnings))
-        if allow_naver:
-            items, warnings = _try_naver_quote(symbol, market, items, warnings)
-        result = items, list(dict.fromkeys(warnings))
-    else:
-        items, warnings = _run_yahoo_worker(symbol, news_count)
-        if allow_naver:
-            items, warnings = _try_naver_quote(symbol, market, items, warnings)
-        result = items, warnings
-    _YAHOO_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
+        _quote_yahoo_at, quote_payload, quote_at = _unpack(quote_cached)
+        quote_items = copy.deepcopy(quote_payload[0])
+        quote_age = (time.monotonic() - quote_at
+                     if quote_at is not None else None)
+        if not _has_quote(quote_items) or (quote_age is not None and quote_age < 300):
+            news, warnings = _run_yahoo_worker(symbol, news_count, news_only=True)
+            items = quote_items + news
+            warnings = list(dict.fromkeys(quote_payload[1] + warnings))
+            fresh_naver = False
+            if allow_naver and not _has_quote(items):
+                items, warnings = _try_naver_quote(symbol, market, items, warnings)
+                fresh_naver = _has_quote(items)
+                if fresh_naver:
+                    quote_at = time.monotonic()
+            result = items, list(dict.fromkeys(warnings))
+            # Preserve the quote's original collection time in the
+            # merged entry; storing "now" would reset its age to
+            # zero on the next hit and understate it by up to the
+            # full TTL. The news half's TTL runs from now.
+            _YAHOO_CACHE[key] = (time.monotonic(), copy.deepcopy(result),
+                                 quote_at if _has_quote(items) else None)
+            if fresh_naver:
+                return result[0], list(dict.fromkeys(
+                    [*result[1],
+                     f'{symbol}: 네이버 시세는 이번 조회에서 새로 수집했습니다 (캐시 아님).']))
+            if not _has_quote(result[0]):
+                return result
+            return result[0], list(dict.fromkeys(
+                [*result[1], _cache_freshness(result[0], quote_age)]))
+    items, warnings = _run_yahoo_worker(symbol, news_count)
+    if allow_naver:
+        items, warnings = _try_naver_quote(symbol, market, items, warnings)
+    result = items, warnings
+    now_mono = time.monotonic()
+    _YAHOO_CACHE[key] = (now_mono, copy.deepcopy(result),
+                         now_mono if _has_quote(items) else None)
     return result
-
 
 def _run_yahoo_worker(symbol, news_count, *, news_only=False):
     """Gate-spaced worker run; a resting Yahoo circuit skips the worker."""
@@ -444,7 +520,92 @@ def fred(series_id, key):
                           observations['observations'])]
 
 
-def fred_evidence(series_id, meta, obs):
+# Staleness is judged from the observation period's END plus a
+# publication grace, never from the period start: a quarterly GDP
+# value for Q1 (period start Jan 1, end Mar 31, published late
+# April) is still the latest normal value in mid-July, ~200 days
+# after its start but ~110 after its end. The grace covers one
+# publication cycle's normal lag for the frequency (monthly PCE is
+# routinely ~60 days past period end just before the next release;
+# quarterly GDP ~115). Beyond period end + grace the value must not
+# be presented as current. ``last_updated`` is checked separately:
+# no update for longer than one period plus the grace means no new
+# release arrived even if the period itself looks recent.
+# key -> (period months or None, period days or None, grace days)
+_FRED_PERIODS = {
+    'daily': (None, 1, 10),
+    'weekly': (None, 7, 21),
+    'biweekly': (None, 14, 35),
+    'monthly': (1, None, 75),
+    'quarterly': (3, None, 150),
+    'semiannual': (6, None, 240),
+    'annual': (12, None, 600),
+}
+_FRED_FREQUENCY_SHORT = {'D': 'daily', 'W': 'weekly', 'BW': 'biweekly',
+                         'M': 'monthly', 'Q': 'quarterly',
+                         'SA': 'semiannual', 'A': 'annual'}
+
+
+def _fred_period(meta, period_start):
+    """(period_end, grace_days, period_days) or None if unregistered.
+
+    An unregistered frequency string yields None: freshness is then
+    explicitly undecidable, never defaulted to "recent".
+    """
+    text = str(meta.get('frequency') or '').strip().lower()
+    key = None
+    # Order matters: "semiannual" contains "annual", "biweekly"
+    # contains "weekly".
+    for candidate in ('semiannual', 'biweekly', 'quarterly', 'monthly',
+                      'weekly', 'annual', 'daily'):
+        if candidate in text:
+            key = candidate
+            break
+    if key is None:
+        key = _FRED_FREQUENCY_SHORT.get(
+            str(meta.get('frequency_short') or '').strip().upper())
+    if key is None or period_start is None:
+        return None
+    months, days, grace = _FRED_PERIODS[key]
+    if months:
+        year = period_start.year + (period_start.month - 1 + months) // 12
+        month = (period_start.month - 1 + months) % 12 + 1
+        period_end = period_start.replace(
+            year=year, month=month, day=1) - timedelta(days=1)
+        period_days = (period_end - period_start).days + 1
+    else:
+        period_days = days
+        period_end = period_start + timedelta(days=days - 1)
+    return period_end, grace, period_days
+
+
+def _fred_last_updated(value):
+    """FRED ``last_updated`` as an aware ISO timestamp, or None.
+
+    FRED renders it like ``2026-12-01 07:00:00-06`` (space, no colon
+    in the offset) or as a bare date; a bare date is taken as UTC
+    midnight and labelled date-precision by the caller. Unparseable
+    values stay None rather than inventing an observed_at.
+    """
+    if not value:
+        return None
+    text = str(value).strip()
+    match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})([+-]\d{2})(\d{2})?', text)
+    if match:
+        text = (f"{match.group(1)}T{match.group(2)}{match.group(3)}:"
+                f"{match.group(4) or '00'}")
+    elif re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+        text = text + 'T00:00:00+00:00'
+    else:
+        text = text.replace(' ', 'T', 1)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.isoformat() if parsed.tzinfo else None
+
+
+def fred_evidence(series_id, meta, obs, *, now=None):
     """One FRED indicator source from metadata + observations.
 
     Shared by the local collector above and the hosted collector
@@ -469,13 +630,93 @@ def fred_evidence(series_id, meta, obs):
         if previous and decimal(previous['value']) > 0:
             computed.append({'name': '지수 기준 전년 동월 대비 증감률(%)', 'value': str(((decimal(current['value'])/decimal(previous['value'])-1)*100).quantize(decimal('0.01'))), 'inputs': [current, previous], 'formula': '(current/prior-1)*100; 컨센서스 대비 서프라이즈 아님'})
     from evidence_grounding import FRED_LABELS
+    # Freshness/revision diagnosis: observation period, series
+    # last_updated (the observed_at), and the realtime vintage of the
+    # latest value are three different dates and are kept distinct.
+    reference = now or datetime.now(timezone.utc)
+    if isinstance(reference, str):
+        reference = datetime.fromisoformat(reference.replace('Z', '+00:00'))
+    if reference.tzinfo is None:
+        reference = reference.replace(tzinfo=timezone.utc)
+    latest = usable[0]
+    try:
+        period_start = datetime.fromisoformat(str(latest['date'])[:10]).date()
+    except ValueError:
+        period_start = None
+    period_age = ((reference.date() - period_start).days
+                  if period_start is not None else None)
+    period = _fred_period(meta, period_start)
+    if period is not None:
+        period_end, threshold, period_days = period
+        period_end_age = (reference.date() - period_end).days
+    else:
+        period_end, threshold, period_days, period_end_age = None, None, None, None
+    updated_at = _fred_last_updated(meta.get('last_updated'))
+    updated_age = None
+    if updated_at is not None:
+        updated_age = (reference - datetime.fromisoformat(updated_at)).days
+    # stale is tri-state: True/False when a registered frequency
+    # allows the period-end + grace judgement, None when it does
+    # not -- an unknown frequency must never read as "recent".
+    period_stale = (period_end_age > threshold
+                    if period_end_age is not None else None)
+    updated_stale = bool(
+        updated_age is not None and threshold is not None
+        and updated_age > period_days + threshold)
+    stale = (True if period_stale or updated_stale
+             else None if period_stale is None else False)
+    warnings = []
+    if period_stale:
+        warnings.append(
+            f"FRED {series_id}: 최신 관측 기간 {latest['date']}~{period_end.isoformat()}의 "
+            f"종료 후 약 {period_end_age}일이 지나 {meta.get('frequency')} 주기 "
+            f"발표 유예 기준({threshold}일)을 초과한 stale 자료입니다. "
+            '현재 값으로 제시하지 마세요.')
+    if updated_stale:
+        warnings.append(
+            f"FRED {series_id}: 시리즈 last_updated({meta.get('last_updated')}) 후 "
+            f"약 {updated_age}일이 지나 발표 주기({period_days}일)+유예({threshold}일)를 "
+            '초과했습니다. 새 발표가 반영되지 않은 stale 자료일 수 있습니다.')
+    if threshold is None:
+        warnings.append(
+            f"FRED {series_id}: 발표 주기({meta.get('frequency')!r})가 등록된 주기가 아니어서 "
+            '신선도를 판정할 수 없습니다. 최근 관측으로 단정하지 마세요.')
+    if period_age is not None and period_age < 0:
+        warnings.append(
+            f"FRED {series_id}: 최신 관측 기간 {latest['date']}이(가) 미래로 표시돼 시각 오류 가능성이 있습니다.")
+    if updated_age is not None and updated_age < 0:
+        warnings.append(
+            f"FRED {series_id}: 시리즈 last_updated({meta.get('last_updated')})가 미래로 표시돼 시각 오류 가능성이 있습니다.")
+    if updated_at is None:
+        warnings.append(
+            f"FRED {series_id}: 시리즈 last_updated를 해석할 수 없어 발표·수정 시각을 확인할 수 없습니다.")
+    revision = {
+        'realtime_start': latest.get('realtime_start'),
+        'realtime_end': latest.get('realtime_end'),
+        'note': ('현재 조회 빈티지입니다. realtime_start는 이 값이 현재 형태로 알려진 '
+                 '시작일이며, 최초 발표값과 다를 수 있는 수정치가 포함될 수 있습니다.'),
+    }
     details = dict(series_id=series_id, canonical_label_ko=FRED_LABELS.get(series_id, meta['title']), units=meta.get('units'), frequency=meta.get('frequency'),
                    seasonal_adjustment=meta.get('seasonal_adjustment'),
                    last_updated=meta.get('last_updated'), observations=usable, code_calculations=computed,
+                   freshness=dict(observation_period=latest['date'],
+                                  observation_age_days=period_age,
+                                  period_end=(period_end.isoformat()
+                                              if period_end else None),
+                                  period_end_age_days=period_end_age,
+                                  stale_after_days=threshold, stale=stale,
+                                  stale_basis='기간 종료일+발표 유예',
+                                  last_updated_at=updated_at,
+                                  last_updated_age_days=updated_age),
+                   revision=revision, warnings=warnings,
                    note='date는 지표 대상 기간입니다. 발표 시각·컨센서스가 아닙니다. 수정치가 포함될 수 있습니다.')
     return evidence('FRED', meta['title'], 'https://fred.stlouisfed.org/series/' + series_id,
-                    details, None, kind='indicator',structured=True,observation_period=usable[0]['date'],
-                    content_scope='공식 시계열 최신 조회; 과거 빈티지 아님')
+                    details, updated_at, kind='indicator',structured=True,observation_period=usable[0]['date'],
+                    quality=('오래된 관측(stale)' if stale else
+                             '신선도 판정 불가' if stale is None else
+                             '시각 미확인' if updated_at is None else '최근 관측'),
+                    warnings=warnings,
+                    content_scope='공식 시계열 최신 조회; 과거 빈티지 아님; observed_at은 시리즈 last_updated')
 
 
 def _labeled(fn, *args, **kwargs):
@@ -558,6 +799,8 @@ def macro_bundle(config):
                 warnings.extend(errs)
             else:
                 sources.extend(value)
+                for source in value:
+                    warnings.extend(source.get('warnings') or [])
     return dict(sources=filter_evidence(sources, config['news_lookback_hours'], warnings), warnings=warnings,
                 collected_at=now(), coverage='미국·유로존·한국·일본 공식 피드 및 글로벌 시장 지표. 모든 국가를 망라하지 않음.')
 

@@ -19,6 +19,7 @@ venv/
 __pycache__/
 *.py[cod]
 *.log
+.coverage
 .run.lock
 .DS_Store
 # 개인 설정

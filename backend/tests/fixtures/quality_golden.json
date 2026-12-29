@@ -1,0 +1,905 @@
+{
+  "note": "오프라인 고정 결정으로 재생한 보고서 구조·게이트 회귀 기준선이다. 실제 모델 품질 판정이 아니다. examples/verification/pilot 비교는 사람이 review.json을 원문과 대조해 채점하기 전까지 보류 상태를 유지한다.",
+  "cases": {
+    "rklb_pilot_fixed": {
+      "complete": true,
+      "stage_status": {
+        "portfolio": "ok",
+        "macro": "ok",
+        "synthesis": "ok"
+      },
+      "quality": {
+        "companies": 1,
+        "verified_companies": 1,
+        "linked_companies": 1,
+        "accepted_insights": 1,
+        "reviewed_insights": 1
+      },
+      "collection_status": {
+        "status": "completed",
+        "summary": {
+          "success": 5,
+          "partial": 0,
+          "failed": 0
+        },
+        "sources": 11,
+        "entries": [
+          {
+            "scope": "macro",
+            "symbol": null,
+            "provider": "FRED",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "RKLB",
+            "provider": "Rocket Lab IR",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "RKLB",
+            "provider": "Rocket Lab · Form 10-Q",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "RKLB",
+            "provider": "SEC",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 4
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "RKLB",
+            "provider": "코드 계산·재구성",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 4
+          }
+        ]
+      },
+      "confidence": {
+        "distribution": {
+          "portfolio": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          },
+          "macro": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          },
+          "synthesis": {
+            "low": 1,
+            "medium": 0,
+            "high": 0
+          },
+          "macro_links": {
+            "low": 1,
+            "medium": 0,
+            "high": 0
+          }
+        },
+        "audit_reasons": {
+          "issuer": [
+            "공식 자료 또는 그 기반 계산을 인용 (공식 자료 기반 계산·재구성)"
+          ],
+          "macro_link": [
+            "조건부 시나리오라 확정 사실보다 낮게 평가 (공식 자료 기반 계산·재구성, 지표 시계열(primary 미표시))"
+          ],
+          "macro": [
+            "공식 자료 또는 그 기반 계산을 인용 (지표 시계열(primary 미표시))"
+          ]
+        }
+      },
+      "source_natures": {
+        "공식 공시·회사 발표 본문 발췌 · primary · 공급처 Rocket Lab IR": 1,
+        "공식 공시·회사 발표 본문 발췌 · primary · 공급처 Rocket Lab · Form 10-Q": 1,
+        "공식 재무 API 수치 · primary · 공급처 SEC": 4,
+        "공식 재무 재배열 요약 · non-primary · 공급처 EQUITY LENS · 공식 재무 재구성": 2,
+        "공식 지표 시계열 · primary 미표시 · 공급처 FRED / Federal Reserve Board": 1,
+        "코드 계산(공식 발표 지표 아님) · non-primary · 공급처 EQUITY LENS · Decimal 계산": 2
+      },
+      "company": {
+        "symbol": "RKLB",
+        "asset_type": "company",
+        "status": "ok",
+        "macro_status": "ok",
+        "topics": [
+          "growth"
+        ],
+        "insight_evidence": [
+          [
+            "EQUITY LENS · 공식 재무 재구성|financial_summary|RKLB 최신 quarter 재무 묶음 1"
+          ]
+        ],
+        "link_evidence": [
+          [
+            "EQUITY LENS · 공식 재무 재구성|financial_summary|RKLB 최신 quarter 재무 묶음 1",
+            "FRED / Federal Reserve Board|indicator|미국 10년물 국채금리"
+          ]
+        ],
+        "cited_source_natures": [
+          [
+            "공식 재무 재배열 요약 · non-primary · 공급처 EQUITY LENS · 공식 재무 재구성"
+          ],
+          [
+            "공식 재무 재배열 요약 · non-primary · 공급처 EQUITY LENS · 공식 재무 재구성",
+            "공식 지표 시계열 · primary 미표시 · 공급처 FRED / Federal Reserve Board"
+          ]
+        ],
+        "coverage": {
+          "growth": "검토 통과",
+          "profitability": "자료 부족",
+          "cashflow": "자료 부족",
+          "balance_sheet": "자료 부족",
+          "business": "미충족",
+          "capital_allocation": "미충족",
+          "catalyst": "미충족",
+          "risk": "미충족",
+          "valuation": "미충족"
+        },
+        "audit_accepted": {
+          "issuer": [
+            true
+          ],
+          "macro_link": [
+            true
+          ],
+          "macro": [
+            true
+          ]
+        },
+        "collection_status": [
+          {
+            "scope": "portfolio",
+            "provider": "Rocket Lab IR",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "provider": "Rocket Lab · Form 10-Q",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "provider": "SEC",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 4
+          },
+          {
+            "scope": "portfolio",
+            "provider": "코드 계산·재구성",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 4
+          }
+        ],
+        "cross_review_diagnostic": {
+          "status": "ok",
+          "comparison_count": 1,
+          "checked_links": 1,
+          "rejected_reason_codes": [],
+          "empty_reasons": []
+        },
+        "synthesis_selection_audit": [
+          {
+            "side": "portfolio",
+            "selected": true,
+            "exclusion_reason": null
+          },
+          {
+            "side": "macro",
+            "selected": true,
+            "exclusion_reason": null
+          }
+        ]
+      },
+      "cross_review_labels": [
+        [
+          "종목 · 성장과 수요",
+          "거시 · 미국 10년물 국채금리",
+          "조건부 연결"
+        ]
+      ],
+      "structural_errors": [],
+      "reviewed_items": 3,
+      "accepted_items": 3,
+      "rejected_items": 0,
+      "observations": {
+        "numeric_or_subject_flags": 0,
+        "matched_quotes": 4,
+        "checked_quotes": 4,
+        "period_or_direction_flags": 0,
+        "causal_flags": 0,
+        "paragraphs": 3,
+        "duplicate_paragraphs": 0,
+        "longest_paragraph_characters": 67,
+        "established_business_topics": {
+          "RKLB": []
+        }
+      },
+      "headings": [
+        "# EQUITY LENS · 공시 기반 심층 리서치",
+        "## 포트폴리오 점검",
+        "## 전회 대비 새 공시",
+        "## 독립 거시 분석",
+        "### 코드로 정리한 지표 관측",
+        "### 근거 검토를 통과한 거시 해석",
+        "### 미국 10년물 국채금리",
+        "## RKLB · Rocket Lab",
+        "### 결론",
+        "### 공식 재무수치",
+        "### 공시·회사 발표 원문",
+        "### 코드로 계산한 지표",
+        "### 검토를 통과한 투자 논점",
+        "#### 성장과 수요",
+        "### 기업·거시 연결",
+        "### 재확인 조건",
+        "### 누락 점검",
+        "## 모델 사용량·비용",
+        "## 수집·분석 한계",
+        "## 전체 근거 목록",
+        "### <evidence> · RKLB 재무수치 2025-09-30 quarter 1",
+        "### <evidence> · RKLB 재무수치 2025-09-30 ytd 1",
+        "### <evidence> · RKLB 재무수치 2024-09-30 quarter 1",
+        "### <evidence> · RKLB 재무수치 2024-09-30 ytd 1",
+        "### <evidence> · RKLB 매출 전년 동기 대비 증감률 2025-09-30 quarter",
+        "### <evidence> · RKLB 매출 전년 동기 대비 증감률 2025-09-30 ytd",
+        "### <evidence> · RKLB 최신 quarter 재무 묶음 1",
+        "### <evidence> · RKLB 최신 ytd 재무 묶음 1",
+        "### <evidence> · Rocket Lab · Space Systems 부문 3분기 매출",
+        "### <evidence> · Neutron 첫 발사의 자격시험 조건 · 2025-11-10 발표",
+        "### <evidence> · 미국 10년물 국채금리"
+      ]
+    },
+    "rklb_pilot_review_rejected": {
+      "complete": false,
+      "stage_status": {
+        "portfolio": "failed",
+        "macro": "failed",
+        "synthesis": "failed"
+      },
+      "quality": {
+        "companies": 1,
+        "verified_companies": 0,
+        "linked_companies": 0,
+        "accepted_insights": 0,
+        "reviewed_insights": 1
+      },
+      "collection_status": {
+        "status": "completed",
+        "summary": {
+          "success": 5,
+          "partial": 0,
+          "failed": 0
+        },
+        "sources": 11,
+        "entries": [
+          {
+            "scope": "macro",
+            "symbol": null,
+            "provider": "FRED",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "RKLB",
+            "provider": "Rocket Lab IR",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "RKLB",
+            "provider": "Rocket Lab · Form 10-Q",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "RKLB",
+            "provider": "SEC",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 4
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "RKLB",
+            "provider": "코드 계산·재구성",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 4
+          }
+        ]
+      },
+      "confidence": {
+        "distribution": {
+          "portfolio": {
+            "low": 0,
+            "medium": 0,
+            "high": 0
+          },
+          "macro": {
+            "low": 0,
+            "medium": 0,
+            "high": 0
+          },
+          "synthesis": {
+            "low": 0,
+            "medium": 0,
+            "high": 0
+          },
+          "macro_links": {
+            "low": 0,
+            "medium": 0,
+            "high": 0
+          }
+        },
+        "audit_reasons": {
+          "issuer": [],
+          "macro_link": [],
+          "macro": []
+        }
+      },
+      "source_natures": {
+        "공식 공시·회사 발표 본문 발췌 · primary · 공급처 Rocket Lab IR": 1,
+        "공식 공시·회사 발표 본문 발췌 · primary · 공급처 Rocket Lab · Form 10-Q": 1,
+        "공식 재무 API 수치 · primary · 공급처 SEC": 4,
+        "공식 재무 재배열 요약 · non-primary · 공급처 EQUITY LENS · 공식 재무 재구성": 2,
+        "공식 지표 시계열 · primary 미표시 · 공급처 FRED / Federal Reserve Board": 1,
+        "코드 계산(공식 발표 지표 아님) · non-primary · 공급처 EQUITY LENS · Decimal 계산": 2
+      },
+      "company": {
+        "symbol": "RKLB",
+        "asset_type": "company",
+        "status": "failed",
+        "macro_status": "failed",
+        "topics": [],
+        "insight_evidence": [],
+        "link_evidence": [],
+        "cited_source_natures": [],
+        "coverage": {
+          "growth": "미충족",
+          "profitability": "자료 부족",
+          "cashflow": "자료 부족",
+          "balance_sheet": "자료 부족",
+          "business": "미충족",
+          "capital_allocation": "미충족",
+          "catalyst": "미충족",
+          "risk": "미충족",
+          "valuation": "미충족"
+        },
+        "audit_accepted": {
+          "issuer": [
+            false
+          ],
+          "macro_link": [],
+          "macro": [
+            false
+          ]
+        },
+        "collection_status": [
+          {
+            "scope": "portfolio",
+            "provider": "Rocket Lab IR",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "provider": "Rocket Lab · Form 10-Q",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "provider": "SEC",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 4
+          },
+          {
+            "scope": "portfolio",
+            "provider": "코드 계산·재구성",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 4
+          }
+        ],
+        "cross_review_diagnostic": {
+          "status": "empty",
+          "comparison_count": 0,
+          "checked_links": 0,
+          "rejected_reason_codes": [
+            "issuer_stage_not_ok"
+          ],
+          "empty_reasons": [
+            "종목 분석이 검토를 통과하지 못해 대조할 수 없습니다."
+          ]
+        },
+        "synthesis_selection_audit": []
+      },
+      "cross_review_labels": [],
+      "structural_errors": [],
+      "reviewed_items": 2,
+      "accepted_items": 0,
+      "rejected_items": 2,
+      "observations": {
+        "numeric_or_subject_flags": 0,
+        "matched_quotes": 0,
+        "checked_quotes": 0,
+        "period_or_direction_flags": 0,
+        "causal_flags": 0,
+        "paragraphs": 0,
+        "duplicate_paragraphs": 0,
+        "longest_paragraph_characters": null,
+        "established_business_topics": {
+          "RKLB": []
+        }
+      },
+      "headings": [
+        "# EQUITY LENS · 공시 기반 심층 리서치",
+        "## 포트폴리오 점검",
+        "## 전회 대비 새 공시",
+        "## 독립 거시 분석",
+        "### 코드로 정리한 지표 관측",
+        "### 근거 검토를 통과한 거시 해석",
+        "## RKLB · Rocket Lab",
+        "### 결론",
+        "### 공식 재무수치",
+        "### 공시·회사 발표 원문",
+        "### 코드로 계산한 지표",
+        "### 검토를 통과한 투자 논점",
+        "### 기업·거시 연결",
+        "### 재확인 조건",
+        "### 누락 점검",
+        "## 모델 사용량·비용",
+        "## 수집·분석 한계",
+        "## 전체 근거 목록",
+        "### <evidence> · RKLB 재무수치 2025-09-30 quarter 1",
+        "### <evidence> · RKLB 재무수치 2025-09-30 ytd 1",
+        "### <evidence> · RKLB 재무수치 2024-09-30 quarter 1",
+        "### <evidence> · RKLB 재무수치 2024-09-30 ytd 1",
+        "### <evidence> · RKLB 매출 전년 동기 대비 증감률 2025-09-30 quarter",
+        "### <evidence> · RKLB 매출 전년 동기 대비 증감률 2025-09-30 ytd",
+        "### <evidence> · RKLB 최신 quarter 재무 묶음 1",
+        "### <evidence> · RKLB 최신 ytd 재무 묶음 1",
+        "### <evidence> · Rocket Lab · Space Systems 부문 3분기 매출",
+        "### <evidence> · Neutron 첫 발사의 자격시험 조건 · 2025-11-10 발표",
+        "### <evidence> · 미국 10년물 국채금리"
+      ]
+    },
+    "dart_synthetic": {
+      "complete": true,
+      "stage_status": {
+        "portfolio": "ok",
+        "macro": "ok",
+        "synthesis": "ok"
+      },
+      "quality": {
+        "companies": 1,
+        "verified_companies": 1,
+        "linked_companies": 1,
+        "accepted_insights": 1,
+        "reviewed_insights": 1
+      },
+      "collection_status": {
+        "status": "completed",
+        "summary": {
+          "success": 2,
+          "partial": 0,
+          "failed": 0
+        },
+        "sources": 2,
+        "entries": [
+          {
+            "scope": "macro",
+            "symbol": null,
+            "provider": "FRED",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "900001",
+            "provider": "OpenDART",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          }
+        ]
+      },
+      "confidence": {
+        "distribution": {
+          "portfolio": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          },
+          "macro": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          },
+          "synthesis": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          },
+          "macro_links": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          }
+        },
+        "audit_reasons": {
+          "issuer": [
+            "공식 자료 또는 그 기반 계산을 인용 (공식 원자료(primary))"
+          ],
+          "macro_link": [
+            "조건부 시나리오라 확정 사실보다 낮게 평가 (공식 원자료(primary), 지표 시계열(primary 미표시))"
+          ],
+          "macro": [
+            "공식 자료 또는 그 기반 계산을 인용 (지표 시계열(primary 미표시))"
+          ]
+        }
+      },
+      "source_natures": {
+        "공식 재무 API 수치 · primary · 공급처 OpenDART": 1,
+        "공식 지표 시계열 · primary 미표시 · 공급처 FRED": 1
+      },
+      "company": {
+        "symbol": "900001",
+        "asset_type": "company",
+        "status": "ok",
+        "macro_status": "ok",
+        "topics": [
+          "growth"
+        ],
+        "insight_evidence": [
+          [
+            "OpenDART|financial|합성 DART 재무수치 2025-09-30 quarter"
+          ]
+        ],
+        "link_evidence": [
+          [
+            "OpenDART|financial|합성 DART 재무수치 2025-09-30 quarter",
+            "FRED|indicator|미국 10년물 국채금리"
+          ]
+        ],
+        "cited_source_natures": [
+          [
+            "공식 재무 API 수치 · primary · 공급처 OpenDART"
+          ],
+          [
+            "공식 재무 API 수치 · primary · 공급처 OpenDART",
+            "공식 지표 시계열 · primary 미표시 · 공급처 FRED"
+          ]
+        ],
+        "coverage": {
+          "growth": "검토 통과",
+          "profitability": "자료 부족",
+          "cashflow": "자료 부족",
+          "balance_sheet": "자료 부족",
+          "business": "미충족",
+          "capital_allocation": "미충족",
+          "catalyst": "미충족",
+          "risk": "미충족",
+          "valuation": "미충족"
+        },
+        "audit_accepted": {
+          "issuer": [
+            true
+          ],
+          "macro_link": [
+            true
+          ],
+          "macro": [
+            true
+          ]
+        },
+        "collection_status": [
+          {
+            "scope": "portfolio",
+            "provider": "OpenDART",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          }
+        ],
+        "cross_review_diagnostic": {
+          "status": "ok",
+          "comparison_count": 1,
+          "checked_links": 1,
+          "rejected_reason_codes": [],
+          "empty_reasons": []
+        },
+        "synthesis_selection_audit": [
+          {
+            "side": "portfolio",
+            "selected": true,
+            "exclusion_reason": null
+          },
+          {
+            "side": "macro",
+            "selected": true,
+            "exclusion_reason": null
+          }
+        ]
+      },
+      "cross_review_labels": [
+        [
+          "종목 · 성장과 수요",
+          "거시 · 미국 10년물 국채금리",
+          "조건부 연결"
+        ]
+      ],
+      "structural_errors": [],
+      "reviewed_items": 3,
+      "accepted_items": 3,
+      "rejected_items": 0,
+      "observations": {
+        "numeric_or_subject_flags": 0,
+        "matched_quotes": 4,
+        "checked_quotes": 4,
+        "period_or_direction_flags": 0,
+        "causal_flags": 0,
+        "paragraphs": 3,
+        "duplicate_paragraphs": 0,
+        "longest_paragraph_characters": 67,
+        "established_business_topics": {
+          "900001": []
+        }
+      },
+      "headings": [
+        "# EQUITY LENS · 공시 기반 심층 리서치",
+        "## 포트폴리오 점검",
+        "## 전회 대비 새 공시",
+        "## 독립 거시 분석",
+        "### 코드로 정리한 지표 관측",
+        "### 근거 검토를 통과한 거시 해석",
+        "### 미국 10년물 국채금리",
+        "## 900001 · 합성 한국 기업",
+        "### 결론",
+        "### 공식 재무수치",
+        "### 코드로 계산한 지표",
+        "### 검토를 통과한 투자 논점",
+        "#### 성장과 수요",
+        "### 기업·거시 연결",
+        "### 재확인 조건",
+        "### 누락 점검",
+        "## 모델 사용량·비용",
+        "## 수집·분석 한계",
+        "## 전체 근거 목록",
+        "### <evidence> · 합성 DART 재무수치 2025-09-30 quarter",
+        "### <evidence> · 미국 10년물 국채금리"
+      ]
+    },
+    "etf_synthetic": {
+      "complete": true,
+      "stage_status": {
+        "portfolio": "ok",
+        "macro": "ok",
+        "synthesis": "ok"
+      },
+      "quality": {
+        "companies": 1,
+        "verified_companies": 1,
+        "linked_companies": 1,
+        "accepted_insights": 1,
+        "reviewed_insights": 1
+      },
+      "collection_status": {
+        "status": "completed",
+        "summary": {
+          "success": 2,
+          "partial": 0,
+          "failed": 0
+        },
+        "sources": 2,
+        "entries": [
+          {
+            "scope": "macro",
+            "symbol": null,
+            "provider": "FRED",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          },
+          {
+            "scope": "portfolio",
+            "symbol": "SYNETF",
+            "provider": "합성 운용사",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          }
+        ]
+      },
+      "confidence": {
+        "distribution": {
+          "portfolio": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          },
+          "macro": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          },
+          "synthesis": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          },
+          "macro_links": {
+            "low": 0,
+            "medium": 1,
+            "high": 0
+          }
+        },
+        "audit_reasons": {
+          "issuer": [
+            "공식 자료 또는 그 기반 계산을 인용 (공식 원자료(primary))"
+          ],
+          "macro_link": [
+            "조건부 시나리오라 확정 사실보다 낮게 평가 (공식 원자료(primary), 지표 시계열(primary 미표시))"
+          ],
+          "macro": [
+            "공식 자료 또는 그 기반 계산을 인용 (지표 시계열(primary 미표시))"
+          ]
+        }
+      },
+      "source_natures": {
+        "공식 상품 문서 · primary · 공급처 합성 운용사": 1,
+        "공식 지표 시계열 · primary 미표시 · 공급처 FRED": 1
+      },
+      "company": {
+        "symbol": "SYNETF",
+        "asset_type": "fund",
+        "status": "ok",
+        "macro_status": "ok",
+        "topics": [
+          "fund_structure"
+        ],
+        "insight_evidence": [
+          [
+            "합성 운용사|fund_document|합성 ETF 상품설명서"
+          ]
+        ],
+        "link_evidence": [
+          [
+            "합성 운용사|fund_document|합성 ETF 상품설명서",
+            "FRED|indicator|미국 10년물 국채금리"
+          ]
+        ],
+        "cited_source_natures": [
+          [
+            "공식 상품 문서 · primary · 공급처 합성 운용사"
+          ],
+          [
+            "공식 상품 문서 · primary · 공급처 합성 운용사",
+            "공식 지표 시계열 · primary 미표시 · 공급처 FRED"
+          ]
+        ],
+        "coverage": {
+          "fund_structure": "검토 통과",
+          "risk": "미충족",
+          "catalyst": "미충족",
+          "valuation": "미충족"
+        },
+        "audit_accepted": {
+          "issuer": [
+            true
+          ],
+          "macro_link": [
+            true
+          ],
+          "macro": [
+            true
+          ]
+        },
+        "collection_status": [
+          {
+            "scope": "portfolio",
+            "provider": "합성 운용사",
+            "status": "success",
+            "reason": "자료 확보",
+            "sources": 1
+          }
+        ],
+        "cross_review_diagnostic": {
+          "status": "ok",
+          "comparison_count": 1,
+          "checked_links": 1,
+          "rejected_reason_codes": [],
+          "empty_reasons": []
+        },
+        "synthesis_selection_audit": [
+          {
+            "side": "portfolio",
+            "selected": true,
+            "exclusion_reason": null
+          },
+          {
+            "side": "macro",
+            "selected": true,
+            "exclusion_reason": null
+          }
+        ]
+      },
+      "cross_review_labels": [
+        [
+          "종목 · 상품 구조",
+          "거시 · 미국 10년물 국채금리",
+          "조건부 연결"
+        ]
+      ],
+      "structural_errors": [],
+      "reviewed_items": 3,
+      "accepted_items": 3,
+      "rejected_items": 0,
+      "observations": {
+        "numeric_or_subject_flags": 0,
+        "matched_quotes": 4,
+        "checked_quotes": 4,
+        "period_or_direction_flags": 0,
+        "causal_flags": 0,
+        "paragraphs": 3,
+        "duplicate_paragraphs": 0,
+        "longest_paragraph_characters": 67,
+        "established_business_topics": {
+          "SYNETF": [
+            "fund_structure"
+          ]
+        }
+      },
+      "headings": [
+        "# EQUITY LENS · 공시 기반 심층 리서치",
+        "## 포트폴리오 점검",
+        "## 전회 대비 새 공시",
+        "## 독립 거시 분석",
+        "### 코드로 정리한 지표 관측",
+        "### 근거 검토를 통과한 거시 해석",
+        "### 미국 10년물 국채금리",
+        "## SYNETF · 합성 ETF",
+        "### 결론",
+        "### 상품 자료",
+        "### 검토를 통과한 투자 논점",
+        "#### 상품 구조",
+        "### 기업·거시 연결",
+        "### 재확인 조건",
+        "### 누락 점검",
+        "## 모델 사용량·비용",
+        "## 수집·분석 한계",
+        "## 전체 근거 목록",
+        "### <evidence> · 합성 ETF 상품설명서",
+        "### <evidence> · 미국 10년물 국채금리"
+      ]
+    }
+  }
+}

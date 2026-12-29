@@ -547,3 +547,121 @@ test("cross-review fixes: session keep, revision conflict, guards, logout", () =
   assert.match(boundary, /compact/);
   assert.match(boundary, /초대 코드도 유지됩니다/);
 });
+
+// Report rendering structure: there is no DOM renderer in this repo,
+// so the rendered report's load-bearing pieces are pinned in source —
+// observation vs conditional narrative, fund exclusion from the
+// company financial table, period-basis labels, evidence buttons,
+// partial-reason alerts and the disclaimer.  A refactor that drops
+// one of these from the render path fails here instead of silently
+// shipping a report without its 근거 or 부분 완료 사유.
+test("report rendering keeps observation, evidence and partial reasons", () => {
+  const evidence = fs.readFileSync(
+    new URL("../src/components/report-evidence.tsx", import.meta.url), "utf8");
+  const console_ = fs.readFileSync(
+    new URL("../src/components/research-console.tsx", import.meta.url), "utf8");
+  const reports = fs.readFileSync(
+    new URL("../src/hosted/reports.tsx", import.meta.url), "utf8");
+  // FindingText separates the observation (collapsed) from the
+  // interpretation / conditional path and keeps 조건부 영향 visible.
+  for (const marker of ["\\n해석: ", "\\n조건부 해석: ", "\\n전달 경로: ",
+                        "근거가 된 관측 보기", "조건부 영향"]) {
+    assert.ok(evidence.includes(marker), marker);
+  }
+  // FinancialEvidence: funds never get a company financial table, and
+  // period bases are labelled distinctly (quarter vs cumulative...).
+  assert.match(evidence, /asset_type!=="fund"/);
+  for (const label of ["단일분기", "누적", "연간", "기말 시점",
+                       "반기 누적", "9개월 누적", "공식 재무수치",
+                       "계산 지표와 입력 근거", "FCF 참고치"]) {
+    assert.ok(evidence.includes(label), label);
+  }
+  assert.match(evidence, /onSource\(row\.evidence_id\)/);
+  // Local console: findings render counterpoint/revisit/evidence, the
+  // partial reasons and limitations stay visible, export keeps them.
+  for (const marker of ["반대 설명", "재검토 조건", "근거 {f.evidence_ids.length}개 보기",
+                        "부분 완료 사유", "분석 한계 및 수집 경고",
+                        "조건부 시나리오", "근거 기반 신뢰도"]) {
+    assert.ok(console_.includes(marker), marker);
+  }
+  assert.match(console_, /<FinancialEvidence raw=\{r\.research_v2\?\.companies\}/);
+  assert.match(console_, /<FindingText claim=\{f\.claim\}\/>/);
+  // Hosted report: partial reasons alert, per-finding evidence ids,
+  // limitations, source list and the disclaimer are all rendered.
+  for (const marker of ["부분 완료 사유", "확인 사항", "근거 {finding.evidence_ids",
+                        "근거 자료", "확인하지 못한 항목", "DISCLAIMER"]) {
+    assert.ok(reports.includes(marker), marker);
+  }
+  assert.match(reports, /투자 자문이나 특정 종목의 매수·매도 추천이 아닙니다/);
+  assert.match(reports, /partial\(부분 완료\)로 표시됩니다/);
+});
+
+// New backend diagnostics fields in the hosted path: the validator
+// behaviour is tested directly below (real function, real shapes);
+// the render wiring can only be string-pinned here because there is
+// no DOM renderer in this repo -- those pins prove the helper calls
+// exist in source, not that the rendered output is correct.  The
+// line-building behaviour itself is covered in tests/contracts.mjs.
+test("hosted collection/cross-review diagnostics validate and render", () => {
+  const collection = {status: "partial", sources: 2,
+    summary: {success: 1, partial: 0, failed: 1},
+    entries: [
+      {scope: "portfolio", symbol: "TEST", provider: "SEC",
+       status: "success", reason: "자료 확보", warning: null, sources: 2},
+      {scope: "macro", symbol: null, provider: "FRED",
+       status: "failed", reason: "수집 실패: timeout", sources: 0}]};
+  const base = {id: "r", created_at: 1,
+    basic: {as_of: "2025-02-01", valuation_source: "fixture", total_krw: null,
+      position_count: 1, top_weight_pct: 100, top_three_weight_pct: 100,
+      concentration_hhi: 1, synthetic: true,
+      scenario: {currency: "KRW", reason: "fixture", coverage_pct: null,
+        horizons: [{months: 12, return_basis: "cumulative",
+          rolling: {status: "unavailable"}, monte_carlo: {status: "unavailable"}}],
+        price_sources: [], fx_source: null}},
+    snapshot: {positions: [{symbol: "TEST", market: "NASDAQ",
+      currency: "USD", value_krw: null, weight_pct: 100,
+      price_source: "fixture"}]},
+    summary: null};
+  const deep = report => ({...base, deep: {status: "partial", report}});
+  // Valid new fields (top-level and research_v2) are accepted.
+  assert.equal(validSavedReport(deep({
+    collection_status: collection,
+    research_v2: {collection_status: collection, companies: [
+      {symbol: "TEST", collection_status: collection.entries,
+       cross_review_diagnostic: {status: "empty", comparison_count: 0,
+         checked_links: 1, empty_reasons: ["대조 대상 없음"],
+         rejected: [{link_index: 0, reason_code: "no_macro_links"}]},
+       synthesis_selection_audit: [
+         {side: "macro", selected: false, exclusion_reason: "예산 초과"}]}]},
+  })), true);
+  // Older reports without the fields still validate.
+  assert.equal(validSavedReport(deep({})), true);
+  // Drifted shapes are rejected instead of crashing the panel or
+  // silently dropping the diagnostic.
+  assert.equal(validSavedReport(deep({
+    collection_status: {...collection, status: "done"}})), false);
+  assert.equal(validSavedReport(deep({
+    collection_status: {...collection, entries: [{provider: "SEC"}]}})),
+    false);
+  assert.equal(validSavedReport(deep({research_v2: {companies: [
+    {symbol: "TEST", cross_review_diagnostic: {status: "matched"}}]}})),
+    false);
+  assert.equal(validSavedReport(deep({research_v2: {companies: [
+    {symbol: "TEST", cross_review_diagnostic:
+      {status: "empty", empty_reasons: "없음"}}]}})), false);
+  // Render wiring pins (see limitation note above).
+  const reports = fs.readFileSync(
+    new URL("../src/hosted/reports.tsx", import.meta.url), "utf8");
+  const console_ = fs.readFileSync(
+    new URL("../src/components/research-console.tsx", import.meta.url), "utf8");
+  for (const marker of ["collectionDiagnosticLines(data)",
+                        "crossReviewDiagnosticLines(data)",
+                        "sourceNatureLabel"]) {
+    assert.ok(reports.includes(marker), marker);
+  }
+  for (const marker of ["collectionDiagnosticLines(report)",
+                        "crossReviewDiagnosticLines(report)",
+                        "sourceNatureLabel(s)", "confidence_reason"]) {
+    assert.ok(console_.includes(marker), marker);
+  }
+});

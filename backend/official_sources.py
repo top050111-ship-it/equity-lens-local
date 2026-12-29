@@ -23,6 +23,7 @@ from common import evidence, now, write_private, decimal
 from common import request as _transport_request
 from remaining_fixes import FUND_EQUITY_EXPOSURE, OVERSEAS_FINANCING_EXPOSURE
 from financials import (
+    SEC_REGISTRATION_FORMS,
     sec_records,
     dart_records,
     deduplicate_records,
@@ -160,15 +161,67 @@ class OfficialError(RuntimeError):
         self.provider, self.code = provider, str(code)
 
 
+def _transient_failure(exc):
+    """True only for connection/temporary failures worth a stale fallback.
+
+    Permanent answers (400/401/403/404/410 and other 4xx, redirects,
+    oversized or undecodable bodies, blocked URLs) must surface as
+    themselves: masking a 404 with a week-old cache would present a
+    document the provider says does not exist as if it still did.
+    A 403 carrying Retry-After is the provider asking for a rest
+    (SEC/DART throttling), not a permanent refusal, so it counts as
+    temporary like 408/425/429 and the retryable 5xx set.
+    """
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and status:
+        if status in (408, 425, 429, 500, 502, 503, 504):
+            return True
+        return status == 403 and getattr(exc, "retry_after", None) is not None
+    if getattr(exc, "category", None) in (
+            "timeout", "connection", "circuit_open", "deadline"):
+        return True
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+def _cache_identity(url, public_params):
+    """Credential-free identifier for warnings: host, path, public params.
+
+    Naming the exact document (CIK/accession path, DART corp_code /
+    rcept_no params) keeps per-issuer fallback warnings distinct
+    under warning deduplication instead of collapsing every issuer's
+    stale fallback into one identical line. Query strings and
+    credential params are never included.
+    """
+    parts = urlsplit(str(url))
+    identity = (parts.hostname or "") + (parts.path or "")
+    params = "&".join(f"{k}={v}" for k, v in sorted(public_params.items()))
+    if params:
+        identity += "?" + params
+    return identity[:200]
+
+
 class PublicCache:
+    # Expired entries may stand in for a failed live request only
+    # within this age, only for connection/temporary failures, and
+    # only with an explicit warning (see get).
+    MAX_STALE_FALLBACK_SECONDS = 7 * 86400
+
     def __init__(self, root=None):
         self.root = Path(
             root
             or os.getenv("EQUITY_PUBLIC_CACHE")
             or Path(__file__).resolve().parent / "data" / "public_cache"
         )
+        # Explicit stale-fallback warnings awaiting the caller;
+        # collect_official drains these into the dossier warnings.
+        self.fallback_warnings = []
 
-    def get(self, url, *, provider, headers=None, params=None, raw=False, ttl=3600):
+    def drain_fallback_warnings(self):
+        warnings, self.fallback_warnings = self.fallback_warnings, []
+        return warnings
+
+    def get(self, url, *, provider, headers=None, params=None, raw=False, ttl=3600,
+            warnings=None):
         # Cache identity excludes credentials; credentials never reach stored sources/logs.
         public_params = {
             k: v for k, v in (params or {}).items() if k not in ("crtfc_key", "api_key")
@@ -178,11 +231,15 @@ class PublicCache:
         ).hexdigest()
         path = self.root / (key + ".json")
         with _LOCKS[key]:
+            expired = None  # (age_seconds, value) fallback candidate
             try:
                 record = json.loads(path.read_text())
                 age = time.time() - record["at"]
+                value = base64.b64decode(record["value"]) if raw else record["value"]
                 if 0 <= age < ttl:
-                    return base64.b64decode(record["value"]) if raw else record["value"]
+                    return value
+                if 0 <= age <= self.MAX_STALE_FALLBACK_SECONDS:
+                    expired = (age, value)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             with _LOCKS[provider]:
@@ -195,6 +252,21 @@ class PublicCache:
                         full, headers=headers, raw=raw, timeout=45, attempts=3, max_bytes=40_000_000
                     )
                 except Exception as exc:
+                    if expired is not None and _transient_failure(exc):
+                        # Explicit stale fallback: bounded age, named
+                        # in warnings with the document identity,
+                        # never presented as a live fetch, and never
+                        # for a permanent provider answer (403/404).
+                        age, value = expired
+                        note = (f"{provider} {_cache_identity(url, public_params)}: "
+                                "라이브 조회 실패(연결·일시 오류)로 만료 캐시 사용 "
+                                f"(약 {age / 3600:.1f}시간 전 수집, TTL {ttl}초 만료; "
+                                f"최대 {self.MAX_STALE_FALLBACK_SECONDS // 86400}일 이내만 허용). "
+                                "최신 공시를 반영하지 못했을 수 있습니다.")
+                        self.fallback_warnings.append(note)
+                        if warnings is not None:
+                            warnings.append(note)
+                        return value
                     # Keep the exception type: a bare "HTTP_0" hid whether
                     # the 2026-12-11 SEC/DART failures were a timeout, a
                     # refused connection, or a TLS/DNS error. HTTPError
@@ -218,7 +290,8 @@ class PublicCache:
                         else "INVALID_RESPONSE"
                     ),
                 )
-            # Expired cache is never silently substituted for a failed live request.
+            # A live DART error status is not masked by stale cache:
+            # only transport failures fall back (above), with a warning.
             if raw:
                 payload = value
                 if isinstance(payload, memoryview):
@@ -488,6 +561,9 @@ class SEC:
                         "8-K",
                         "8-K/A",
                         "6-K",
+                        # Registration statements: a newly listed
+                        # issuer may have no periodic report yet.
+                        *SEC_REGISTRATION_FORMS,
                     ):
                         continue
                     if (
@@ -514,6 +590,17 @@ class SEC:
                 (r for r in rows if r["form"].startswith(("10-Q", "10-K", "20-F", "40-F"))), None
             )
             annual = next((r for r in rows if r["form"].startswith(("10-K", "20-F", "40-F"))), None)
+            registration = next(
+                (r for r in rows if r["form"] in SEC_REGISTRATION_FORMS), None)
+            if periodic is None and registration is not None:
+                # No periodic report yet: the registration statement
+                # is the primary document, named as pre-listing.
+                periodic = registration
+                out["warnings"].append(
+                    symbol + ": 상장 후 정기보고서(10-K/10-Q 등)가 아직 없어 "
+                    + registration["form"]
+                    + " 등록신고서를 주 공시로 사용합니다. 상장 전 재무·공모 조건 기준이며 "
+                    "후속 정기보고서에서 수정될 수 있습니다.")
             events = [r for r in rows if r["form"].startswith(("8-K", "6-K"))][:2]
             selected = []
             for row in [periodic, annual, *events]:
@@ -932,11 +1019,15 @@ def collect_official(snapshot, config):
                 out['warnings'].append(symbol+': 상품 페이지 대신 SEC 투자설명서 사용; 문서 기준일 '+fallback['document_date']+'; 최신 편입비중을 보장하지 않음')
             except Exception as exc:
                 out['warnings'].append(symbol+' 대체 상품문서: '+safe_error(exc))
+        drain = getattr(cache, "drain_fallback_warnings", None)
+        drained = drain() if callable(drain) else None
+        if isinstance(drained, list):
+            out["warnings"] += drained
         rows, notes = deduplicate_records(out["records"])
         out["warnings"] += notes
         rows = recent_records(rows)
         out["sources"] += financial_evidence(rows, symbol, out.get("cik"))
-        metrics, calcs = compute_metrics(rows, symbol)
+        metrics, calcs = compute_metrics(rows, symbol, out["warnings"])
         out["sources"] += calcs
         out["sources"] += financial_summaries(rows, symbol)
         if not rows and asset_type == "company":

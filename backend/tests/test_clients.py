@@ -214,14 +214,19 @@ class ClientTests(unittest.TestCase):
         self.assertTrue(any("MISMATCH" in note for note in result["warnings"]))
 
     # 캐시·재무자료 연결·입력 예산
-    def test_expired_cache_not_used_on_failure(self):
+    def test_expired_cache_fallback_is_explicit_and_bounded(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = PublicCache(directory)
             with patch("official_sources.request", return_value={"status": "000"}):
                 cache.get("https://example.com", provider="DART")
+            warnings = []
             with patch("official_sources.request", side_effect=TimeoutError):
-                with self.assertRaises(OfficialError):
-                    cache.get("https://example.com", provider="DART", ttl=0)
+                value = cache.get("https://example.com", provider="DART", ttl=0,
+                                  warnings=warnings)
+            self.assertEqual(value, {"status": "000"})
+            self.assertTrue(any("만료 캐시" in w for w in warnings), warnings)
+            self.assertTrue(any("만료 캐시" in w
+                                for w in cache.drain_fallback_warnings()))
 
     def test_collector_completes_financial_lineage(self):
         official_result = {
