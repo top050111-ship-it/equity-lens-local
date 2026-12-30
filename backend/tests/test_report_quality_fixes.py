@@ -86,7 +86,9 @@ class CollectionStatusTests(unittest.TestCase):
         missing = 'TEST 2026-01-01 annual: 영업현금흐름/순이익(현금전환비율) 미계산 — 같은 기간·기준의 짝 입력 당기순이익이(가) 없습니다.'
         self.assertIsNone(classify_collection_warning(undefined, assume_collection=True))
         self.assertIsNone(classify_collection_warning(undefined.replace('아닙니다.', '아니어서 비율의 부호·크기를 품질로 해석할 수 없습니다.'), assume_collection=True))
-        self.assertIsNotNone(classify_collection_warning(missing, assume_collection=True))
+        # Paired-input absence is a disclosed blank, not a collection
+        # gap (diagnostic classification redesign): informational.
+        self.assertIsNone(classify_collection_warning(missing, assume_collection=True))
 
     def test_bundle_status_is_per_symbol_and_provider(self):
         portfolio = {'sources': [source('E1', symbols=['TEST'])],

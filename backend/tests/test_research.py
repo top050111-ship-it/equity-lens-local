@@ -201,10 +201,17 @@ class SourceTests(unittest.TestCase):
             with self.assertRaises(OfficialError):PublicCache(d).get('https://example.com',provider='DART')
             self.assertFalse(list(Path(d).glob('*')))
     def test_fund_does_not_call_company_api(self):
+        # A fund never goes through the company financials API; its
+        # product document comes from the SEC EDGAR fund channel
+        # (here skipped before any fetch for lack of a declared SEC
+        # identity, disclosed as an informational note).
         p={'symbol':'SOXL','market':'AMEX','currency':'USD'}
-        with patch('official_sources.SEC') as api:
+        with patch.dict(os.environ,{'SEC_USER_AGENT':''}),patch('official_sources.SEC') as api,patch('official_sources.PublicCache') as cache:
+            cache.return_value.drain_fallback_warnings.return_value=[]
             out=collect_official({'positions':[p]}, {})
-            api.assert_not_called();self.assertEqual(out['dossiers']['SOXL']['asset_type'],'fund')
+            api.assert_not_called();cache.return_value.get.assert_not_called()
+            self.assertEqual(out['dossiers']['SOXL']['asset_type'],'fund')
+            self.assertIn('SEC_USER_AGENT 미설정',str(out['warnings']))
     def test_conflicting_ids_rejected(self):
         s=evidence('T','title','https://example.com','test content');b=deepcopy(s);b['content']='changed'
         with self.assertRaises(ValueError):checked_sources([s,b])

@@ -142,7 +142,10 @@ const researchCompanySchema = z.object({
     z.array(synthesisSelectionAuditEntrySchema).max(100).optional(),
   quality_audit: z.array(qualityAuditEntrySchema).max(100).optional(),
   macro_audit: z.array(qualityAuditEntrySchema).max(100).optional(),
+  status: z.enum(["ok", "failed"]).optional(),
   macro_links: z.array(findingSchema).max(50).optional(),
+  macro_status: z.enum(["ok", "failed"]).optional(),
+  macro_failure_code: short.optional(),
 }).passthrough();
 export type ResearchCompany = z.infer<typeof researchCompanySchema>;
 export const researchV2Schema = z.object({
@@ -449,7 +452,13 @@ export const reportSchema=z.object({
  const valid=new Set(r.sources.map(s=>s.id));
  if(valid.size!==r.sources.length) ctx.addIssue({code:"custom",message:"출처 ID가 중복됩니다."});
  for(const stage of [r.portfolio,r.macro,r.synthesis]) for(const f of [...stage.report.findings,...stage.report.conflicts]) if(!f.evidence_ids.length || f.evidence_ids.some(id=>!valid.has(id))) ctx.addIssue({code:"custom",message:"주장에 연결된 출처를 찾을 수 없습니다."});
- if(r.complete && [r.portfolio,r.macro,r.synthesis].some(s=>s.status!=="ok" || !s.report.findings.length)) ctx.addIssue({code:"custom",message:"완료 상태가 일치하지 않습니다."});
+ // Same gate as the backend: macro_status "ok" requires verified
+ // links, attempted-empty requires none, and every company stage
+ // must itself be ok.
+ const linksFinished=(r.research_v2?.companies?.length ?? 0)>0 && r.research_v2!.companies!.every(c=>(c.macro_status==="ok" && (c.macro_links?.length ?? 0)>0) || (c.macro_failure_code==="EMPTY_SYNTHESIS" && !(c.macro_links?.length)));
+ const companiesOk=(r.research_v2?.companies ?? []).every(c=>c.status==="ok");
+ if((r.research_v2?.companies ?? []).some(c=>c.macro_status==="ok" && !(c.macro_links?.length))) ctx.addIssue({code:"custom",message:"완료 상태가 일치하지 않습니다."});
+ if(r.complete && (!companiesOk || [r.portfolio,r.macro].some(s=>s.status!=="ok" || !s.report.findings.length) || (!linksFinished && (r.synthesis.status!=="ok" || !r.synthesis.report.findings.length)))) ctx.addIssue({code:"custom",message:"완료 상태가 일치하지 않습니다."});
 });
 export const packetSchema=z.object({snapshot:snapshotSchema.optional(),report:reportSchema.optional()}).refine(d=>d.snapshot||d.report,"포트폴리오 또는 보고서가 필요합니다.");
 
@@ -681,13 +690,24 @@ export function crossReviewDiagnosticLines(
  *  silently. */
 export function sourceNatureLabel(source: {
   kind: string; primary?: boolean; content_scope?: string; source_kind?: string;
+  provider?: string;
 }): string {
   const scope = source.content_scope ?? "";
-  const primary = source.primary === true ? "primary"
+  // A user-supplied URL excerpt is never official primary material,
+  // even when its kind is filing_excerpt and primary is true; this
+  // mirrors backend research_render.source_nature, including its
+  // branch order (index/title-only scopes win over the user label).
+  const userSupplied = (source.provider ?? "").includes("사용자 지정");
+  const primary = userSupplied ? "primary 미확인(사용자 지정 URL)"
+    : source.primary === true ? "primary"
     : source.primary === false ? "non-primary" : "primary 미표시";
   let label: string;
   if (source.kind === "filing_index" || scope.includes("접수 사실만")) {
     label = "공식 공시 접수 목록(제목·접수 사실만, 본문 아님)";
+  } else if (source.kind === "news" || scope.includes("제목·요약")) {
+    label = "보도·RSS 제목 요약(원문 미확인)";
+  } else if (userSupplied) {
+    label = "사용자 지정 URL 발췌(공식 여부 미확인)";
   } else if (source.kind === "filing_excerpt") {
     label = "공식 공시·회사 발표 본문 발췌";
   } else if (source.kind === "fund_document") {
@@ -702,8 +722,6 @@ export function sourceNatureLabel(source: {
     label = "코드 계산(공식 발표 지표 아님)";
   } else if (source.kind === "indicator") {
     label = "공식 지표 시계열";
-  } else if (source.kind === "news" || scope.includes("제목·요약")) {
-    label = "보도·RSS 제목 요약(원문 미확인)";
   } else if (source.kind === "quote") {
     label = "시세 관측";
   } else {
@@ -745,8 +763,22 @@ export function mainReportComplete(report: ResearchReport): boolean {
           "status" in section && section.status !== "completed")) return false;
   }
   if (report.missing_items_detail?.some(item => item.section !== "coverage" && !!item.reason)) return false;
-  return sectionDiagnostics(report).every(row => row.status === "completed") &&
-    researchRoles.every(key => report[key].status === "ok" && report[key].report.findings.length > 0);
+  // A synthesis aggregate with no findings is complete only when
+  // every company's link stage finished: verified links, or
+  // attempted-empty (EMPTY_SYNTHESIS, model+review ran, no link).
+  const companies = report.research_v2?.companies ?? [];
+  const linksFinished = companies.length > 0 && companies.every(company =>
+    (company.macro_status === "ok" && (company.macro_links?.length ?? 0) > 0) ||
+    (company.macro_failure_code === "EMPTY_SYNTHESIS" &&
+     !(company.macro_links?.length)));
+  const companiesOk = companies.every(company => company.status === "ok");
+  return companiesOk &&
+    sectionDiagnostics(report).every(row => row.status === "completed") &&
+    (["portfolio", "macro"] as const).every(key =>
+      report[key].status === "ok" && report[key].report.findings.length > 0) &&
+    (linksFinished ||
+     (report.synthesis.status === "ok" &&
+      report.synthesis.report.findings.length > 0));
 }
 
 export function reportHeadline(report: ResearchReport): string {

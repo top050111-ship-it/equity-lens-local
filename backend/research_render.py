@@ -207,6 +207,9 @@ def conclusion_text(c, sources_by_id=None, macro=None, collection=None):
     if links:
         parts.append(f'기업·거시 조건부 연결 {len(links)}개가 함께 검토됐으나, '
                      '전달 조건이 성립할 때의 가능성일 뿐 실현된 영향이 아닙니다.')
+    elif c.get('macro_failure_code') == 'EMPTY_SYNTHESIS':
+        parts.append('기업·거시 연결을 시도했으나 연결 근거가 확인되지 않아 '
+                     '거시 영향은 이 결론에 반영되지 않았습니다.')
     elif c.get('macro_status') not in (None, 'ok'):
         parts.append('기업·거시 연결이 검토를 통과하지 못해 거시 영향은 '
                      '이 결론에 반영되지 않았습니다.')
@@ -292,7 +295,9 @@ def partial_summary_lines(result):
     preliminary (intermediate) save are present; coverage-topic gaps are
     named separately as a checklist, not silently dropped.
     """
-    reasons = [str(reason) for reason in result.get('partial_reasons', []) if reason]
+    from diagnostics import resolved_gap_reason
+    reasons = [str(reason) for reason in result.get('partial_reasons', [])
+               if reason and not resolved_gap_reason(str(reason), result)]
     # Collection gaps are partial reasons even before the runtime
     # folds them into partial_reasons.  Older reports may carry no
     # structured status at all, so derive it from the saved warnings
@@ -727,7 +732,7 @@ def render_deep_report(result,snapshot):
         if fx and any(p.get('currency') == 'USD' for p in snapshot.get('positions', [])):
             valuation.append('USD/KRW 적용 환율: ' + amount(fx.get('midRate')) +
                              ' · 관측/기준: ' + esc(fx.get('validFrom') or '미확인') +
-                             ' · 출처: ' + esc(fx.get('source') or '미확인') + ({'failed': ' · 갱신 실패(참고 환율)', 'quote': ' · 공개 관측'}.get(snapshot.get('fx_refresh_status'), ' · 갱신 여부 미확인')))
+                             ' · 출처: ' + esc(fx.get('source') or '미확인') + ({'failed': ' · 갱신 실패(참고 환율)', 'quote': ' · 공개 관측', 'completed_close': ' · 완료 기준환율'}.get(snapshot.get('fx_refresh_status'), ' · 갱신 여부 미확인')))
     lines=['<!-- markdownlint-disable MD033 -->', '', '# EQUITY LENS · 공시 기반 심층 리서치','',
         '작성: '+esc(result['created_at'])+' / 저장 보유 수량 기준: '+esc(snapshot['as_of']),'',
         '**자동 생성 리서치 초안. 자료 관측·계산과 AI 검토 통과 해석을 구분합니다.**',
@@ -751,9 +756,13 @@ def render_deep_report(result,snapshot):
         topics = c.get('coverage') or []
         breadth = f"{sum(row.get('status') == '검토 통과' for row in topics)}/{len(topics)}" if topics else '미확인'
         status_label = {'ok': '논점 통과', 'partial': '부분 완료', 'failed': '실패'}
+        macro_label = ('연결 근거 없음(시도 완료)'
+                       if c.get('macro_failure_code') == 'EMPTY_SYNTHESIS'
+                       and not c.get('macro_links')
+                       else status_label.get(c['macro_status'], c['macro_status']))
         lines.append(f"| {esc(c['symbol'])} | {position['weight_pct']:.2f}% | {esc(price)} | "
                      f"{esc(status_label.get(c['status'], c['status']))} | {breadth} | "
-                     f"{esc(status_label.get(c['macro_status'], c['macro_status']))} |")
+                     f"{esc(macro_label)} |")
     changes=deep.get('changes',{})
     if deep.get('replay'):
         replay=deep['replay']

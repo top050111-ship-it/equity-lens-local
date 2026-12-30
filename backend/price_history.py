@@ -17,10 +17,13 @@ from pathlib import Path
 from urllib.parse import quote
 
 from common import NetworkError
-from market_sessions import (LONDON_FX, NEW_YORK, SEOUL, current_session, last_completed_session,
-                             session_close_epoch, truncate_incomplete)
+from market_sessions import (LONDON_FX, NEW_YORK, SEOUL, SESSION_CLOSE_GRACE_SECONDS,
+                             completed_close_is_current, current_session,
+                             last_completed_session, session_close_epoch,
+                             truncate_incomplete)
 from price_history_sources import (NASDAQ, NAVER_KR, NAVER_US, PROVIDER_TIMEZONES,
-                                   alternate_sources, fetch_alternate, read_import)
+                                   alternate_sources, fetch_alternate, naver_kr_url,
+                                   read_import)
 
 # --- Policy constants -----------------------------------------------------
 CHART_BASE = "https://query1.finance.yahoo.com/v8/finance/chart/"
@@ -602,6 +605,96 @@ def _recent(series, today, days=FALLBACK_CACHE_DAYS):
         return False
     age = (today - date.fromisoformat(series["dates"][-1])).days
     return 0 <= age <= days
+
+
+# How far behind the last completed session a cached close may lag
+# and still be used (as a disclosed partial reference) when every
+# live channel fails. Matches the live completed-close window in
+# price_history_sources.fetch_completed_close_quote.
+COMPLETED_CLOSE_MAX_LAG_DAYS = 7
+
+
+def cached_completed_close(symbol, yahoo_symbol=None, market=None, *,
+                           asset_type=None, cache_dir=None, now=None):
+    """Last completed daily close from the price-history cache, or None.
+
+    Cache-only: this never touches the network, so the quote-refresh
+    stage can fall back to a series the technical stage already
+    collected (often minutes earlier) instead of re-probing Yahoo,
+    Naver and Nasdaq live and failing the same way. Both cached
+    ranges are read (the technical stage writes the long range, other
+    paths the one-year range) and the candidate with the latest
+    session, then the latest collection time, wins. Identity and
+    currency get the same checks as a fresh series; a record fetched
+    before its last session closed cannot contain that session's
+    final bar and is rejected as inconsistent.
+
+    The result names its provider, session date, currency, cache age
+    and whether the close is *current* (the freshest obtainable, see
+    ``market_sessions.completed_close_is_current``). A close lagging
+    the last completed session by more than
+    ``COMPLETED_CLOSE_MAX_LAG_DAYS`` calendar days is not returned at
+    all: beyond that window it is not a valuation reference.
+    """
+    yahoo_sym = yahoo_symbol or symbol
+    if not isinstance(symbol, str) or not _SYMBOL_RE.fullmatch(symbol) \
+            or not _SYMBOL_RE.fullmatch(yahoo_sym or ""):
+        return None
+    directory = Path(cache_dir) if cache_dir is not None else default_cache_dir()
+    now_epoch = time.time() if now is None else float(now)
+    candidates = []
+    for chart_range in (DEFAULT_CHART_RANGE, TOTAL_RETURN_CHART_RANGE):
+        path = _cache_path(directory, yahoo_sym, chart_range)
+        # The session-lag window below is the real guard; the TTL here
+        # only bounds how old a record may be and still be considered.
+        record = _read_cache(path, yahoo_sym, chart_range, 31 * 86400,
+                             now_epoch, require_current=False, market=market)
+        if record is None:
+            continue
+        try:
+            _check_identity(record, symbol, yahoo_sym, market)
+        except ValueError:
+            continue
+        currency = record.get("currency") or record.get("inferred_currency")
+        if not currency:
+            continue
+        provider = record["provider"]
+        zone = expected_exchange_timezone(provider, yahoo_sym, market)
+        day = date.fromisoformat(record["dates"][-1])
+        bound = last_completed_session(zone, now_epoch)
+        if day > bound or (bound - day).days > COMPLETED_CLOSE_MAX_LAG_DAYS:
+            continue
+        fetched_at = float(record["fetched_at"])
+        if fetched_at < session_close_epoch(zone, day) - SESSION_CLOSE_GRACE_SECONDS:
+            continue  # collected before this session closed: not its final bar
+        candidates.append((day, fetched_at, provider, zone, currency, record))
+    if not candidates:
+        return None
+    day, fetched_at, provider, zone, currency, record = max(
+        candidates, key=lambda row: (row[0], row[1]))
+    from decimal import Decimal
+    price = format(Decimal(str(record["closes"][-1])).normalize(), "f")
+    display_provider = "Yahoo Finance" if provider == YAHOO_SOURCE else provider
+    if provider == YAHOO_SOURCE:
+        url = "https://finance.yahoo.com/quote/" + quote(yahoo_sym, safe="") + "/"
+    elif provider == NAVER_KR:
+        url = naver_kr_url(yahoo_sym)
+    elif provider == NAVER_US:
+        url = ("https://m.stock.naver.com/worldstock/stock/"
+               + quote(symbol, safe="") + "/total")
+    else:  # NASDAQ
+        url = ("https://www.nasdaq.com/market-activity/"
+               + ("etf/" if asset_type in ("fund", "etf") else "stocks/")
+               + quote(yahoo_sym, safe="") + "/historical")
+    at = datetime.fromtimestamp(
+        session_close_epoch(zone, day) - SESSION_CLOSE_GRACE_SECONDS,
+        timezone.utc)
+    return {"provider": display_provider, "url": url,
+            "observed_at": at.isoformat(), "session_date": day.isoformat(),
+            "price": price, "currency": currency,
+            "fresh": completed_close_is_current(day, zone, fetched_at, now_epoch),
+            "fetched_at": datetime.fromtimestamp(fetched_at, timezone.utc).isoformat(),
+            "cache_age_seconds": round(max(0.0, now_epoch - fetched_at), 1)}
 
 
 def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,

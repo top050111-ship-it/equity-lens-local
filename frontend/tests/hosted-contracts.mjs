@@ -656,7 +656,8 @@ test("hosted collection/cross-review diagnostics validate and render", () => {
     new URL("../src/components/research-console.tsx", import.meta.url), "utf8");
   for (const marker of ["collectionDiagnosticLines(data)",
                         "crossReviewDiagnosticLines(data)",
-                        "sourceNatureLabel"]) {
+                        "sourceNatureLabel",
+                        "provider: source.provider"]) {
     assert.ok(reports.includes(marker), marker);
   }
   for (const marker of ["collectionDiagnosticLines(report)",

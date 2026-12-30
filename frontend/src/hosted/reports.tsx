@@ -148,7 +148,8 @@ function Deep({value}: {value: NonNullable<SavedReport["deep"]>}) {
     {!!data.sources?.length && <details><summary>근거 자료</summary><ul className="sources">{data.sources.map(source =>
       <li key={source.id}><strong>{source.title}</strong> · {source.provider} · {source.id}
         {source.kind && <> · {sourceNatureLabel({kind: source.kind,
-          primary: source.primary, content_scope: source.content_scope})}</>}
+          primary: source.primary, content_scope: source.content_scope,
+          provider: source.provider})}</>}
         {source.observed_at && ` · ${source.observed_at.slice(0, 10)}`}
         {source.content && <small>{source.content.slice(0, 280)}</small>}
         {!data.synthetic && source.url?.startsWith("https://") &&

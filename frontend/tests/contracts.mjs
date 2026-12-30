@@ -162,6 +162,34 @@ try {
    technical_analysis: {RKLB: {status: "ok", data_points: 220}}});
  assert.equal(mainReportComplete(fullyComplete), true);
  assert.equal(reportHeadline(fullyComplete), "보고서 완료");
+ // Attempted-empty macro link (model+review finished, no link) is a
+ // completed stage; a usage-limited link stage is not.
+ const emptyLink = reportSchema.parse({...legacy, complete: true,
+   synthesis: {...stage, section_status: "completed"},
+   technical_analysis: {RKLB: {status: "ok", data_points: 220}},
+   research_v2: {companies: [{symbol: "RKLB", status: "ok", macro_status: "failed",
+     macro_failure_code: "EMPTY_SYNTHESIS", macro_links: []}]}});
+ assert.equal(mainReportComplete(emptyLink), true);
+ assert.equal(reportHeadline(emptyLink), "보고서 완료");
+ const limitedLink = reportSchema.parse({...legacy, complete: false,
+   synthesis: {...stage, section_status: "failed"},
+   technical_analysis: {RKLB: {status: "ok", data_points: 220}},
+   research_v2: {companies: [{symbol: "RKLB", status: "ok", macro_status: "failed",
+     macro_failure_code: "CODEX_USAGE_LIMIT", macro_links: []}]}});
+ assert.equal(mainReportComplete(limitedLink), false);
+ // macro_status "ok" with no verified links, and a failed company
+ // stage, are inconsistent with complete (backend gate parity).
+ assert.throws(()=>reportSchema.parse({...legacy, complete: true,
+   technical_analysis: {RKLB: {status: "ok", data_points: 220}},
+   research_v2: {companies: [{symbol: "RKLB", status: "ok",
+     macro_status: "ok", macro_links: []}]}}),
+   /완료 상태가 일치하지 않습니다/);
+ assert.throws(()=>reportSchema.parse({...legacy, complete: true,
+   technical_analysis: {RKLB: {status: "ok", data_points: 220}},
+   research_v2: {companies: [{symbol: "RKLB", status: "failed",
+     macro_status: "failed", macro_failure_code: "EMPTY_SYNTHESIS",
+     macro_links: []}]}}),
+   /완료 상태가 일치하지 않습니다/);
  // The import boundary preserves the structured missing-item category
  // despite the display schema's string transformation. Price-history
  // arrays (JSON POST shape) retain cache metadata and nullable symbols.
@@ -255,7 +283,7 @@ try {
    technical_analysis:{RKLB:{status:"ok",data_points:220}},
    collection_status:collection,
    research_v2:{collection_status:collection,quality:{companies:1},
-     companies:[{symbol:"TEST",asset_type:"company",
+     companies:[{symbol:"TEST",asset_type:"company",status:"ok",macro_status:"ok",
        collection_status:collection.entries.slice(0,2),
        cross_review_diagnostic:{status:"empty",comparison_count:0,checked_links:1,
          rejected:[{link_index:0,reason_code:"issuer_not_official",reason:"공식 primary 아님"}],
@@ -318,6 +346,18 @@ try {
    "보도·RSS 제목 요약(원문 미확인) · non-primary");
  assert.equal(sourceNatureLabel({kind:"mystery"}),
    "출처 성격 미확인 · primary 미표시");
+ // A user-supplied URL excerpt is never labelled official primary,
+ // even as a filing_excerpt with primary:true (backend wording).
+ assert.equal(sourceNatureLabel({kind:"filing_excerpt",primary:true,
+   provider:"사용자 지정 공식문서"}),
+   "사용자 지정 URL 발췌(공식 여부 미확인) · primary 미확인(사용자 지정 URL)");
+ assert.equal(sourceNatureLabel({kind:"filing_excerpt",primary:true,
+   provider:"SEC EDGAR"}),
+   "공식 공시·회사 발표 본문 발췌 · primary");
+ // Title/summary scope wins over the excerpt kind, as in the backend.
+ assert.equal(sourceNatureLabel({kind:"filing_excerpt",primary:true,
+   provider:"SEC EDGAR",content_scope:"제목·요약"}),
+   "보도·RSS 제목 요약(원문 미확인) · primary");
  // Source primary/content_scope survive parsing typed.
  const natured = reportSchema.parse({...report,sources:[
    {...sourceRow,kind:"news",primary:false,content_scope:"제목·요약"}]});

@@ -4,17 +4,23 @@
 from __future__ import annotations
 import copy
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, time as day_time, timedelta, timezone
 from typing import cast
+from zoneinfo import ZoneInfo
 from common import decimal, now, stamp, age_seconds
 from broker import yahoo_symbol
 from collectors import yahoo, naver_matches_position, portfolio_bundle, macro_bundle
-from price_history_sources import NAVER_KR, NAVER_US, fetch_completed_close_quote
+from market_sessions import NEW_YORK, SEOUL, completed_close_is_current
+from price_history_sources import (ECB_ZONE, NAVER_KR, NAVER_US,
+                                   fetch_completed_close_quote,
+                                   fetch_ecb_usd_krw)
 from agents import run_agents, failure, progress_wait
-from diagnostics import (classify_collection_warning, issuer_failure_reason,
-                         macro_link_failure_reason)
+from diagnostics import (classify_collection_warning, informational_collection_warning,
+                         issuer_failure_reason, macro_link_attempted_empty,
+                         macro_link_complete, macro_link_failure_reason)
 from holdings_cache import research_snapshot, research_file
 from portfolio_scenarios import FX_SYMBOL, calculate_scenarios, position_history_issue, scenario_report
 
@@ -28,8 +34,109 @@ COLLECTION_ATTEMPTS = 2
 COLLECTION_RETRY_BACKOFF_SECONDS = 10.0
 
 
+def _position_zone(position):
+    return SEOUL if position.get('market') in ('KOSPI', 'KOSDAQ') else NEW_YORK
+
+
+def _close_from_evidence(source):
+    record = json.loads(source['content'])
+    return {'provider': source['provider'], 'url': source['url'],
+            'observed_at': source.get('observed_at'),
+            'session_date': source.get('session_date'),
+            'price': record.get('regularMarketPrice'),
+            'currency': record.get('currency'),
+            'fresh': bool(source.get('fresh')),
+            'fetched_at': source.get('fetched_at')}
+
+
+def _apply_completed_close(position, close, notes, *, note_style):
+    """Value one position at a completed daily close; True when applied.
+
+    ``note_style`` is 'already' when the collector already recorded
+    the informational note (cached close), 'info' for a fresh live
+    close, and 'partial' for an older close that keeps the report
+    partial. A later manually entered price is never overwritten by
+    an older close.
+    """
+    price = decimal(close['price'])
+    at = close['observed_at']
+    if (price <= 0 or close.get('currency') != position['currency']
+            or stamp(at) is None or (age_seconds(at) or 0) < 0
+            or not close.get('session_date')):
+        raise ValueError('invalid completed close')
+    previous_at, current_at = stamp(position.get('price_at')), stamp(at)
+    if previous_at is not None and current_at is not None \
+            and current_at < previous_at:
+        notes.append(position['symbol']
+                     + ': 제공처 가격 기준이 저장 시각보다 과거라 갱신 실패; 저장 가격 유지.')
+        return False
+    provider = (close['provider'] + ' · ' + close['session_date']
+                + ' 완료 일봉 종가 참고치')
+    if note_style == 'info':
+        notes.append(position['symbol'] + ': 실시간 시세 대신 ' + provider
+                     + ' 사용 (통화 ' + close['currency']
+                     + '; 시각은 정규장 마감 기준, 실제 체결시각 미제공).')
+    elif note_style == 'partial':
+        notes.append(position['symbol'] + ': 실시간 시세 누락; ' + provider
+                     + ' 사용 (시각은 정규장 마감 기준이며 실제 체결시각 미제공).')
+    position.update(
+        price=str(price), price_at=at,
+        price_source=provider + ' · 저장 수량 기준',
+        price_url=close['url'], price_refresh_status='completed_close',
+        price_session_date=close['session_date'],
+        price_session_zone=_position_zone(position),
+        price_close_fetched_at=close.get('fetched_at'))
+    return True
+
+
+def _fred_usd_krw():
+    """Optional BYOK channel: FRED DEXKOUS (H.10 noon buying rate).
+
+    Only attempted when the user configured FRED_API_KEY, and only
+    after Yahoo, the cached close and the keyless ECB reference have
+    all failed to produce a current rate. H.10 publication lags by
+    days, so it counts as current only on its bound session itself
+    (``prompt_publication=False`` in the freshness rule).
+    """
+    key = os.environ.get('FRED_API_KEY')
+    if not key:
+        return None
+    from collectors import fred as fred_collect
+    evidence_row = fred_collect('DEXKOUS', key)[0]
+    details = json.loads(evidence_row['content'])
+    observation = details['observations'][0]
+    day = datetime.strptime(observation['date'], '%Y-%m-%d').date()
+    rate = decimal(observation['value'])
+    if rate <= 0:
+        raise ValueError('invalid FRED DEXKOUS value')
+    at = datetime.combine(day, day_time(12, 0), ZoneInfo(NEW_YORK))
+    fetched_epoch = time.time()
+    return {'provider': 'FRED (DEXKOUS)',
+            'url': 'https://fred.stlouisfed.org/series/DEXKOUS',
+            'observed_at': at.astimezone(timezone.utc).isoformat(),
+            'session_date': day.isoformat(), 'price': str(rate),
+            'currency': 'KRW', 'zone': NEW_YORK, 'prompt': False,
+            'fresh': completed_close_is_current(
+                day, NEW_YORK, fetched_epoch, fetched_epoch,
+                prompt_publication=False),
+            'fetched_at': datetime.fromtimestamp(
+                fetched_epoch, timezone.utc).isoformat(),
+            'detail': '연준 H.10 뉴욕 정오 매입환율; 매매 체결환율 아님'}
+
+
 def refresh_public_prices(snapshot, config):
-    """Public quote attempts only; retain original timestamps on every failure."""
+    """Refresh valuation prices through diversified public channels.
+
+    Per position the chain is Yahoo chart, Naver basic quote, the
+    cached completed daily close from the price-history cache, then
+    a live completed-close fetch (Naver daily, Nasdaq historical).
+    A current completed close (freshest obtainable) is informational
+    provenance, not a partial reason; an older close or a retained
+    saved price stays partial. USD/KRW follows the same principle:
+    Yahoo quote, cached completed close, ECB daily reference cross
+    (keyless, official), then optional FRED DEXKOUS when the user
+    configured a key. Original timestamps are retained on failure.
+    """
     result = copy.deepcopy(snapshot)
     from collectors import reset_yahoo_cache
     reset_yahoo_cache()
@@ -40,7 +147,7 @@ def refresh_public_prices(snapshot, config):
             p['price_refresh_status'] = 'failed'
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
-                tasks[pool.submit(yahoo, symbol, 0, allow_naver=naver_matches_position(p, symbol), market=p.get('market'))] = (p, symbol)
+                tasks[pool.submit(yahoo, symbol, 0, allow_naver=naver_matches_position(p, symbol), market=p.get('market'), asset_type=p.get('asset_type'))] = (p, symbol)
             except ValueError:
                 notes.append(p['symbol'] + ': 공개 시세 심볼 매핑 없음; 저장 가격 유지.')
         fx_task = pool.submit(yahoo, 'KRW=X', 0) if any(p['currency'] == 'USD' for p in result['positions']) else None
@@ -48,6 +155,39 @@ def refresh_public_prices(snapshot, config):
             try:
                 entries, quote_warnings = task.result()
                 source = next((s for s in entries if s['kind'] == 'quote'), None)
+                if source is not None and source.get('completed_close'):
+                    close = _close_from_evidence(source)
+                    if close['fresh']:
+                        notes.extend(quote_warnings)
+                        _apply_completed_close(p, close, notes,
+                                               note_style='already')
+                        continue
+                    # Older cached close: a live daily fetch may still
+                    # hold the current session's close.
+                    live = None
+                    if naver_matches_position(p, symbol):
+                        try:
+                            live = fetch_completed_close_quote(
+                                p['symbol'], symbol, p.get('market'),
+                                p.get('asset_type'))
+                        except ValueError as exc:
+                            notes.append(
+                                p['symbol'] + ': 대체 완료 일봉 확인 실패 ('
+                                + str(exc) + '); 저장된 완료 종가 참고치를 사용합니다.')
+                    if live is not None and (live.get('fresh')
+                                             or live['session_date'] > close['session_date']):
+                        if live.get('fresh'):
+                            _apply_completed_close(p, live, notes,
+                                                   note_style='info')
+                        else:
+                            notes.extend(quote_warnings)
+                            _apply_completed_close(p, live, notes,
+                                                   note_style='partial')
+                    else:
+                        notes.extend(quote_warnings)
+                        _apply_completed_close(p, close, notes,
+                                               note_style='already')
+                    continue
                 if source is not None:
                     quote_time = stamp(source.get('observed_at'))
                     quote_age = age_seconds(source.get('observed_at'))
@@ -57,52 +197,53 @@ def refresh_public_prices(snapshot, config):
                         quote_warnings = [*quote_warnings, p['symbol'] + ': 공개 시세 시각이 오래됐거나 미확인; 완료 일봉 대체 조회.']
                         source = None
                 if source is None:
-                    notes.extend(quote_warnings)
-                    # Quote/basic and daily-series endpoints can fail independently.
-                    # No substitution across Yahoo override listings or currency.
+                    # Quote/basic and daily-series endpoints can fail
+                    # independently. No substitution across Yahoo
+                    # override listings or currency.
                     if not naver_matches_position(p, symbol):
+                        notes.extend(quote_warnings)
                         notes.append(p['symbol'] + ': 공개 시세 응답 없음; 저장 가격·시각 유지.')
                         continue
                     try:
                         close = fetch_completed_close_quote(p['symbol'], symbol, p.get('market'),
                                                             p.get('asset_type'))
                     except ValueError as exc:
+                        notes.extend(quote_warnings)
                         notes.append(p['symbol'] + ': 공개 시세 응답 없음; 대체 완료 일봉도 확인 실패 (' +
                                      str(exc) + '); 저장 가격·시각 유지.')
                         continue
-                    record = {'regularMarketPrice': close['price'], 'currency': close['currency']}
-                    at = close['observed_at']
-                    source = close
-                    close_reference = True
-                else:
-                    record = json.loads(source['content'])
-                    at = source.get('observed_at')
-                    close_reference = False
+                    if close.get('fresh'):
+                        _apply_completed_close(p, close, notes,
+                                               note_style='info')
+                    else:
+                        notes.extend(quote_warnings)
+                        _apply_completed_close(p, close, notes,
+                                               note_style='partial')
+                    continue
+                record = json.loads(source['content'])
+                at = source.get('observed_at')
                 price = decimal(record['regularMarketPrice'])
                 if (price <= 0 or record.get('currency') != p['currency'] or stamp(at) is None or
                         (age_seconds(at) or 0) < 0):
                     raise ValueError('invalid price/currency/time')
                 previous_at, current_at = stamp(p.get('price_at')), stamp(at)
                 if previous_at is not None and current_at is not None and current_at < previous_at:
-                    # An explicitly entered timestamp is not market verification.
-                    # Favor an independently verified recent quote, but never
-                    # replace a later manual value with an older/stale daily close.
-                    recent_public = (not close_reference and p.get('price_source') == '사용자 입력'
+                    # An explicitly entered timestamp is not market
+                    # verification. Favor an independently verified
+                    # recent quote over a later manual value.
+                    recent_public = (p.get('price_source') == '사용자 입력'
                                      and 0 <= (age_seconds(at) or 0) <= 900)
                     if not recent_public:
                         notes.append(p['symbol'] + ': 제공처 가격 기준이 저장 시각보다 과거라 갱신 실패; 저장 가격 유지.')
                         continue
-                if close_reference:
-                    provider = source['provider'] + ' · ' + source['session_date'] + ' 완료 일봉 종가 참고치'
-                    notes.append(p['symbol'] + ': 실시간 시세 누락; ' + provider +
-                                 ' 사용 (시각은 정규장 마감 기준이며 실제 체결시각 미제공).')
-                else:
-                    provider = source['provider'] if source['provider'] in (NAVER_KR, NAVER_US) else 'Yahoo Finance'
-                    if provider in (NAVER_KR, NAVER_US):
-                        notes.extend(quote_warnings)
+                provider = source['provider'] if source['provider'] in (NAVER_KR, NAVER_US) else 'Yahoo Finance'
+                if provider in (NAVER_KR, NAVER_US):
+                    notes.extend(quote_warnings)
                 p.update(price=str(price), price_at=at, price_source=provider + ' · 저장 수량 기준',
-                         price_url=source['url'],
-                         price_refresh_status='completed_close' if close_reference else 'quote')
+                         price_url=source['url'], price_refresh_status='quote')
+                for field in ('price_session_date', 'price_session_zone',
+                              'price_close_fetched_at'):
+                    p.pop(field, None)
             except Exception as exc:
                 notes.append(p['symbol'] + ': 공개 시세 갱신 실패 (' + type(exc).__name__ + '); 저장 가격·시각 유지.')
         if fx_task:
@@ -110,25 +251,100 @@ def refresh_public_prices(snapshot, config):
             try:
                 entries, quote_warnings = fx_task.result()
                 source = next((s for s in entries if s['kind'] == 'quote'), None)
-                if source is None:
-                    notes.extend(quote_warnings)
-                    raise ValueError('no FX quote')
-                record = json.loads(source['content'])
-                rate, at = decimal(record['regularMarketPrice']), source.get('observed_at')
-                current_at = stamp(at)
-                if (rate <= 0 or record.get('currency') != 'KRW' or current_at is None
-                        or not 0 <= (age_seconds(at) or 0) <= 7 * 86400):
-                    raise ValueError('invalid FX quote')
-                old_at = stamp((result.get('fx') or {}).get('validFrom'))
-                if old_at and current_at < old_at:
-                    recent_public = ((result.get('fx') or {}).get('source') == '사용자 입력'
-                                     and 0 <= (age_seconds(at) or 0) <= 3600)
-                    if not recent_public:
-                        raise ValueError('older FX quote')
-                result['fx'] = {'midRate': str(rate), 'validFrom': at,
-                                'validUntil': (current_at + timedelta(hours=1)).isoformat(),
-                                'source': 'Yahoo Finance USD/KRW; 매매 체결환율 아님'}
-                result['fx_refresh_status'] = 'quote'
+                candidates = []
+                applied_quote = False
+                if source is not None and source.get('completed_close'):
+                    close = _close_from_evidence(source)
+                    close.update(zone='Europe/London', prompt=True,
+                                 detail='Yahoo USD/KRW 완료 일봉 종가; 매매 체결환율 아님')
+                    candidates.append(close)
+                    source = None
+                if source is not None:
+                    record = json.loads(source['content'])
+                    rate, at = decimal(record['regularMarketPrice']), source.get('observed_at')
+                    current_at = stamp(at)
+                    if (rate <= 0 or record.get('currency') != 'KRW' or current_at is None
+                            or not 0 <= (age_seconds(at) or 0) <= 7 * 86400):
+                        raise ValueError('invalid FX quote')
+                    old_at = stamp((result.get('fx') or {}).get('validFrom'))
+                    if old_at and current_at < old_at:
+                        recent_public = ((result.get('fx') or {}).get('source') == '사용자 입력'
+                                         and 0 <= (age_seconds(at) or 0) <= 3600)
+                        if not recent_public:
+                            raise ValueError('older FX quote')
+                    result['fx'] = {'midRate': str(rate), 'validFrom': at,
+                                    'validUntil': (current_at + timedelta(hours=1)).isoformat(),
+                                    'source': 'Yahoo Finance USD/KRW; 매매 체결환율 아님'}
+                    result['fx_refresh_status'] = 'quote'
+                    applied_quote = True
+                if not applied_quote:
+                    channel_notes = []
+                    if not any(c['fresh'] for c in candidates):
+                        try:
+                            ecb = fetch_ecb_usd_krw()
+                            ecb.update(zone=ECB_ZONE, prompt=True)
+                            candidates.append(ecb)
+                        except Exception as exc:
+                            channel_notes.append('ECB 기준환율 조회 실패 ('
+                                         + type(exc).__name__ + ').')
+                    if not any(c['fresh'] for c in candidates):
+                        try:
+                            fred_row = _fred_usd_krw()
+                        except Exception as exc:
+                            fred_row = None
+                            channel_notes.append('FRED DEXKOUS 환율 조회 실패 ('
+                                         + type(exc).__name__ + ').')
+                        if fred_row is not None:
+                            candidates.append(fred_row)
+                    if not candidates:
+                        notes.extend(channel_notes)
+                        notes.extend(quote_warnings)
+                        raise ValueError('no FX quote or completed reference')
+                    close = max(candidates,
+                                key=lambda c: (bool(c['fresh']),
+                                               c['session_date']))
+                    rate, at = decimal(close['price']), close['observed_at']
+                    current_at = stamp(at)
+                    if rate <= 0 or close.get('currency') != 'KRW' \
+                            or current_at is None \
+                            or (age_seconds(at) or 0) < -300:
+                        raise ValueError('invalid completed FX reference')
+                    old_at = stamp((result.get('fx') or {}).get('validFrom'))
+                    if old_at and current_at < old_at \
+                            and (result.get('fx') or {}).get('source') == '사용자 입력':
+                        notes.extend(quote_warnings)
+                        raise ValueError('older FX reference than manual rate')
+                    result['fx'] = {
+                        'midRate': str(rate), 'validFrom': at,
+                        'validUntil': at,
+                        'source': (close['provider'] + ' · '
+                                   + close['session_date']
+                                   + ' 기준환율 참고치; '
+                                   + close.get('detail', '매매 체결환율 아님')),
+                        'session_date': close['session_date'],
+                        'session_zone': close.get('zone'),
+                        'close_fetched_at': close.get('fetched_at'),
+                        'prompt_publication': close.get('prompt', True)}
+                    result['fx_refresh_status'] = 'completed_close'
+                    if close['fresh']:
+                        # The cached-close path already recorded its
+                        # informational note in quote_warnings.
+                        if close['provider'] == 'Yahoo Finance':
+                            notes.extend(quote_warnings)
+                        else:
+                            notes.append(
+                                'USD/KRW: 실시간 환율 대신 ' + close['provider']
+                                + ' · ' + close['session_date']
+                                + ' 기준환율 사용 (통화 KRW; '
+                                + close.get('detail', '매매 체결환율 아님')
+                                + ').')
+                    else:
+                        notes.extend(channel_notes)
+                        notes.extend(quote_warnings)
+                        notes.append(
+                            'USD/KRW: 실시간 환율 누락으로 ' + close['provider']
+                            + ' · ' + close['session_date']
+                            + ' 기준환율 참고치 사용 (최신 기준일보다 오래된 환율입니다).')
             except Exception as exc:
                 notes.append('공개 USD/KRW 갱신 실패 (' + type(exc).__name__ + '); 저장 환율 참고치 사용.')
     result['snapshot_warnings'] = list(dict.fromkeys(notes))
@@ -258,14 +474,19 @@ def _company_status(company):
              if row.get('status') != '검토 통과']
     entry = {'symbol': symbol,
              'status': 'completed' if status == 'ok' else 'failed',
-             'macro_status': 'completed' if macro_status == 'ok' else 'failed',
+             # Attempted-empty (EMPTY_SYNTHESIS) is a finished link
+             # stage; never-attempted/usage-limited/review-failed is not.
+             'macro_status': 'completed' if macro_link_complete(company) else 'failed',
+             'macro_link_outcome': ('linked' if macro_status == 'ok'
+                                    else 'no_link' if macro_link_attempted_empty(company)
+                                    else 'failed'),
              'insights': len(company.get('insights', [])),
              'macro_links': len(company.get('macro_links', [])),
              'unmet_topics': unmet}
     reasons = []
     if status != 'ok':
         reasons.append('기업 분석 실패: ' + issuer_failure_reason(company))
-    if macro_status != 'ok':
+    if not macro_link_complete(company):
         reasons.append('거시 연결 실패: ' + macro_link_failure_reason(company.get('macro_warnings')))
     if reasons:
         entry['reason'] = '; '.join(reasons)
@@ -286,21 +507,33 @@ def build_section_status(result, portfolio=None, macro=None, *, expected_symbols
     """
     sections = {}
     missing = []
+    checklist = []
 
     for name, bundle in (('portfolio', portfolio), ('macro', macro)):
         if bundle is None:
             continue
         count = len(bundle.get('sources', []))
         attempts = bundle.get('collection_attempts', 1)
-        # Gap judgement matches diagnostics: informational notes
-        # (retry success, ETF path, S-1 inclusion, TTL quote cache,
-        # loss-maker cash-conversion reason) are not gaps and never
-        # enter partial_reasons; every other bundle warning is a gap
-        # (fail-closed for unrecognised wording).
+        # Gap judgement matches diagnostics: informational notes and
+        # channel failures offset by a substitute channel success
+        # evidenced in this bundle's sources are not gaps and never
+        # enter partial_reasons (the warning text stays on record in
+        # the section's warnings); every other bundle warning is a
+        # gap (fail-closed for unrecognised wording, and for
+        # all-channel failures with no substitute source).
+        deep_for_symbols = result.get('research_v2') \
+            if isinstance(result.get('research_v2'), dict) else {}
+        bundle_symbols = [c.get('symbol') for c in deep_for_symbols.get('companies', [])
+                          if isinstance(c, dict) and c.get('symbol')]
+        bundle_symbols += list((bundle.get('dossiers') or {}).keys())
+        bundle_symbols += [s for source in bundle.get('sources', [])
+                           if isinstance(source, dict)
+                           for s in (source.get('symbols') or [])]
         gap_warnings = [warning for warning in bundle.get('warnings', [])
                         if isinstance(warning, str)
-                        and classify_collection_warning(
-                            warning, assume_collection=True) is not None]
+                        and not informational_collection_warning(
+                            warning, bundle_symbols if name == 'portfolio' else (),
+                            scope=name, sources=bundle.get('sources', []))]
         entry = {'status': ('failed' if not count else
                             'partial' if gap_warnings or bundle.get('collection_error')
                             else 'completed'),
@@ -354,9 +587,16 @@ def build_section_status(result, portfolio=None, macro=None, *, expected_symbols
             if entry['macro_status'] != 'completed':
                 missing.append({'section': 'macro_link', 'symbol': entry['symbol'],
                                 'reason': entry.get('reason', 'macro linkage failed')})
+            if entry.get('macro_link_outcome') == 'no_link':
+                checklist.append({'section': 'macro_link', 'symbol': entry['symbol'],
+                                  'reason': '거시 연결 시도 완료·연결 근거 없음'})
             for topic in entry['unmet_topics']:
+                # Coverage stays in missing_items for compatibility
+                # and is mirrored to the non-blocking checklist.
                 missing.append({'section': 'coverage', 'symbol': entry['symbol'],
                                 'reason': '미충족 주제: ' + topic})
+                checklist.append({'section': 'coverage', 'symbol': entry['symbol'],
+                                  'reason': '미충족 주제: ' + topic})
     if companies:
         companies_status = ('completed' if all(c['status'] == 'completed' for c in companies)
                             else 'partial' if any(c['status'] == 'completed' for c in companies)
@@ -431,7 +671,8 @@ def build_section_status(result, portfolio=None, macro=None, *, expected_symbols
                             'reason': str(reason or ('가격 이력 수집 진행 중' if result.get('preliminary')
                                                      else '가격 이력 결과 미확인'))})
 
-    return {'sections': sections, 'missing_items': missing}
+    return {'sections': sections, 'missing_items': missing,
+            'checklist_items': checklist}
 
 
 def _price_history_for(symbol, snapshot, sources):
@@ -722,14 +963,29 @@ def record_section_status(result, portfolio=None, macro=None, *, preserve_stages
     for key in ('collection_portfolio', 'collection_macro'):
         if key not in sections and key in previous:
             sections[key] = previous[key]
-            if previous[key].get('status') == 'failed':
+            scope = key.removeprefix('collection_')
+            symbols = [c.get('symbol') for c in
+                       (result.get('research_v2') or {}).get('companies', [])
+                       if isinstance(c, dict) and c.get('symbol')] \
+                if isinstance(result.get('research_v2'), dict) else []
+            gap_warnings = [warning for warning in previous[key].get('warnings', [])
+                            if isinstance(warning, str)
+                            and not informational_collection_warning(
+                                warning, symbols if scope == 'portfolio' else (),
+                                scope=scope, sources=result.get('sources', []))]
+            if previous[key].get('status') in ('partial', 'failed') \
+                    and previous[key].get('warnings') \
+                    and not gap_warnings and result.get('sources'):
+                # Stored verdict rested only on now-informational or
+                # substitute-channel-offset warnings.
+                sections[key] = {**previous[key], 'status': 'completed'}
+                sections[key].pop('reason', None)
+            elif previous[key].get('status') == 'failed':
                 status['missing_items'].append({'section': key,
                     'reason': previous[key].get('reason', '수집된 출처 없음')})
             elif previous[key].get('status') == 'partial':
-                for warning in previous[key].get('warnings', []):
-                    if isinstance(warning, str) and classify_collection_warning(
-                            warning, assume_collection=True) is not None:
-                        status['missing_items'].append({'section': key, 'reason': warning})
+                for warning in gap_warnings:
+                    status['missing_items'].append({'section': key, 'reason': warning})
     result['section_status'] = sections
     for role, section_key in (('portfolio', 'companies'), ('macro', 'macro'), ('synthesis', 'synthesis')):
         if role in preserve_stages:
@@ -756,6 +1012,7 @@ def record_section_status(result, portfolio=None, macro=None, *, preserve_stages
     result['partial_reasons'] = list(dict.fromkeys(
         item['reason'] for item in status['missing_items'] if item['section'] != 'coverage'))
     result['missing_items'] = status['missing_items']
+    result['checklist_items'] = status.get('checklist_items', [])
     result['complete'] = bool(result.get('complete')) and not result['partial_reasons'] \
         and not result.get('preliminary') \
         and all(section.get('status') == 'completed' for section in sections.values())
@@ -763,10 +1020,12 @@ def record_section_status(result, portfolio=None, macro=None, *, preserve_stages
     diagnostics = cast(dict[str, object], result.setdefault('diagnostics', {}))
     diagnostics['section_status'] = status['sections']
     diagnostics['missing_items'] = status['missing_items']
+    diagnostics['checklist_items'] = status.get('checklist_items', [])
     research_v2 = cast(dict[str, object] | None, result.get('research_v2'))
     if research_v2 is not None:
         research_v2['section_status'] = sections
         research_v2['missing_items'] = status['missing_items']
+        research_v2['checklist_items'] = status.get('checklist_items', [])
         if 'price_history_status' in result:
             research_v2['price_history_status'] = result['price_history_status']
 

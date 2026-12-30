@@ -60,7 +60,7 @@ python3 app.py cached --holdings data/frozen_portfolio.json
 
 - `DART_API_KEY`: DART 인증키.
 - `SEC_USER_AGENT`: 연락 가능한 본인 이메일을 포함한 식별 문자열. 빈 값이면 SEC 수집을 생략합니다.
-- `FRED_API_KEY`: 정량 거시 지표 수집용.
+- `FRED_API_KEY`(선택): 정량 거시 지표 수집용. 없으면 키 없는 FRED 공개 CSV로 대체 수집합니다.
 
 공시 수집만 확인할 수도 있습니다.
 
@@ -68,7 +68,7 @@ python3 app.py cached --holdings data/frozen_portfolio.json
 python3 research_tools.py collect --holdings data/frozen_portfolio.json
 ```
 
-`config.json`의 `instruments`에서 종목별 `sector`, `asset_type`, `issuer_symbol`, `cik`/`corp_code`, 공식 `documents`를 설정합니다. 기업과 펀드의 경로를 구분합니다. SCHD·URA 기본 상품 문서는 접근 제한 시 신원을 확인한 SEC 문서를 시도합니다. 과거 설명서를 현재 편입 비중으로 해석하지 않습니다.
+`config.json`의 `instruments`에서 종목별 `sector`, `asset_type`, `issuer_symbol`, `cik`/`corp_code`, 공식 `documents`를 설정합니다. 기업과 펀드의 경로를 구분합니다. 펀드 상품 문서는 운용사 페이지 접근 제한(403/429) 시 SEC EDGAR에서 티커 신원을 확인한 최신 497K/N-CSR 문서를 동적으로 찾습니다. `documents: []`와 `skip_official_documents: true`는 상품문서 자동 수집(SEC 동적 조회)의 opt-out이며 정보성 고지로 표시됩니다. 자동 수집을 쓰려면 `documents` 키 자체를 제거하세요. 어느 경우에도 사용자가 지정한 문서는 그대로 시도합니다. `SEC_USER_AGENT`가 없으면 동적 조회를 생략하고 그 사실을 정보성 고지로 남깁니다. 과거 설명서를 현재 편입 비중으로 해석하지 않습니다.
 
 ## 수집 자료 재사용
 
@@ -96,7 +96,7 @@ python3 research_tools.py replay --report data/reports/기존보고서.json --ho
 python3 research_tools.py evaluate --report data/reports/실제보고서.json
 ```
 
-출처 ID·인용 구절 존재·주제 누락·단계 상태를 검사합니다. `complete=true`는 각 대상 기업과 독립 거시·연결 단계에 검토 통과 논점이 있다는 뜻입니다. 해당 단계에서 자료가 부족하거나 근거 검토를 통과하지 못하면 `partial`로 표시합니다. 기술적 분석과 가격 이력의 상태는 별도로 표시합니다.
+출처 ID·인용 구절 존재·주제 누락·단계 상태를 검사합니다. `complete=true`는 각 대상 기업과 독립 거시 단계에 검토 통과 논점이 있고 연결 단계가 종료됐다는 뜻입니다. 연결 단계가 모델 생성·근거 검토까지 정상 종료됐으나 검토를 통과한 연결이 없으면 빈 결과로 확정해 완료로 보며, 사용량 제한·검토 실패·미실행은 미완료입니다. 자료가 부족하거나 모든 수집 채널이 실패하면 `partial`로 표시하고, 대체 채널로 확보한 자료와 가장 최근 완료 세션 종가·기준환율 평가는 정보성 고지로 남깁니다. 미충족 커버리지 주제는 체크리스트로 표시합니다. 기술적 분석과 가격 이력의 상태는 별도로 표시합니다.
 
 ## 반복 실행과 화면
 

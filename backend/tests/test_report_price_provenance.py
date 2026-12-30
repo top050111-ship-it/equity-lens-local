@@ -13,12 +13,20 @@ from unittest.mock import patch
 
 from broker import value_snapshot
 from common import NetworkError, now
-from price_history_sources import NAVER_US, NAVER_KR, NASDAQ, fetch_completed_close_quote
+from price_history_sources import (NAVER_US, NAVER_KR, NASDAQ,
+                                   fetch_completed_close_quote,
+                                   reset_channel_circuits)
 from research_runtime import refresh_public_prices
 from tests.test_transfer import config, full
 
 
 class ReportPriceProvenanceTests(TestCase):
+    def setUp(self):
+        # Process-wide alternate-channel circuit breaker: do not inherit
+        # a 409/timeout rest recorded by an earlier test in this process.
+        reset_channel_circuits()
+        self.addCleanup(reset_channel_circuits)
+
     def test_daily_close_fallback_uses_independent_nasdaq_endpoint_and_regular_session(self):
         moment = datetime(2026, 6, 30, 18, tzinfo=timezone.utc)  # US regular session open
         series = {'dates': ['2026-06-29'], 'closes': [120], 'currency': 'USD'}
@@ -56,7 +64,11 @@ class ReportPriceProvenanceTests(TestCase):
         close = {'provider': NASDAQ, 'url': 'https://www.nasdaq.com/market-activity/stocks/acme/historical',
                  'observed_at': older, 'session_date': older[:10], 'price': '120', 'currency': 'USD'}
         with patch('research_runtime.yahoo', return_value=([], ['HTTP 429'])), \
-                patch('research_runtime.fetch_completed_close_quote', return_value=close):
+                patch('research_runtime.fetch_completed_close_quote', return_value=close), \
+                patch('research_runtime.fetch_ecb_usd_krw',
+                      side_effect=NetworkError(503)), \
+                patch.dict(os.environ):
+            os.environ.pop('FRED_API_KEY', None)
             out = value_snapshot(refresh_public_prices(original, config()))
         self.assertEqual(out['positions'][0]['price'], original['positions'][0]['price'])
         self.assertEqual(out['positions'][0]['price_at'], original['positions'][0]['price_at'])
@@ -70,7 +82,11 @@ class ReportPriceProvenanceTests(TestCase):
         close = {'provider': NASDAQ, 'url': 'https://www.nasdaq.com/market-activity/stocks/acme/historical',
                  'observed_at': now(), 'session_date': '2026-06-29', 'price': '120', 'currency': 'USD'}
         with patch('research_runtime.yahoo', return_value=([], ['HTTP 429'])), \
-                patch('research_runtime.fetch_completed_close_quote', return_value=close):
+                patch('research_runtime.fetch_completed_close_quote', return_value=close), \
+                patch('research_runtime.fetch_ecb_usd_krw',
+                      side_effect=NetworkError(503)), \
+                patch.dict(os.environ):
+            os.environ.pop('FRED_API_KEY', None)
             out = value_snapshot(refresh_public_prices(original, config()))
         self.assertEqual(out['positions'][0]['price'], '120')
         self.assertEqual(out['positions'][0]['price_refresh_status'], 'completed_close')

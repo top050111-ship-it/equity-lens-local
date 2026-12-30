@@ -206,7 +206,11 @@ class ReplayAndCommitTests(unittest.TestCase):
             with output_lock(self.root/'b'):pass
 
     def test_pipeline_failure_preserves_collected_sources(self):
-        with patch('research_runtime.portfolio_bundle',return_value=self.p),patch('research_runtime.macro_bundle',return_value=self.m),patch('research_runtime.run_agents',side_effect=ValueError):
+        # The technical stage is incidental here; without this mock it
+        # probes Yahoo/Naver/Nasdaq for real, so the test's outcome
+        # and duration depend on the runner's egress.
+        missing={'status':'missing','reason':'offline fixture','data_points':0,'as_of':None}
+        with patch('research_runtime.portfolio_bundle',return_value=self.p),patch('research_runtime.macro_bundle',return_value=self.m),patch('research_runtime.run_agents',side_effect=ValueError),patch('price_history.get_price_history',return_value=missing):
             result=research_runtime.collect_research(FixtureModel(),self.snap,config())
         self.assertFalse(result['complete']);self.assertEqual(len(result['sources']),2)
         self.assertEqual(result['diagnostics']['pipeline_error'],'ValueError')
