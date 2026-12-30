@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
-from broker import value_snapshot
+from broker import value_snapshot, verified_market_quote, verified_market_fx
 from common import load_env, now, write_private, output_lock
 from codex_provider import check_codex_ready
 from manual_portfolio import ManualInput, edit_values, read_manual, save_manual
@@ -113,7 +113,7 @@ WEIGHT_SNAPSHOT_REJECTION = (
     '원화 평가액 방식으로 다시 입력해 만든 보고서·내보내기를 가져오거나, 로컬 수기 입력에 직접 입력하세요.')
 
 
-def snapshot(raw):
+def snapshot(raw, *, imported=False):
     if not isinstance(raw, dict):
         raise ValueError('snapshot must be object')
     raw_positions = raw.get('positions')
@@ -122,6 +122,16 @@ def snapshot(raw):
     if raw.get('as_of') is None:
         raise ValueError('as_of required')
     result = {k:raw[k] for k in ('scope','stream_status','holdings_source','fallback_reason') if k in raw}
+    if raw.get('valuation_status') in ('recent_market_quotes', 'reference_only'):
+        result['valuation_status'] = raw['valuation_status']
+    if raw.get('fx_refresh_status') in ('quote', 'failed'):
+        result['fx_refresh_status'] = raw['fx_refresh_status']
+    fx = raw.get('fx')
+    if isinstance(fx, dict) and fx.get('midRate') is not None:
+        result['fx'] = {'midRate': numeric(fx['midRate']),
+                        'validFrom': timestamp(fx['validFrom']) if fx.get('validFrom') else None,
+                        'validUntil': timestamp(fx['validUntil']) if fx.get('validUntil') else None,
+                        'source': str(fx.get('source') or '')}
     if raw.get('account_checked_at') is not None:
         result['account_checked_at'] = timestamp(raw['account_checked_at'])
     warnings = raw.get('warnings') if isinstance(raw.get('warnings'), list) else []
@@ -134,6 +144,8 @@ def snapshot(raw):
         if p.get('currency') not in ('USD','KRW'):
             raise ValueError('currency')
         row: dict[str, object] = {k:str(p.get(k,'')) for k in ('symbol','name','market','currency','price_quality','price_source')}
+        if p.get('price_refresh_status') in ('quote', 'completed_close', 'failed'):
+            row['price_refresh_status'] = p['price_refresh_status']
         if not row['name']:
             row['name'] = row['symbol']
         value = p.get('value_krw', p.get('val_krw'))
@@ -177,7 +189,14 @@ def snapshot(raw):
         raise ValueError('position totals or symbols')
     if converted_from_value and VALUE_SNAPSHOT_WARNING not in warnings:
         warnings.append(VALUE_SNAPSHOT_WARNING)
-    result['warnings'] = warnings
+    if result.get('valuation_status') == 'recent_market_quotes':
+        fx_valid = not any(p['currency'] == 'USD' for p in positions) or verified_market_fx(
+            result.get('fx'), result.get('fx_refresh_status'))
+        if (imported or converted_from_value or not positions or not fx_valid
+                or not all(p.get('price_quality') == '최근 관측' and verified_market_quote(p) for p in positions)):
+            result['valuation_status'] = 'reference_only'
+            warnings.append('저장·가져온 평가금액의 현재 시세 또는 환율을 모두 검증할 수 없어 참고치로 표시합니다.')
+    result['warnings'] = list(dict.fromkeys(warnings))
     result['positions'] = positions
     return result
 
@@ -635,7 +654,7 @@ async def import_workspace(request: Request):
         packet=json.loads(raw)
         if not isinstance(packet,dict):
             raise ValueError('packet must be object')
-        s=snapshot(packet['snapshot']) if packet.get('snapshot') is not None else None
+        s=snapshot(packet['snapshot'], imported=True) if packet.get('snapshot') is not None else None
         r=report(packet['report']) if packet.get('report') is not None else None
         if s is None and r is None:
             raise ValueError()

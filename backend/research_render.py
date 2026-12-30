@@ -72,6 +72,10 @@ def source_nature(source):
     elif kind == 'fund_document':
         label = '공식 상품 문서' if official_provider or primary is True \
             else '상품 문서(공급처 미확인)'
+    elif (kind == 'financial' and primary is True and official_provider
+          and (source.get('source_kind') == 'official_interim_table'
+               or '공식 6-K 미감사 연결 중간재무표' in scope)):
+        label = '공식 공시 중간재무표 수치'
     elif kind == 'financial':
         label = '공식 재무 API 수치' if official_provider or primary is True \
             else '재무 수치(공급처 미확인)'
@@ -317,10 +321,23 @@ def partial_summary_lines(result):
     else:
         lines = ['분석 단계: 부분 완료 — 아래 사유를 확인하세요.']
     if reasons:
-        lines += ['', '부분 완료 사유:', *('- ' + esc(reason) for reason in reasons)]
+        reasons = list(dict.fromkeys(reasons))
+        # A provider outage can generate dozens of per-symbol retry strings.
+        # Keep every original reason, but put the detailed diagnostics behind
+        # the summary so a reader reaches the actual research without scrolling.
+        from collections import Counter
+        entries = [entry for entry in (collection.get('entries', []) if isinstance(collection, dict) else [])
+                   if isinstance(entry, dict) and entry.get('status') != 'success']
+        providers = Counter(str(entry.get('provider') or '기타') for entry in entries)
+        lines += ['', f'**부분 완료 사유 {len(reasons)}건** (진단 메시지 수이며 누락 종목 수가 아닙니다.)']
+        if providers:
+            lines += ['- 수집 경고가 있는 공급처: ' + esc(' · '.join(
+                f'{provider} {count}건' for provider, count in providers.most_common()))]
+        lines += ['', '<details><summary>부분 완료 사유 원문 전체 보기</summary>', '',
+                  *('- ' + esc(reason) for reason in reasons), '', '</details>']
     if coverage:
         count = sum(map(len, coverage.values()))
-        lines += ['', f'<details><summary>미충족 검토 주제 {count}건 · {len(coverage)}종목</summary>', '',
+        lines += ['', f'**미충족 검토 주제 {count}건 · {len(coverage)}종목** (종목별 논점 통과 여부와 별개입니다.)', '', f'<details><summary>미충족 검토 주제 상세 보기</summary>', '',
                   *(f"- {esc(symbol)} · {esc(', '.join(topics))}" for symbol, topics in coverage.items()),
                   '', '</details>']
     return lines + ['']
@@ -370,9 +387,11 @@ def portfolio_review_lines(review):
         f"유효 종목 수 {review['effective_holdings']:.2f}개",
         '- HHI는 비중(0~1) 제곱의 합입니다. 역수는 같은 집중도를 갖는 동일 비중 종목 수입니다. '
         'ETF 편입 종목 중복과 종목 간 상관관계는 반영하지 않습니다.',
-        f"- 검토 통과 논점이 있는 비중 {coverage['issuer']:.2f}% · 거시 연결 {coverage['macro_link']:.2f}% · "
+        f"- 하나 이상 검토 통과 논점이 있는 종목 비중 {coverage['issuer']:.2f}% · 거시 연결 {coverage['macro_link']:.2f}% · "
         f"두 조건 모두 충족 {coverage['both']:.2f}% · 기술 지표 산출 {coverage['technical']:.2f}%",
-        '- 현금 제외 주식·ETF 내 비중입니다. 검토 범위는 분석 정확도나 투자 확률을 뜻하지 않습니다.',
+        '- 아래 비중은 보고서 입력 시세·환율 기준의 참고치이며, 갱신 실패 시 현재 평가 비중이 아닙니다. '
+        '논점 하나라도 통과한 종목의 비중은 주제 전체 검토율이 아닙니다. 기술 지표 산출 비중은 일부 지표만 계산된 종목도 포함하며, '
+        '조정종가·월말 환율이 필요한 수익률 시나리오 커버리지와 별개입니다. 검토 범위는 분석 정확도나 투자 확률을 뜻하지 않습니다.',
         *('- ' + esc(note) for note in review['notes']), '',
         '### 비중 순 점검 목록', '',
         '종목별 단독 하락은 환율과 나머지 가격을 고정한 가정입니다. 확인 조건은 검토를 통과한 하방 위험 논점을 우선 표시합니다.', '',
@@ -466,10 +485,11 @@ def portfolio_scenario_summary(result, heading='##'):
     coverage = scenario['coverage_pct']
     coverage_text = '미확인' if coverage is None else f'{coverage:.2f}%'
     lines += [f"- 보유 기준 {esc(scenario['snapshot_as_of'] or '미확인')} · "
-              f"평가 갱신 {esc(scenario['valuation_at'] or '미확인')} · "
+              f"평가 계산 시각 {esc(scenario['valuation_at'] or '미확인')} · "
               f"보고서 기준 {esc(scenario['report_as_of'] or '미확인')} · 기준 통화 {esc(scenario['currency'])}",
               f"- 커버리지 {coverage_text} ({esc(scenario['coverage_scope'])} 대비 최근 완료월 수익률 확인 비중). "
-              '스냅샷 밖 현금과 기타 자산의 비중은 확인할 수 없습니다.']
+              '스냅샷 밖 현금과 기타 자산의 비중은 확인할 수 없습니다. 일별 기술 지표 산출과 별개로, '
+              '조정종가 또는 환율이 부족하면 시나리오는 계산하지 않습니다.']
     if scenario['history_start']:
         lines.append(f"- 공통 월말 관측 {esc(scenario['history_start'])}~{esc(scenario['history_end'])} · "
                      f"연속 월수익률 {scenario['history_months']}개월")
@@ -650,7 +670,8 @@ def _period(row):
 def financial_summary(records):
     """Compare original facts without changing the evidence sent to the model."""
     lines = [
-        '계정·기간 유형별 최신 금액을 원 통화 기본단위로 표시합니다. 환산·연율화하지 않았습니다. '
+        '공식 공시표·재무 API에서 확보한 계정·기간 유형별 최신 금액을 원 통화 기본단위로 표시합니다. '
+        '계정별 최신 확인 기간은 서로 다를 수 있으므로 최근 기간 칸을 확인하세요. 환산·연율화하지 않았습니다. '
         '전년 비교는 계정 태그·기간 유형·통화·연결 범위가 같고, 시작일과 종료일이 각각 357~374일 차이이면서 기간 길이 차이가 8일 이내일 때 계산합니다. '
         '기말 시점 계정은 종료일만 비교합니다. '
         '전년 값이 0 이하이면 금액 차이만 표시합니다. — 표시는 비교 자료 부족 또는 산출 제외를 뜻합니다. '
@@ -697,20 +718,42 @@ def render_deep_report(result,snapshot):
     from portfolio_review import portfolio_review
     deep=result['research_v2'];q=deep['quality']
     review = deep.get('portfolio_review') or portfolio_review(result, snapshot)
+    fx = snapshot.get('fx') if isinstance(snapshot.get('fx'), dict) else {}
+    valuation = []
+    if snapshot.get('calculated_equity_value_krw') is not None:
+        valuation = ['**보고서 평가액(현금 제외' + ('·최근 공개 시세/종가, 실시간 보장 아님' if snapshot.get('valuation_status') == 'recent_market_quotes' else '·참고') + '): ' + amount(snapshot['calculated_equity_value_krw']) + ' KRW**',
+                     '평가 계산 시각: ' + esc(snapshot.get('valuation_at') or '미확인') +
+                     ' · 가격·환율 수집 실패 시 저장·수기 입력값이 사용될 수 있습니다.']
+        if fx and any(p.get('currency') == 'USD' for p in snapshot.get('positions', [])):
+            valuation.append('USD/KRW 적용 환율: ' + amount(fx.get('midRate')) +
+                             ' · 관측/기준: ' + esc(fx.get('validFrom') or '미확인') +
+                             ' · 출처: ' + esc(fx.get('source') or '미확인') + ({'failed': ' · 갱신 실패(참고 환율)', 'quote': ' · 공개 관측'}.get(snapshot.get('fx_refresh_status'), ' · 갱신 여부 미확인')))
     lines=['<!-- markdownlint-disable MD033 -->', '', '# EQUITY LENS · 공시 기반 심층 리서치','',
         '작성: '+esc(result['created_at'])+' / 저장 보유 수량 기준: '+esc(snapshot['as_of']),'',
         '**자동 생성 리서치 초안. 자료 관측·계산과 AI 검토 통과 해석을 구분합니다.**',
         '수집한 공개자료는 보유 기준일 이후 정보를 포함할 수 있습니다. 현금 제외 주식 비중입니다.','',
-        f"종목 분석 {q['verified_companies']}/{q['companies']} · 기업–거시 연결 {q['linked_companies']}/{q['companies']} · 통과 논점 {q['accepted_insights']}개",'',
+        f"논점 1개 이상 검토 통과 종목 {q['verified_companies']}/{q['companies']} · 기업–거시 연결 {q['linked_companies']}/{q['companies']} · 통과 논점 {q['accepted_insights']}개",'',
         *partial_summary_lines(result),
+        *valuation, '',
         *portfolio_review_lines(review),
         *portfolio_scenario_summary(result),
         '비중은 아래 시세 기준의 참고치입니다. 시세 갱신 실패 시 현재 비중이 아닙니다.', '',
-        '| 종목 | 주식 내 비중 | 시세 기준 | 심층 분석 | 거시 연결 |','|---|---:|---|---|---|']
+        '| 종목 | 주식 내 비중(참고) | 시세 기준·상태 | 심층 분석 | 검토 통과 주제/대상 | 거시 연결 |','|---|---:|---|---|---:|---|']
     by_symbol={p['symbol']:p for p in snapshot['positions']}
     for c in deep['companies']:
         position = by_symbol[c['symbol']]
-        lines.append(f"| {esc(c['symbol'])} | {position['weight_pct']:.2f}% | {esc(position.get('price_at') or position.get('price_quality', '시각 미확인'))} | {c['status']} | {c['macro_status']} |")
+        price = ' · '.join(str(value) for value in
+                           [position.get('price_at') or '시각 미확인',
+                            position.get('price_quality') or '상태 미확인',
+                            position.get('price_source'),
+                            {'failed': '갱신 실패(참고 가격)', 'completed_close': '완료 거래일 종가',
+                             'quote': '공개 시세 갱신'}.get(position.get('price_refresh_status'))] if value)
+        topics = c.get('coverage') or []
+        breadth = f"{sum(row.get('status') == '검토 통과' for row in topics)}/{len(topics)}" if topics else '미확인'
+        status_label = {'ok': '논점 통과', 'partial': '부분 완료', 'failed': '실패'}
+        lines.append(f"| {esc(c['symbol'])} | {position['weight_pct']:.2f}% | {esc(price)} | "
+                     f"{esc(status_label.get(c['status'], c['status']))} | {breadth} | "
+                     f"{esc(status_label.get(c['macro_status'], c['macro_status']))} |")
     changes=deep.get('changes',{})
     if deep.get('replay'):
         replay=deep['replay']
@@ -742,7 +785,9 @@ def render_deep_report(result,snapshot):
     for c in deep['companies']:
         symbol=c['symbol']
         is_fund = c.get('asset_type') == 'fund'
-        lines+=['','## '+esc(symbol)+' · '+esc(by_symbol[symbol].get('name','')),'',
+        name = str(by_symbol[symbol].get('name') or '').strip()
+        label = esc(symbol) + (' · ' + esc(name) if name and name != symbol else '')
+        lines+=['','## '+label,'',
                 ('ETF·펀드' if is_fund else '기업 주식')+' · '+esc(c['sector']),'',
                 '### 결론','',*conclusion_lines(
                     c, sources_by_id, macro=result.get('macro'),
@@ -866,7 +911,7 @@ def render_deep_report(result,snapshot):
                 lines += ['그 밖의 재확인 조건', '',
                           *('- ' + esc(check) for check in remaining), '']
             checks = []
-            lines += ['<details><summary>교차 검토 상세 표 접기</summary>', '']
+            lines += ['<details><summary>교차 검토 상세 표 펼치기</summary>', '']
             for rows in comparisons:
                 lines += ['| 구분 | 해석·전달 경로 | 반대 설명 | 다음 확인 | 근거 |', '|---|---|---|---|---|']
                 for label, claim, counter, check, ids in rows:
@@ -910,11 +955,14 @@ def render_deep_report(result,snapshot):
         lines+=['','</details>','']
     lines += technical_summary(result)
     lines += usage_summary_lines(result)
-    lines+=['## 수집·분석 한계','',*('- '+esc(w) for w in list(dict.fromkeys(result['warnings']+deep.get('limits',[])))),'',
+    limits = list(dict.fromkeys(result['warnings'] + deep.get('limits', [])))
+    lines+=['## 수집·분석 한계','',
+            f'<details><summary>수집·분석 한계 원문 {len(limits)}건 보기</summary>', '',
+            *('- '+esc(w) for w in limits), '', '</details>', '',
             '## 전체 근거 목록','', '공시 접수 목록은 본문 분석 근거와 구분됩니다. 전체 원문 발췌와 계산 입력은 동일 실행의 reports/*.json에 보존됩니다. 아래는 출처 색인입니다.','']
     for s in result['sources']:
         url=s['url'].replace(' ','%20').replace('(','%28').replace(')','%29')
         lines+=[f"<a id=\"{s['id'].lower()}\"></a>", '', f"### {s['id']} · {esc(s['title'])}",'',
-                f"[{esc(s['provider'])}]({url}) / {esc(s.get('content_scope',s['kind']))}",'',
-                '자료 날짜: '+esc(s.get('observed_at') or s.get('observation_period') or '미확인')+' / 수집: '+esc(s.get('retrieved_at')),'']
+                f"[{esc(s['provider'])}]({url}) / {esc(s.get('content_scope',s['kind']))}" +
+                ' · 자료 날짜: '+esc(s.get('observed_at') or s.get('observation_period') or '미확인')+' / 수집: '+esc(s.get('retrieved_at')),'']
     return '\n'.join(lines)+'\n'

@@ -18,6 +18,7 @@ SEC_TAGS = {
     'operating_income': ['us-gaap:OperatingIncomeLoss', 'ifrs-full:ProfitLossFromOperatingActivities'],
     'net_income': ['us-gaap:ProfitLoss', 'us-gaap:NetIncomeLoss', 'ifrs-full:ProfitLoss'],
     'gross_profit': ['us-gaap:GrossProfit', 'ifrs-full:GrossProfit'],
+    'cost_of_revenue': ['us-gaap:CostOfRevenue'],
     'operating_cashflow': ['us-gaap:NetCashProvidedByUsedInOperatingActivities',
                            'ifrs-full:CashFlowsFromUsedInOperatingActivities'],
     'ppe_purchases': ['us-gaap:PaymentsToAcquirePropertyPlantAndEquipment',
@@ -39,9 +40,17 @@ INSTANT = {'cash', 'assets', 'liabilities', 'equity', 'current_assets', 'current
 SEC_PERIODIC_FORMS = ('10-K', '10-Q', '20-F', '40-F',
                       '10-K/A', '10-Q/A', '20-F/A', '40-F/A')
 SEC_REGISTRATION_FORMS = ('S-1', 'S-1/A', 'F-1', 'F-1/A')
-SEC_FINANCIAL_FORMS = SEC_PERIODIC_FORMS + SEC_REGISTRATION_FORMS
+SEC_INTERIM_FORMS = ('6-K', '6-K/A')
+SEC_FINANCIAL_FORMS = SEC_PERIODIC_FORMS + SEC_INTERIM_FORMS + SEC_REGISTRATION_FORMS
+
+def sec_form_rank(record):
+    # Tagged interim disclosures are usable, but periodic reports supersede
+    # them for the same period; registrations remain the last resort.
+    if record.get('registration_statement'):
+        return 2
+    return 1 if record.get('form') in SEC_INTERIM_FORMS else 0
 LABELS = {'revenue': '매출액', 'operating_income': '영업이익', 'net_income': '당기순이익',
-          'gross_profit': '매출총이익', 'operating_cashflow': '영업현금흐름',
+          'gross_profit': '매출총이익', 'cost_of_revenue': '매출원가', 'operating_cashflow': '영업현금흐름',
           'ppe_purchases': '유형자산 취득 현금유출', 'cash': '현금및현금성자산',
           'assets': '자산총계', 'liabilities': '부채총계', 'equity': '자본총계',
           'current_assets': '유동자산', 'current_liabilities': '유동부채', 'inventory': '재고자산'}
@@ -51,6 +60,7 @@ DART_NAMES = {
     'net_income': ['당기순이익', '당기순이익(손실)', '분기순이익', '분기순이익(손실)',
                    '반기순이익', '반기순이익(손실)'],
     'gross_profit': ['매출총이익', '매출총이익(손실)'],
+    'cost_of_revenue': [],  # exact SEC concept only; no inferred DART alias
     'operating_cashflow': ['영업활동현금흐름', '영업활동으로인한현금흐름', '영업활동으로부터의현금흐름'],
     'ppe_purchases': ['유형자산의취득', '유형자산취득'],
     'cash': ['현금및현금성자산'], 'assets': ['자산총계'], 'liabilities': ['부채총계'],
@@ -100,6 +110,10 @@ def sec_records(payload, symbol, currency='USD', cutoff=None):
                     end, filed = iso(row['end']).isoformat(), iso(row['filed']).isoformat()
                     if filed > cutoff or end > cutoff or row.get('form') not in SEC_FINANCIAL_FORMS:
                         continue
+                    # Only exact standard IFRS concepts in a tagged foreign
+                    # issuer interim report. Untagged exhibits stay excerpts.
+                    if row.get('form') in SEC_INTERIM_FORMS and taxonomy != 'ifrs-full':
+                        continue
                     start = row.get('start')
                     basis = 'instant' if metric in INSTANT and not start else duration_basis(start, end) if start else None
                     value = number(row.get('val'))
@@ -116,20 +130,15 @@ def sec_records(payload, symbol, currency='USD', cutoff=None):
                     continue
     records = []
     for key, items in candidates.items():
-        # Prefer exact concept priority. Within that concept a
-        # periodic report (10-K/10-Q/20-F/40-F, incl. amendments)
-        # always supersedes a registration statement (S-1/F-1) for
-        # the same period, regardless of filing date: a late S-1/A
-        # must not overwrite the audited periodic value for a period
-        # the issuer has since reported periodically. Only when no
-        # periodic value exists does the latest registration filing
-        # stand; within the winning kind, the latest filing wins
-        # (restatements).
-        priority = min(x[0] for x in items)
-        same = [r for p, r in items if p == priority]
-        periodic = [r for r in same if not r.get('registration_statement')]
-        if periodic:
-            same = periodic
+        # Form precedence applies across standard concept aliases. A
+        # preferred tag from an older registration cannot mask a subsequent
+        # periodic disclosure under another accepted standard concept.
+        rank = min(sec_form_rank(r) for _, r in items)
+        top = [(p, r) for p, r in items if sec_form_rank(r) == rank]
+        priority = min(p for p, _ in top)
+        if any(p < priority for p, _ in items):
+            warnings.append(f'{symbol} {key[0]} {key[2]}: 공시 양식 우선순위로 다른 표준 계정 태그 선택; 태그 간 의미 차이 확인 필요')
+        same = [r for p, r in top if p == priority]
         latest = max(r['filed'] for r in same)
         same = [r for r in same if r['filed'] == latest]
         if len({decimal(r['value']) for r in same}) != 1:
@@ -224,16 +233,21 @@ def registration_mismatch(a, b):
     so a DART/SEC pair is a provider difference (already excluded by
     the comparability keys), not a form mismatch.
     """
-    return bool(a.get('registration_statement')) != bool(b.get('registration_statement'))
+    return sec_form_rank(a) != sec_form_rank(b)
 
 
 def form_mismatch_note(a, b):
     """Display note for a comparison spanning S-1 vs periodic forms."""
     if not registration_mismatch(a, b):
         return None
-    return (f"공시 양식 차이: 한쪽은 상장 전 등록신고서({a.get('form') if a.get('registration_statement') else b.get('form')}), "
-            f"다른 쪽은 정기보고서({b.get('form') if a.get('registration_statement') else a.get('form')}) 기준입니다. "
-            '공모·프로포마 조정과 자본구조 변경이 비교에 섞일 수 있습니다.')
+    def describe(row):
+        if row.get('registration_statement'):
+            return f"상장 전 등록신고서({row.get('form')})"
+        if row.get('form') in SEC_INTERIM_FORMS:
+            return f"외국 발행사 수시·중간보고({row.get('form')})"
+        return f"정기보고서({row.get('form')})"
+    return (f"공시 양식 차이: {describe(a)}와 {describe(b)} 기준입니다. "
+            '재무보고 범위·공모·프로포마 조정과 자본구조 변경이 비교에 섞일 수 있습니다.')
 
 
 def deduplicate_records(records):
@@ -245,9 +259,9 @@ def deduplicate_records(records):
         # arrive merged from several collections: a periodic report
         # supersedes a registration statement for the same period
         # regardless of filing date; latest wins within the kind.
-        periodic = [r for r in rows if not r.get('registration_statement')]
-        if periodic:
-            rows = periodic
+        def rank_key(r): return (sec_form_rank(r), r.get('source_kind') == 'official_interim_table')
+        rank = min(rank_key(r) for r in rows)
+        rows = [r for r in rows if rank_key(r) == rank]
         latest = max(r['filed'] for r in rows)
         rows = [r for r in rows if r['filed'] == latest]
         if len({decimal(r['value']) for r in rows}) != 1:
@@ -261,9 +275,9 @@ def financial_evidence(records, symbol, cik=None):
     """Group short facts by exact filing and period. Each value gets a real citation."""
     groups, sources = defaultdict(list), []
     for r in records:
-        groups[tuple(r.get(k) for k in ('provider','accession','start','end','basis','scope','unit','form'))].append(r)
-    for (provider, acc, start, end, basis, scope, unit, form), rows in sorted(groups.items(), key=lambda kv: kv[0][3], reverse=True):
-        url = ('https://www.sec.gov/Archives/edgar/data/' + str(int(cik)) + '/' + acc.replace('-','') + '/' + acc + '-index.html') if provider == 'SEC' else 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=' + acc
+        groups[tuple(r.get(k) for k in ('provider','accession','start','end','basis','scope','unit','form','source_url'))].append(r)
+    for (provider, acc, start, end, basis, scope, unit, form, source_url), rows in sorted(groups.items(), key=lambda kv: kv[0][3], reverse=True):
+        url = source_url or ('https://www.sec.gov/Archives/edgar/data/' + str(int(cik)) + '/' + acc.replace('-','') + '/' + acc + '-index.html') if provider == 'SEC' else 'https://dart.fss.or.kr/dsaf001/main.do?rcpNo=' + acc
         # Split groups to keep content under common.evidence's 1600-character bound.
         for offset in range(0,len(rows),2):
             batch = rows[offset:offset+2]
@@ -272,17 +286,18 @@ def financial_evidence(records, symbol, cik=None):
                         form=form,
                         registration_statement=bool(batch[0].get('registration_statement')),
                         source_note=('상장 전 등록신고서 재무; 상장 후 정기보고서가 아님'
-                                     if batch[0].get('registration_statement') else None),
+                                     if batch[0].get('registration_statement') else 'SEC 6-K 중간 재무공시; 정기보고서와 구분' if form in SEC_INTERIM_FORMS else None),
                         period_label=('3개월 단일분기' if basis=='quarter' else ('누적 '+str(((iso(end).year-iso(start).year)*12+iso(end).month-iso(start).month+1))+'개월' if basis=='ytd' else '연간' if basis=='annual' else '기말 시점')),
-                        facts=[{**{k:r.get(k) for k in ('metric','value','tag','amount_field')},
+                        facts=[{**{k:r.get(k) for k in ('metric','value','tag','amount_field','source_row','source_header') if k in r or k == 'amount_field'},
                                 'display': (str((decimal(r['value'])/decimal('100000000')).quantize(decimal('0.01')))+' 억 '+unit) if unit=='KRW' else (str((decimal(r['value'])/decimal('1000000')).quantize(decimal('0.01')))+' million '+unit)} for r in batch])
             content = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
             if len(content) > 1500:
                 raise ValueError('financial evidence chunk too large')
             s = evidence(provider, f'{symbol} 재무수치 {end} {basis} {offset//2+1}', url,
                          content, batch[0]['filed']+'T00:00:00+00:00', kind='financial', symbols=[symbol],
-                         primary=True, content_scope='API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함',
-                         period_end=end, period_start=start, basis=basis, accession=acc)
+                         primary=True, content_scope=('공식 6-K 미감사 연결 중간재무표; EUR 천 단위를 기본 단위로 환산. 유형자산 취득 현금유출은 표시된 음수 지출의 크기.' if source_url else 'API 재무수치; 공시일은 날짜 정밀도, 현재 조회 수정치 포함'),
+                         period_end=end, period_start=start, basis=basis, accession=acc,
+                         **({'source_kind': 'official_interim_table'} if source_url else {}))
             sources.append(s)
             for r in batch:
                 r['evidence_id'] = s['id']
@@ -477,6 +492,25 @@ def compute_metrics(records, symbol, warnings=None):
             else:
                 warn(f"{symbol} {a['end']} {a['basis']}: {label} 미계산 — "
                      '같은 계정·기간 유형의 비교 기간 매출이 없거나 모호합니다.')
+    # Gross margin can be calculated from exact standard revenue and cost
+    # facts in the same SEC filing, not from an invented GrossProfit tag.
+    # Different accessions can differ by restatement or accounting scope.
+    derived_gross = set()
+    for revenue in latest.values():
+        if revenue['metric'] != 'revenue' or revenue['provider'] != 'SEC' or not revenue['tag'].startswith('us-gaap:'):
+            continue
+        if (('gross_profit', revenue['basis'], revenue['unit'], revenue['scope']) in latest
+                or decimal(revenue['value']) <= 0):
+            continue
+        cost = pair(revenue, 'cost_of_revenue')
+        if (not cost or cost['tag'] != 'us-gaap:CostOfRevenue' or cost['accession'] != revenue['accession']
+                or cost['filed'] != revenue['filed'] or decimal(cost['value']) < 0):
+            continue
+        emit('gross_margin','매출총이익률(매출액-매출원가 계산)',revenue,cost,
+             (decimal(revenue['value'])-decimal(cost['value'])) / decimal(revenue['value'])*100,
+             '%','(revenue-cost_of_revenue)/revenue*100',
+             note='같은 SEC 공시의 매출액과 매출원가로 계산; 공식 매출총이익 태그나 공표 비율 아님')
+        derived_gross.add((revenue['basis'],revenue['unit'],revenue['scope']))
     # Numerator side absent entirely: a denominator with no paired
     # numerator is the same blank from the other side. Only when the
     # numerator metric has no latest row on this basis/unit/scope at
@@ -486,6 +520,14 @@ def compute_metrics(records, symbol, warnings=None):
             if a['metric'] != den:
                 continue
             if (num, a['basis'], a['unit'], a['scope']) in latest:
+                continue
+            if name == 'gross_margin' and (a['basis'],a['unit'],a['scope']) in derived_gross:
+                continue
+            if name == 'cash_conversion' and decimal(a['value']) <= 0:
+                detail = '순손실이라' if decimal(a['value']) < 0 else '순이익 0이라'
+                warn(f"{symbol} {a['end']} {a['basis']}: {label}(현금전환비율) 미계산 — "
+                     f"{detail} 분모가 양수가 아니어서 현금전환비율은 적용 대상이 아닙니다 "
+                     f"(분모 {LABELS.get(den, den)} {a['value']} {a['unit']}; 분자 미확보).")
                 continue
             warn(f"{symbol} {a['end']} {a['basis']}: {label} 미계산 — "
                  f"같은 기간·기준의 짝 입력 {LABELS.get(num, num)}이(가) 없습니다 "
@@ -521,9 +563,10 @@ def financial_summaries(records,symbol):
                 registration_statement=any(r.get('registration_statement') for r in candidate),
                 facts=[{'metric':r['metric'],'value':r['value'],'filed':r['filed'],
                         'form':r.get('form'),
-                        'registration_statement':bool(r.get('registration_statement'))}
+                        'registration_statement':bool(r.get('registration_statement')),
+                        **({'source_kind':'official_interim_table'} if r.get('source_kind')=='official_interim_table' else {})}
                        for r in candidate],
-                note=('공식 API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.'
+                note=(('공식 공시표·API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.' if any(r.get('source_kind')=='official_interim_table' for r in candidate) else '공식 API 값을 코드로 재배열; 원자료의 공시일·계정·출처를 별도 보존. 빈 계정은 0이 아님.')
                       + (' 상장 전 등록신고서 재무 포함; 정기보고서와 양식이 다릅니다.'
                          if any(r.get('registration_statement') for r in candidate) else ''))),
                 ensure_ascii=False,separators=(',',':'))

@@ -68,11 +68,11 @@ export function PortfolioScenariosSection({ data }: { data: PortfolioScenarios }
     <div className="mt-3 space-y-2 text-xs leading-relaxed text-slate-600">
       {data.reason && <p className="font-medium text-slate-800">{data.reason}</p>}
       <p>P10과 P90은 하위·상위 10% 경계입니다. 손실 비율은 각 기간 말 평가액 기준입니다.</p>
-      <p>보유 기준 {asOf(data.snapshot_as_of)} · 평가 갱신 {asOf(data.valuation_at)}
+      <p>보유 기준 {asOf(data.snapshot_as_of)} · 평가 계산 시각 {asOf(data.valuation_at)}
         {" · "}보고서 기준 {asOf(data.report_as_of)} (KST) · 기준 통화 {data.currency}</p>
       <p>커버리지 {data.coverage_pct === null ? "미확인" : percent.format(data.coverage_pct / 100)}
         {" "}({data.coverage_scope} 대비 최근 완료월 수익률 확인 비중).
-        {" "}스냅샷 밖 현금과 기타 자산의 비중은 확인할 수 없습니다.</p>
+        {" "}스냅샷 밖 현금과 기타 자산의 비중은 확인할 수 없습니다. 일별 기술 지표 산출과 별개로 조정종가 또는 월말 환율이 부족하면 시나리오는 계산하지 않습니다.</p>
       <p>마지막 완료월 {data.last_completed_month ?? "미확인"} (UTC).
         {" "}월말 직전 {data.settings.month_end_lag_days}일 이내 마지막 가격·환율 관측 사용.
         {data.history_start && ` 공통 월말 관측 ${data.history_start}~${data.history_end} · 월수익률 ${data.history_months}개월.`}</p>

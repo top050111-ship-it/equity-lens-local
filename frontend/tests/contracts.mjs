@@ -68,6 +68,12 @@ try {
  assert.equal(reportHeadline(partialReasons), "부분 완료");
  const preliminary = reportSchema.parse({...partialReasons, partial_reasons:[], preliminary:true});
  assert.equal(reportHeadline(preliminary), "부분 완료 · 기술적 분석 진행 중");
+ // The panel's all-complete statement must share the same gate as the
+ // headline, rather than using only section rows from a legacy report.
+ const panelSource = fs.readFileSync(path.join(root,"src/components/research-console.tsx"),"utf8");
+ assert.match(panelSource,/!missing\.length && mainReportComplete\(report\) && \(/);
+ assert.equal(mainReportComplete(preliminary), false);
+
  const usage = reportSchema.parse({...legacy, usage:{backend:"codex",requested_models:["default"],
    response_models:[],calls:3,failed_calls:0,input_tokens:100,output_tokens:50,
    provider_cost_usd:null,accounted_cost_usd:null,unpriced_calls:3}});
@@ -96,6 +102,14 @@ try {
  // is rejected with the reason and the alternative.
  const hostedRow = {symbol:'FAMALPHA',name:'FAMALPHA',market:'NASDAQ',currency:'USD',
    asset_type:'auto',price_source:'사용자 입력',price_at:at,price_quality:'입력 기준일'};
+ const refreshedSnapshot = snapshotSchema.parse({as_of:at,valuation_at:at,calculated_equity_value_krw:"300000",
+   valuation_status:"reference_only",fx_refresh_status:"failed",
+   fx:{midRate:1500,validFrom:at,validUntil:null,source:"사용자 입력"},
+   positions:[{...hostedRow,quantity:2,price:100,value_krw:300000,price_refresh_status:"failed"}]});
+ assert.equal(refreshedSnapshot.valuation_status,"reference_only");
+ assert.equal(refreshedSnapshot.fx_refresh_status,"failed");
+ assert.equal(refreshedSnapshot.fx.midRate,1500);
+ assert.equal(refreshedSnapshot.positions[0].price_refresh_status,"failed");
  const valueSnapshot = snapshotSchema.parse({as_of:at,valuation_at:at,basis:'value',
    calculated_equity_value_krw:'300000',positions:[{...hostedRow,value_krw:'300000',weight_pct:100}]});
  assert.deepEqual(valueSnapshot.positions.map(p=>[p.quantity,p.price,p.value_krw,p.weight_pct]),
@@ -288,6 +302,9 @@ try {
  assert.throws(()=>crossReviewDiagnosticSchema.parse(
    {status:"empty",empty_reasons:"없음"}));
  // Source-nature labels mirror backend research_render.source_nature.
+ assert.equal(sourceNatureLabel({kind:"financial",primary:true,
+   content_scope:"공식 6-K 미감사 연결 중간재무표"}),
+   "공식 공시 중간재무표 수치 · primary");
  assert.equal(sourceNatureLabel({kind:"financial",primary:true}),
    "공식 재무 API 수치 · primary");
  assert.equal(sourceNatureLabel({kind:"calculation",primary:false}),

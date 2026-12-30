@@ -115,5 +115,6 @@ class NaverFallbackTests(TestCase):
             patch('price_history_sources.request', side_effect=NetworkError(403)),
         ):
             unavailable = refresh_public_prices(original, config())
-        self.assertEqual(unavailable['positions'], original['positions'])
+        self.assertEqual(unavailable['positions'], [{**p, 'price_refresh_status': 'failed'}
+                                                   for p in original['positions']])
         self.assertTrue(any('네이버 대체 시세 실패' in note for note in unavailable['snapshot_warnings']))

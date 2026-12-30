@@ -27,7 +27,8 @@ export function PortfolioReview({raw, onSource}: {raw:unknown; onSource?:(ids:st
       <div><dt>유효 종목 수</dt><dd>{data.effective_holdings.toFixed(2)}개</dd></div>
       <div><dt>종목·거시 모두 통과</dt><dd>{pct(coverage.both)}</dd></div>
     </dl>
-    <p>비중 기준 검토 범위 · 종목 {pct(coverage.issuer)} · 거시 연결 {pct(coverage.macro_link)} · 기술 지표 산출 {pct(coverage.technical)}</p>
+    <p>비중 기준 검토 범위 · 논점 1개 이상 통과 종목 {pct(coverage.issuer)} · 거시 연결 {pct(coverage.macro_link)} · 기술 지표 산출 {pct(coverage.technical)}</p>
+    <p>표시 비중은 보고서 입력 시세·환율 기준 참고치입니다. 갱신 실패 시 현재 비중이 아닙니다. 논점 1개 이상 통과한 종목 비중은 주제 전체 검토율이 아니며, 기술 지표 산출 비중은 일부 지표만 계산된 종목도 포함하며 수익률 시나리오 커버리지와 별개입니다.</p>
     {gap && <p className="review-note">검토가 덜 된 종목 중 비중이 가장 큰 종목은 {gap.symbol}({pct(gap.weight_pct)})입니다.
       {" "}{[!gap.issuer && "종목 논점", !gap.macro_link && "거시 연결"].filter(Boolean).join("·")} 근거를 확인하세요.</p>}
     <p>유효 종목 수는 집중도(HHI {data.hhi.toFixed(4)}, 비중 제곱 합)의 역수입니다. ETF 내부 중복과 상관관계는 미반영입니다.</p>

@@ -176,6 +176,9 @@ def _component_context_ok(text, value):
     if value != value.to_integral_value():
         return False
     token = str(int(value))
+    # Full dates have already been separately verified; their components
+    # must not disqualify a second valid prose year/quarter token.
+    text = re.sub(r'(?<!\d)\d{4}-\d{2}(?:-\d{2}(?:T[\d:.+Z-]+)?)?(?![\d-])', ' ', text)
     occurrences = list(re.finditer(r'(?<![\d.])' + token + r'(?![\d.])', text))
     if not occurrences:
         return False
@@ -190,12 +193,55 @@ def _component_context_ok(text, value):
     return True
 
 
-def numeric_issues(text, sources):
+def normalize_abbreviated_dates(text, reference_dates):
+    """Normalize Korean month/day shorthand only against cited calendar dates.
+
+    Return unresolved tokens as explicit errors rather than licensing a
+    month/day digit as an unrelated amount. A repeated day inherits the
+    immediately preceding calendar month, not an arbitrary source date.
+    """
     text = normalize_date_mentions(text)
+    years = {d[:4] for d in reference_dates}
+    unresolved = set()
+
+    def month_day(match):
+        month, day = int(match[1]), match[2]
+        suffix = f'-{month:02d}' + (f'-{int(day):02d}' if day else '')
+        candidates = {d[:10 if day else 7] for d in reference_dates
+                      if d[:10 if day else 7].endswith(suffix)
+                      and len(d) >= (10 if day else 7)}
+        # An immediately preceding explicit date anchors the year of a
+        # subsequent abbreviated mention within the same sentence.
+        previous = re.split(r'[.!?\n]', text[:match.start()])[-1]
+        anchors = DATE_TOKEN.findall(previous)
+        if anchors:
+            candidates = {d for d in candidates if d[:4] == anchors[-1][:4]}
+        if len(candidates) == 1:
+            return next(iter(candidates))
+        if not candidates and len(years) == 1:
+            return next(iter(years)) + suffix
+        unresolved.add(match[0])
+        return match[0]
+
+    text = re.sub(r'(?<![\d\w])([0-9]{1,2})\s*월(?:\s*([0-9]{1,2})\s*일(?!\s*(?:간|동안)))?',
+                  month_day, text)
+    # Handle e.g. 12월 28일과 24일 (including an explicit year on the first
+    # date). Only a short list connector, not a temporal duration, qualifies.
+    repeated = re.compile(r'(\d{4}-\d{2}-\d{2})(\s*(?:과|와|및|,|·|부터|[~∼–—-])\s*)(\d{1,2})\s*일(?!\s*(?:간|동안))')
+    while True:
+        updated = repeated.sub(lambda m: m[1]+m[2]+m[1][:8]+m[3].zfill(2), text)
+        if updated == text:
+            break
+        text = updated
+    return text, unresolved
+
+
+def numeric_issues(text, sources):
     reference = normalize_date_mentions(' '.join(source_text(s) for s in sources))
     dates = cited_calendar_dates(reference)
+    text, unresolved = normalize_abbreviated_dates(text, dates)
     allowed = dates | {value[:7] for value in dates}
-    missing_dates = set(DATE_TOKEN.findall(text)) - allowed
+    missing_dates = (set(DATE_TOKEN.findall(text)) - allowed) | unresolved
     components = set()
     for source in sources:
         for value in cited_calendar_dates(normalize_date_mentions(source_text(source))):
@@ -534,6 +580,18 @@ def prohibited_expression_issues(text, sources):
         sentence = sentence.strip()
         if not sentence:
             continue
+        # The report verifier concatenates subject + a labelled, code-
+        # restored observation. A verified source sentence carrying a
+        # trading verb (e.g. prospectus fee language) is not advice.
+        # Check the generated subject independently, and exempt only the
+        # entire copied suffix, never a partly copied or paraphrased claim.
+        observed = re.match(r'^(.*?)(?:\[[A-Za-z0-9.]+\]\s*)?(?:(?:기업|거시)\s*)?관측\s*:\s*(.+)$', sentence)
+        if observed:
+            fragment = _squash(observed[2]).rstrip('.')
+            if len(fragment) >= 12 and any(fragment in ref for ref in references):
+                sentence = observed[1].strip()
+                if not sentence:
+                    continue
         # A sentence copied verbatim from a source (code-restored
         # observation, filing excerpt) is quotation, not the model's claim.
         squashed = _squash(sentence).rstrip('.')
@@ -739,6 +797,7 @@ def review_contradicts_support(reason):
 def indicator_issues(text, sources):
     text=normalized_digits(text)
     issues = []
+    indicator_series = {source_json(s).get('series_id') for s in sources if source_json(s).get('observations')}
     for source in sources:
         data = source_json(source)
         sid = data.get('series_id')
@@ -750,15 +809,29 @@ def indicator_issues(text, sources):
         if sid in ('DGS2', 'DGS5', 'DGS10', 'DGS30') and re.search(r'(?:미국\s*)?(?:2|5|10|30)년물\s*(?:정책금리|기준금리)', text):
             issues.append('국채금리를 정책금리로 표시함')
         # Reject a complete observed-date/value mismatch even when both occur elsewhere in the series.
-        dates = [value for value in DATE_TOKEN.findall(normalize_date_mentions(text)) if len(value)==10]
+        normalized_text, _ = normalize_abbreviated_dates(text, cited_calendar_dates(normalize_date_mentions(source_text(source))))
+        dates = [value for value in DATE_TOKEN.findall(normalized_text) if len(value)==10]
         if len(dates) == 1:
             row = next((r for r in obs if r.get('date') == dates[0]), None)
-            values = numeric_tokens(text)
+            values = numeric_tokens(normalized_text)
             if str(data.get('units','')).casefold() == 'percent':
                 # '10년물' and '전년 대비' are descriptors, not observations in percent.
                 values = {decimal(value.replace(',','')) for value in
                           re.findall(r'([-+]?\d[\d,]*(?:\.\d+)?)\s*(?:%|퍼센트)(?!\s*포인트)',text)}
             if row and values and decimal(row['value']) not in values:
+                issues.append('지표 대상 날짜와 관측값이 일치하지 않음')
+        # Repeated explicit date/value pairs must be checked individually;
+        # a set of valid dates and values cannot license swapping the pairs.
+        # Only direct pairs (date = value or date 금리/지수/실업률 value)
+        # get deterministic attribution; more complex prose still goes to
+        # semantic review.
+        observed_by_date = {r['date']: decimal(r['value']) for r in obs}
+        for pair in re.finditer(
+                r'(\d{4}-\d{2}-\d{2})(?:\s*[=·:]\s*|(?:에(?:는)?|\s*기준(?:으로)?)\s+(?:(?:(?:국채)?금리|지수|실업률|스프레드)(?:는|이|가|은)?\s+)?|\s+(?:(?:국채)?금리|지수|실업률|스프레드)(?:는|이|가|은)?\s+)'
+                r'([-+]?\d[\d,]*(?:\.\d+)?)(?![\d.])', normalized_text):
+            day, raw_value = pair.groups()
+            if (len(indicator_series) == 1 and day in observed_by_date
+                    and decimal(raw_value.replace(',', '')) != observed_by_date[day]):
                 issues.append('지표 대상 날짜와 관측값이 일치하지 않음')
         frequency = str(data.get('frequency', '')).lower()
         duration = re.search(r'(\d+)\s*일\s*(?:간|동안)',text)
@@ -780,6 +853,9 @@ METRIC_WORDS = {
     'operating_cashflow': r'영업\s*현금\s*흐름', 'inventory': r'재고(?:자산)?',
     'cash': r'현금(?:및현금성자산|성자산|잔액)', 'ppe_purchases': r'유형자산\s*취득',
     'operating_margin': r'영업이익률', 'gross_margin': r'매출총이익률',
+    # The entire code-calculated proxy label (including its formula) owns
+    # the following amount, not the nested PPE input account.
+    'fcf_ppe_proxy': r'(?:FCF\s*참고치(?:\s*\([^()]{1,80}\))?|차감한\s*FCF\b)',
 }
 CHANGE = re.compile(r'(증가|상승|확대|개선|감소|하락|축소|악화)(?:했|됐|되었|하였다|했다|세를\s*보였)|'
                     r'(늘었|줄었|올랐|내렸)')
@@ -877,7 +953,8 @@ MONEY_SCALE = {'억':100000000,'조':10**12,'백만':10**6,'천':1000,'만':1000
 METRIC_ENGLISH = {'revenue':'revenue|sales','operating_income':'operating income|operating loss',
                   'net_income':'net income|net loss','operating_cashflow':'operating activities|operating cash flow',
                   'inventory':'inventor','cash':'cash','ppe_purchases':'capital expenditure',
-                  'operating_margin':'operating margin','gross_margin':'gross margin'}
+                  'operating_margin':'operating margin','gross_margin':'gross margin',
+                  'fcf_ppe_proxy':'free cash flow proxy'}
 
 
 def period_value_issues(sentence, metric, rows, labels):

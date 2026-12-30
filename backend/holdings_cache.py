@@ -215,6 +215,7 @@ class CachedToss(Toss):
                 notes.append('토스 시세 갱신 실패 (' + type(exc).__name__ + '); 저장 가격과 기존 시각 유지.')
                 prices = {}
             for p in batch:
+                p['price_refresh_status'] = 'failed'
                 tick = prices.get(p['symbol'])
                 try:
                     if not isinstance(tick, dict):
@@ -226,10 +227,12 @@ class CachedToss(Toss):
                     old, new = stamp(p.get('price_at')), stamp(at)
                     if old and new and new < old:
                         raise ValueError('older quote')
-                    p.update(price=str(price), price_at=at, price_source='Toss REST · 저장 수량 기준')
+                    p.update(price=str(price), price_at=at, price_source='Toss REST · 저장 수량 기준',
+                             price_refresh_status='quote')
                 except (KeyError, TypeError, ValueError, AttributeError):
                     notes.append(p['symbol'] + ': 새 시세 확보 불가; 저장 가격·시각 유지.')
         if any(p['currency'] == 'USD' for p in rows):
+            snapshot['fx_refresh_status'] = 'failed'
             try:
                 fx = self.get('/api/v1/exchange-rate', {'baseCurrency': 'USD', 'quoteCurrency': 'KRW'})
                 if not isinstance(fx, dict) or decimal(fx['midRate']) <= 0:
@@ -241,7 +244,8 @@ class CachedToss(Toss):
                 old_at=stamp((snapshot.get('fx') or {}).get('validFrom'))
                 new_at=stamp(fx.get('validFrom'))
                 if old_at and new_at and new_at<old_at:raise ValueError('older FX')
-                snapshot['fx'] = fx
+                snapshot['fx'] = {**fx, 'source': 'Toss REST USD/KRW'}
+                snapshot['fx_refresh_status'] = 'quote'
             except Exception as exc:
                 notes.append('토스 환율 갱신 실패 (' + type(exc).__name__ + '); 저장 환율로 계산한 참고치.')
         snapshot['snapshot_warnings'] = list(dict.fromkeys(notes))

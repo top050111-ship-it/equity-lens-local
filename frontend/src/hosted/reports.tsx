@@ -90,12 +90,18 @@ function Deep({value}: {value: NonNullable<SavedReport["deep"]>}) {
   return <section className="card">
     <div className="card-title"><h2>심층 분석</h2><span className="tag">{statusLabel[value.status] ?? value.status}</span></div>
     {partial.length > 0 && <div className="alert" role="status">
-      <strong>{data.complete ? "확인 사항" : "부분 완료 사유"}</strong>
-      <ul>{partial.map((reason, index) => <li key={index}>{reason}</li>)}</ul>
+      <details>
+        <summary>{data.complete ? "확인 사항" : "부분 완료 사유 및 수집 참고 사항"} {partial.length}건 보기</summary>
+        <ul>{partial.map((reason, index) => <li key={index}>{reason}</li>)}</ul>
+      </details>
     </div>}
     {!!collectionDiagnosticLines(data).length && <div>
-      {collectionDiagnosticLines(data).map(line =>
-        <p key={line} className="muted">{line}</p>)}
+      <p className="muted">{collectionDiagnosticLines(data)[0]}</p>
+      {collectionDiagnosticLines(data).length > 1 && <details>
+        <summary>공급처별 수집 진단 보기</summary>
+        {collectionDiagnosticLines(data).slice(1).map((line, index) =>
+          <p key={index} className="muted">{line}</p>)}
+      </details>}
     </div>}
     {!!crossReviewDiagnosticLines(data).length && <div>
       {crossReviewDiagnosticLines(data).map(line =>

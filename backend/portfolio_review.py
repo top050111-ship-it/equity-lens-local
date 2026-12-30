@@ -7,6 +7,7 @@ from collections import defaultdict
 from decimal import Decimal
 
 from common import decimal, stamp
+from broker import MARKET_FX_SOURCES
 
 ONE = Decimal(1)
 HUNDRED = Decimal(100)
@@ -109,7 +110,8 @@ def _review(result, snapshot):
         expires = stamp(fx.get('validUntil'))
         if fx_at and fx_at > report_at:
             raise Unavailable('보고서 작성 이후의 환율이 포함되어 있습니다.')
-        if not fx_at or not expires or expires < report_at:
+        if (fx.get('source') not in MARKET_FX_SOURCES or snapshot.get('fx_refresh_status') == 'failed'
+                or not fx_at or not expires or expires < report_at):
             notes.append('환율 관측 시각·유효기간 미확인 또는 만료로 원화 비중은 참고치입니다.')
 
     companies = {c['symbol']: c for c in deep.get('companies', [])}

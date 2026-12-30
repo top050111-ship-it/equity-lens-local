@@ -39,7 +39,7 @@ def md(value):
 def render_snapshot(snapshot, demo=False):
     lines = ['# ' + ('[가상 샘플] ' if demo else '') + '포트폴리오 현황', '',
              '보유 내역 기준: ' + snapshot['as_of'],
-             '평가 갱신: ' + snapshot['valuation_at'], '', snapshot['scope'], '',
+             '평가 계산 시각: ' + snapshot['valuation_at'], '', snapshot['scope'], '',
              '주식 평가액 참고치: ' + f"{decimal(snapshot['calculated_equity_value_krw']):,.0f}" + ' KRW',
              '환율: USD/KRW 매매기준율 적용. 수수료·세금·현금 제외.',
              '실시간 연결 상태: ' + snapshot.get('stream_status', 'WebSocket 미사용; REST 조회'), '',

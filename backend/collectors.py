@@ -14,13 +14,13 @@ from threading import local
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlencode, quote
+from urllib.parse import urlencode, quote, urlsplit
 from defusedxml import ElementTree as ET
 from common import (NetworkError, evidence, plain, now, stamp, age_seconds, decimal,
                     freshness, provider_gate)
 from common import request as _transport_request
 from broker import yahoo_symbol
-from price_history_sources import NAVER_KR, NAVER_US, fetch_naver_quote
+from price_history_sources import NAVER_KR, NAVER_US, NASDAQ, fetch_naver_quote
 
 # Yahoo rejects the previous bare ``User-Agent: EquityLens/1.0`` far more
 # aggressively than a normal browser request (2026-12-11 run: every Yahoo
@@ -207,12 +207,10 @@ def _yahoo_fetch(symbol, news_count=8, *, news_only=False, emit=None):
             info = rows[0]['meta'] if rows else {}
             # Identity: a response naming another instrument or the wrong
             # currency for a Korean listing is not this symbol's quote.
-            # Known limitation: when meta.symbol is absent the identity
-            # check cannot run and the quote is accepted on the
-            # request URL + currency alone.
+            # URL and currency alone do not establish listing identity.
             meta_symbol = info.get('symbol')
-            if meta_symbol is not None and str(meta_symbol).upper() != str(symbol).upper():
-                raise ValueError('chart symbol mismatch')
+            if not isinstance(meta_symbol, str) or meta_symbol.upper() != str(symbol).upper():
+                raise ValueError('chart symbol missing or mismatch')
             if symbol.endswith(('.KS', '.KQ')) and info.get('currency') not in (None, 'KRW'):
                 raise ValueError('chart currency mismatch')
             price, at = info.get('regularMarketPrice'), news_time(info.get('regularMarketTime'))
@@ -352,6 +350,20 @@ def _try_naver_quote(symbol, market, items, warnings):
         return items, [*warnings, f'{symbol}: 네이버 대체 시세의 응답·종목·통화·관측 시각 확인 실패']
     if alternate is None:
         return items, warnings
+    if alternate.get('quality') == '최근 관측':
+        # A named, current alternate quote fully covers the quote stage;
+        # keep the original outage visible on its own evidence, not as
+        # an unresolved missing-data warning. Never discard RSS errors
+        # or ambiguous worker/transport failures.
+        quote_failure = [warning for warning in warnings if
+                         warning.startswith(f'{symbol}: Yahoo chart 시세 실패 (')
+                         or warning.startswith(f'{symbol}: Yahoo 공급처 회로차단 중 (')]
+        if quote_failure:
+            alternate['fallback_reason'] = ' · '.join(quote_failure)
+            alternate['content_scope'] += ' · 대체 경로: ' + alternate['fallback_reason']
+            warnings = [warning for warning in warnings if warning not in quote_failure]
+        return ([*items, alternate],
+                [*warnings, f'{symbol}: Yahoo 시세 대체 확보 · {alternate["provider"]}'])
     return ([*items, alternate],
             [*warnings, f'{symbol}: Yahoo 시세 누락으로 {alternate["provider"]} 시세 사용'])
 
@@ -478,13 +490,19 @@ def yahoo(symbol, news_count=8, *, allow_naver=True, market=None):
 def _run_yahoo_worker(symbol, news_count, *, news_only=False):
     """Gate-spaced worker run; a resting Yahoo circuit skips the worker."""
     remaining = provider_gate.cooldown_remaining('yahoo')
+    def resting(reason):
+        warnings = []
+        if not news_only:
+            warnings.append(f'{symbol}: Yahoo 공급처 회로차단 중 ({reason}); 대체 출처를 먼저 시도합니다.')
+        if news_count:
+            warnings.append(f'{symbol}: Yahoo RSS 뉴스 실패 ({reason}; 공급처 회로차단 중)')
+        return [], warnings
     if remaining > 2.0:
-        return [], [f'{symbol}: Yahoo 공급처 회로차단 중 (HTTP 429 후 약 {remaining:.0f}초 휴식); '
-                    '대체 출처를 먼저 시도합니다.']
+        return resting(f'HTTP 429 후 약 {remaining:.0f}초 휴식')
     try:
         provider_gate.acquire('yahoo')
     except NetworkError:
-        return [], [f'{symbol}: Yahoo 공급처 회로차단 중 (HTTP 429); 대체 출처를 먼저 시도합니다.']
+        return resting('HTTP 429')
     items, warnings = _yahoo_worker(symbol, news_count, news_only=news_only)
     if any('HTTP 429' in warning for warning in warnings):
         # The worker subprocess saw the 429; rest Yahoo in this process
@@ -738,18 +756,38 @@ def portfolio_bundle(snapshot, config):
     jobs = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         for p in snapshot['positions']:
-            # A manually keyed price is a valuation input, not a broker observation.
-            if p.get('price_source') != '사용자 입력':
-                recorded_provider = (p.get('price_source') or '').split(' · ', 1)[0]
-                if recorded_provider in ('Yahoo Finance', NAVER_KR, NAVER_US):
-                    provider = recorded_provider
-                else:
-                    provider = 'Toss Securities · 관측 시각 기준'
-                source_url = p.get('price_url') or ('https://openapi.tossinvest.com/api/v1/prices?symbols=' + quote(p['symbol']))
+            # An unverified/manual valuation is not external quote evidence.
+            # A source string alone must not fabricate a Toss provider or URL.
+            recorded = str(p.get('price_source') or '')
+            base = recorded.removesuffix(' · 저장 수량 기준')
+            close_reference = re.fullmatch(
+                r'(네이버페이 증권(?:\(미국\))?|Nasdaq) · [0-9]{4}-[0-9]{2}-[0-9]{2} 완료 일봉 종가 참고치',
+                base)
+            provider = close_reference.group(1) if close_reference else base
+            public_hosts = {'Yahoo Finance': {'finance.yahoo.com'},
+                            NAVER_KR: {'m.stock.naver.com', 'fchart.stock.naver.com'},
+                            NAVER_US: {'m.stock.naver.com'}, NASDAQ: {'www.nasdaq.com'}}
+            source_url = p.get('price_url')
+            if base in ('Toss REST', 'Toss WebSocket'):
+                provider = 'Toss Securities · 관측 시각 기준'
+                source_url = ('https://openapi.tossinvest.com/api/v1/prices?symbols=' + quote(p['symbol'])
+                              if base == 'Toss REST' else 'https://openapi.tossinvest.com/')
+            elif (provider not in public_hosts or (provider == NASDAQ and not close_reference)
+                  or not isinstance(source_url, str)):
+                source_url = None
+            else:
+                try:
+                    if urlsplit(source_url).hostname not in public_hosts[provider]:
+                        source_url = None
+                except ValueError:
+                    source_url = None
+            if source_url and stamp(p.get('price_at')) and decimal(p.get('price')) > 0:
                 sources.append(evidence(provider, p['symbol'] + ' 시세', source_url,
-                                        f"{p['price']} {p['currency']}; {p['price_source']}",
+                                        f"{p['price']} {p['currency']}; {recorded}",
                                         p.get('price_at'), kind='quote', symbols=[p['symbol']],
-                                        quality=p['price_quality']))
+                                        quality=p['price_quality'],
+                                        content_scope=('완료 일봉 종가; 시각은 정규장 마감 참고 기준, 실제 체결시각 미제공'
+                                                       if close_reference else '저장 시세 관측값')))
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
                 jobs[pool.submit(_labeled, yahoo, symbol, allow_naver=naver_matches_position(p, symbol), market=p.get('market'))] = (symbol, p['symbol'])
