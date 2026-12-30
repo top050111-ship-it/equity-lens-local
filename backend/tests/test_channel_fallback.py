@@ -323,7 +323,7 @@ def sec_doc(symbol='VOO'):
 class EtfDocumentChannelTests(ChannelCase):
     def test_issuer_403_then_dynamic_sec_497k_completes(self):
         def fetch(url, **kwargs):
-            if urlparse(url).hostname and urlparse(url).hostname.endswith('vanguard.com'):
+            if urlparse(url).hostname and (urlparse(url).hostname == 'vanguard.com' or urlparse(url).hostname.endswith('.vanguard.com')):
                 raise OfficialError('IR', 'HTTP_403')
             if url.endswith('company_tickers.json'):
                 return {'0': {'cik_str': 36405, 'ticker': 'VOO',
