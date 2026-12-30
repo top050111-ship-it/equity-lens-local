@@ -31,6 +31,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SEOUL = "Asia/Seoul"
 NEW_YORK = "America/New_York"
+# Yahoo KRW=X labels each daily candle with the London calendar date.
+# This is an FX observation day, not the London Stock Exchange session.
+LONDON_FX = "Europe/London"
 
 # Regular session close, exchange-local time, for the supported listings.
 SESSION_CLOSE = {SEOUL: time(15, 30), NEW_YORK: time(16, 0)}
@@ -64,7 +67,15 @@ def local_now(zone_name, now=None) -> datetime:
 
 def _close_moment(zone_name, day) -> datetime:
     """Regular close of ``day`` plus the publication grace, in the zone."""
-    close = datetime.combine(day, session_close(zone_name), _zone(zone_name))
+    # FX has no equity exchange closing bell. A London-dated Yahoo daily
+    # bar may continue changing after the US stock-market close. Wait
+    # conservatively until its entire London calendar day has elapsed,
+    # then apply the same publication grace. Combining in the zone keeps
+    # the day boundary correct across British summer/winter time.
+    if zone_name == LONDON_FX:
+        close = datetime.combine(day + timedelta(days=1), time.min, _zone(zone_name))
+    else:
+        close = datetime.combine(day, session_close(zone_name), _zone(zone_name))
     return close + timedelta(seconds=SESSION_CLOSE_GRACE_SECONDS)
 
 
@@ -84,9 +95,9 @@ def last_completed_session(zone_name, now=None) -> date:
     """
     local = local_now(zone_name, now)
     day = local.date()
-    if local < _close_moment(zone_name, day):
-        day -= timedelta(days=1)
-    while day.weekday() >= 5:  # supported listings trade Monday-Friday
+    # In FX's midnight grace window both today's and yesterday's
+    # business-day candles can be unfinished. Walk past *all* such days.
+    while day.weekday() >= 5 or local < _close_moment(zone_name, day):
         day -= timedelta(days=1)
     return day
 
@@ -121,6 +132,15 @@ def truncate_incomplete(series, zone_name, now=None):
         return series, None
     partial = current_session(zone_name, now)
     partial = partial.isoformat() if partial is not None and partial.isoformat() in dates[keep:] else None
+    if partial is None and zone_name == LONDON_FX:
+        # The previous FX day may still be in its grace window even
+        # when the provider has not sent today's bar (e.g. Saturday).
+        # Do not mislabel a future-dated or weekend bar as unfinished.
+        local = local_now(zone_name, now)
+        yesterday = local.date() - timedelta(days=1)
+        if (yesterday.weekday() < 5 and local < _close_moment(zone_name, yesterday)
+                and yesterday.isoformat() in dates[keep:]):
+            partial = yesterday.isoformat()
     trimmed = dict(series)
     for key in ("dates", "closes", "volumes", "adjusted_closes"):
         values = series.get(key)

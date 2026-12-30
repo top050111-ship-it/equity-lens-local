@@ -12,8 +12,9 @@ from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from common import NetworkError
-from market_sessions import NEW_YORK, SEOUL, current_session, last_completed_session
-from price_history import PriceHistoryUnavailable, get_price_history, parse_yahoo_chart
+from market_sessions import LONDON_FX, NEW_YORK, SEOUL, current_session, last_completed_session, session_close_epoch
+from price_history import FX_SYMBOL, FX_CACHE_VERSION, PriceHistoryUnavailable, get_price_history, parse_yahoo_chart
+from portfolio_scenarios import _month_end_levels
 from price_history_sources import fetch_nasdaq, fetch_naver, fetch_naver_us, read_import
 from technical_analysis import analyze_technical
 
@@ -56,6 +57,116 @@ def yahoo_chart_meta(days, closes, volumes, meta_zone, *,
         "timestamp": [epoch(day, 9, 30, timestamp_zone) for day in days],
         "indicators": {"quote": [{"close": closes, "volume": volumes}]},
     }]}}
+
+
+def yahoo_fx_chart(days, closes):
+    """Yahoo FX daily candles are numbered by London calendar day."""
+    return {"chart": {"result": [{
+        "meta": {"exchangeTimezoneName": LONDON_FX, "currency": "KRW",
+                 "instrumentType": "CURRENCY", "symbol": FX_SYMBOL},
+        "timestamp": [epoch(day, 0, 0, LONDON_FX) for day in days],
+        "indicators": {"quote": [{"close": closes}]},
+    }]}}
+
+
+class FXDailySessionTests(TestCase):
+    def test_month_end_fx_does_not_take_next_months_candle(self):
+        # The Jan 1 candle is complete by Jan 2; it still must NOT
+        # be relabelled Dec 31 or contaminate the previous month.
+        days = [date(2025, 12, 31), date(2026, 1, 1), date(2026, 1, 2)]
+        with TemporaryDirectory() as directory:
+            result = get_price_history(
+                FX_SYMBOL, cache_dir=directory,
+                fetch=Mock(return_value=yahoo_fx_chart(days, [1300, 1500, 1600])),
+                now=epoch(days[-1], 12, 0, LONDON_FX))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["exchange_timezone"], LONDON_FX)
+        self.assertEqual(result["dates"], ["2025-12-31", "2026-01-01"])
+        self.assertEqual(result["partial_session_excluded"], "2026-01-02")
+        levels = _month_end_levels(result, "closes", date(2026, 1, 1))
+        self.assertEqual(list(levels.values()), [("2025-12-31", 1300.0)])
+
+    def test_midnight_grace_refetches_fx_final_close_with_dst(self):
+        friday, monday, tuesday = (date(2025, 6, 27), date(2025, 6, 30), date(2025, 7, 1))
+        intraday = yahoo_fx_chart([friday, monday], [1000, 1700])
+        final = yahoo_fx_chart([friday, monday, tuesday], [1000, 1300, 1600])
+        fetch = Mock(side_effect=[intraday, final])
+        before = epoch(monday, 23, 50, LONDON_FX)
+        grace = epoch(tuesday, 0, 1, LONDON_FX)
+        after = epoch(tuesday, 0, 2, LONDON_FX)
+        # British summer midnight is 23 UTC on the previous day.
+        self.assertEqual(datetime.fromtimestamp(after, timezone.utc),
+                         datetime(2025, 6, 30, 23, 2, tzinfo=timezone.utc))
+        self.assertEqual(session_close_epoch(LONDON_FX, monday), after)
+        self.assertEqual(last_completed_session(LONDON_FX, grace), friday)
+        self.assertEqual(last_completed_session(LONDON_FX, after), monday)
+        with TemporaryDirectory() as directory:
+            first = get_price_history(FX_SYMBOL, cache_dir=directory, fetch=fetch, now=before)
+            self.assertEqual(first["as_of"], friday.isoformat())
+            self.assertEqual(first["partial_session_excluded"], monday.isoformat())
+            still = get_price_history(FX_SYMBOL, cache_dir=directory, fetch=fetch, now=grace)
+            self.assertTrue(still["cached"])
+            self.assertEqual(still["as_of"], friday.isoformat())
+            later = get_price_history(FX_SYMBOL, cache_dir=directory, fetch=fetch, now=after)
+            self.assertFalse(later["cached"])
+            self.assertEqual(later["as_of"], monday.isoformat())
+            self.assertEqual(later["closes"][-1], 1300)
+            self.assertEqual(later["partial_session_excluded"], tuesday.isoformat())
+            cached = get_price_history(FX_SYMBOL, cache_dir=directory, fetch=fetch, now=after+60)
+            self.assertTrue(cached["cached"])
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_friday_fx_waits_until_saturday_grace_then_skips_weekend(self):
+        friday, saturday = date(2026, 12, 18), date(2026, 12, 19)
+        self.assertEqual(last_completed_session(LONDON_FX, epoch(saturday, 0, 1, LONDON_FX)), date(2026, 12, 17))
+        self.assertEqual(last_completed_session(LONDON_FX, epoch(saturday, 0, 2, LONDON_FX)), friday)
+        self.assertEqual(last_completed_session(LONDON_FX, epoch(date(2026, 12, 20), 23, 59, LONDON_FX)), friday)
+        with TemporaryDirectory() as directory:
+            result = get_price_history(
+                FX_SYMBOL, cache_dir=directory,
+                fetch=Mock(return_value=yahoo_fx_chart([date(2026, 12, 17), friday], [1000, 1200])),
+                now=epoch(saturday, 0, 1, LONDON_FX))
+        self.assertEqual(result["as_of"], "2026-12-17")
+        self.assertEqual(result["partial_session_excluded"], friday.isoformat())
+
+    def test_fx_provider_metadata_must_confirm_date_convention(self):
+        days = [date(2025, 12, 31), date(2026, 1, 1)]
+        for key, bad in (("exchangeTimezoneName", "America/New_York"),
+                         ("exchangeTimezoneName", None), ("symbol", None),
+                         ("instrumentType", "EQUITY"), ("currency", "USD")):
+            with self.subTest(key=key, bad=bad), TemporaryDirectory() as directory:
+                chart = yahoo_fx_chart(days, [1300, 1500])
+                chart["chart"]["result"][0]["meta"][key] = bad
+                result = get_price_history(
+                    FX_SYMBOL, cache_dir=directory, import_dir=directory,
+                    fetch=Mock(return_value=chart),
+                    now=epoch(date(2026, 1, 2), 12, 0, LONDON_FX))
+                self.assertEqual(result["status"], "missing")
+                self.assertIn("런던 관측일", result["reason"])
+                self.assertNotIn("dates", result)
+
+    def test_old_fx_cache_rejected_even_on_expired_fallback(self):
+        days = [date(2025, 12, 31), date(2026, 1, 1)]
+        pinned = epoch(date(2026, 1, 2), 12, 0, LONDON_FX)
+        fresh = Mock(return_value=yahoo_fx_chart(days, [1300, 1500]))
+        with TemporaryDirectory() as directory:
+            get_price_history(FX_SYMBOL, cache_dir=directory, fetch=fresh, now=pinned)
+            path = next(Path(directory).glob("*.json"))
+            record = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(record["version"], FX_CACHE_VERSION)
+            record.update(version=5, exchange_timezone=NEW_YORK,
+                          dates=["2025-12-30", "2025-12-31"], complete_through="2025-12-31")
+            path.write_text(json.dumps(record), encoding="utf-8")
+            denied = Mock(side_effect=PriceHistoryUnavailable("HTTP 429"))
+            failed = get_price_history(
+                FX_SYMBOL, cache_dir=directory, import_dir=directory,
+                fetch=denied, now=pinned+60)
+            self.assertEqual(failed["status"], "missing")
+            self.assertNotIn("dates", failed)
+            repaired = get_price_history(FX_SYMBOL, cache_dir=directory, fetch=fresh, now=pinned+61)
+            self.assertFalse(repaired["cached"])
+            self.assertEqual(repaired["dates"], ["2025-12-31", "2026-01-01"])
+        self.assertEqual(fresh.call_count, 2)
 
 
 class SessionBoundTests(TestCase):

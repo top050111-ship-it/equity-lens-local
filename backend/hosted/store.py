@@ -852,8 +852,19 @@ class Store:
         owner = connection.execute(query).mappings().one_or_none()
         if owner is None:
             raise Rejected(401, "session_required")
-        if admin and owner["role"] != "admin":
+        # Revocation is effective on every request, not just on the
+        # next sign-in. The stored role remains the audit/reconciliation
+        # source until start_session records the demotion and revokes the
+        # old sessions; meanwhile it cannot grant administrative access.
+        effective_admin = (owner["role"] == "admin"
+                           and owner["email"] in self.settings.admin_emails)
+        if admin and not effective_admin:
             raise Rejected(403, "permission_required")
+        if owner["role"] == "admin" and not effective_admin:
+            # Read-only routes (including /session) must not advertise
+            # an admin capability the server no longer permits. Own-data
+            # access remains available until re-login synchronises roles.
+            owner = {**owner, "role": "member"}
         if (not consent_exempt and not data_rights
                 and not self.consented(connection, owner["id"])):
             raise Rejected(403, "consent_required")

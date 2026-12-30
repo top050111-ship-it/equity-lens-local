@@ -5,7 +5,7 @@ import {Button} from "@/components/ui/button";
 import {Input} from "@/components/ui/input";
 import {Toaster,toast} from "sonner";
 import {AppShell} from "./app-shell";
-import {blankWorkspace,formattedAt,packetSchema,type Workspace} from "@/lib/data";
+import {blankWorkspace,formattedAt,prepareImportPacket,type Workspace} from "@/lib/data";
 export function Connections({user}:{user:string}){
  const [data,setData]=useState<Workspace>(blankWorkspace),[files,setFiles]=useState<File[]>([]),[busy,setBusy]=useState(false);
  async function refresh(){const r=await fetch("/api/workspace");const d=await r.json();if(!r.ok)throw Error(d.error);setData(d);}
@@ -22,7 +22,7 @@ export function Connections({user}:{user:string}){
     else if(d.snapshot||typeof d.report==="object")Object.assign(packet,{...(d.snapshot?{snapshot:d.snapshot}:{}),...(d.report?{report:d.report}:{})});
     else throw Error(file.name+": analysis_status.json이 아니라 reports 폴더의 보고서 JSON을 선택하세요.");
    }
-   const clean=packetSchema.parse(packet);
+   const clean=prepareImportPacket(packet);
    const r=await fetch("/api/workspace",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(clean)});
    const d=await r.json();if(!r.ok)throw Error(d.error);
    // Conversion warnings (e.g. a value snapshot's quantity/price

@@ -20,6 +20,7 @@ from deep_research import (Insight, aggregate, analyze_issuer, as_finding, resea
                            synthesis_evidence, validate_deep_result)
 from remaining_fixes import linkage_issues, repair_synthesis
 from model_runtime import CODEX_USAGE_LIMIT, codex_usage_limited, runtime_info
+from portfolio_scenarios import YAHOO_FX_DATE_POLICY
 from research_runtime import attach_usage, record_section_status
 
 ISSUER_FIELDS = ('insights', 'quality_audit', 'source_budget', 'analyzed_source_ids',
@@ -88,12 +89,20 @@ def _reconcile_scope(result, snapshot, held, known):
         'holdings_as_of': snapshot['as_of'], 'holdings_source': snapshot.get('holdings_source', 'research'),
         'account_checked_at': snapshot.get('account_checked_at'), 'fallback_reason': snapshot.get('fallback_reason')}
     scenario = result.get('portfolio_scenarios')
-    if scenario and scenario.get('status') != 'disabled' and not _same_scenario_weights(scenario, snapshot, review):
-        result.pop('portfolio_scenarios')
-        warning = '보유 기준일·종목·비중 일치를 확인할 수 없어 이전 수익 경로와 시나리오를 제외했습니다.'
-        result.setdefault('warnings', []).append(warning)
-        if review['status'] == 'ok':
-            review['notes'].append(warning)
+    if scenario and scenario.get('status') != 'disabled':
+        settings = scenario.get('settings')
+        uses_fx = (scenario.get('fx_source') is not None
+                   or any(row.get('currency') == 'USD' for row in review.get('holdings', [])))
+        legacy_fx = uses_fx and (not isinstance(settings, dict)
+                                 or settings.get('yahoo_fx_date_policy') != YAHOO_FX_DATE_POLICY)
+        if legacy_fx or not _same_scenario_weights(scenario, snapshot, review):
+            result.pop('portfolio_scenarios')
+            warning = ('USD/KRW 런던 기준 일봉 날짜 정책 이전에 계산된 수익 경로와 시나리오를 제외했습니다. '
+                       '전체 분석으로 다시 산출하세요.' if legacy_fx else
+                       '보유 기준일·종목·비중 일치를 확인할 수 없어 이전 수익 경로와 시나리오를 제외했습니다.')
+            result.setdefault('warnings', []).append(warning)
+            if review['status'] == 'ok':
+                review['notes'].append(warning)
 
     # record_section_status shares these containers with diagnostics and research_v2.
     sections = result['section_status']

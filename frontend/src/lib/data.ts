@@ -259,7 +259,7 @@ export type TechnicalAnalysis = z.infer<typeof technicalAnalysisSchema>;
 export const priceHistoryStatusSchema = z.object({
   symbol: short.min(1),
   status: z.enum(["ok", "missing"]),
-  yahoo_symbol: short.optional(),
+  yahoo_symbol: short.nullable().optional(),
   data_points: z.number().int().nonnegative().default(0),
   as_of: z.string().max(100).nullable().optional(),
   cached: z.boolean().default(false),
@@ -270,6 +270,9 @@ export const priceHistoryStatusSchema = z.object({
   price_basis: short.optional(),
   partial_session_excluded: short.optional(),
   complete_through: short.optional(),
+  cache_age_seconds: z.number().finite().nonnegative().optional(),
+  cache_fetched_at: timestamp.optional(),
+  warnings: z.array(prose).max(100).optional(),
 });
 export type PriceHistoryStatus = z.infer<typeof priceHistoryStatusSchema>;
 
@@ -284,6 +287,12 @@ const symbolEntries = (value: unknown): unknown[] => {
         : []);
 };
 
+const missingItemDetailSchema = z.object({
+  section: short.optional(), symbol: short.optional(), reason: prose,
+  scope: short.optional(), provider: short.optional(),
+  field: z.enum(["report", "diagnostics"]).optional(),
+  index: z.number().int().min(0).max(199).optional(),
+});
 const missingItemsSchema = z.preprocess((value) => {
   if (!Array.isArray(value)) return [];
   return value.flatMap((item) => {
@@ -367,6 +376,7 @@ const portfolioScenariosSchema = z.object({
   settings: z.object({
     block_months: scenarioCount, paths: scenarioCount, seed: z.number().int(), min_rolling_windows: scenarioCount,
     min_bootstrap_months: z.tuple([scenarioCount, scenarioCount, scenarioCount]), month_end_lag_days: scenarioCount,
+    yahoo_fx_date_policy: short.optional(),
   }),
   assumptions: z.array(prose).max(12),
   horizons: z.array(z.object({
@@ -399,6 +409,7 @@ export const reportSchema=z.object({
       return parsed.success ? [parsed.data] : [];
     }).slice(0, 100), z.array(priceHistoryStatusSchema)),
   missing_items: missingItemsSchema,
+  missing_items_detail: z.array(missingItemDetailSchema).max(600).optional(),
   partial_reasons: z.preprocess(value => Array.isArray(value)
     ? value.filter((reason): reason is string => typeof reason === "string").slice(0, 100)
       .map(reason => reason.slice(0, 10000))
@@ -424,6 +435,10 @@ export const reportSchema=z.object({
     .optional().catch(undefined),
   diagnostics: z.object({
     missing_items: missingItemsSchema,
+    section_status: z.record(z.object({status: sectionStatusSchema, reason: prose.optional()}).passthrough())
+      .optional().catch(undefined),
+    collection_status: collectionStatusSchema.optional(),
+    pipeline_error: short.optional(),
     notes: z.array(prose).max(100).catch([]).default([]),
   }).optional().catch(undefined),
 }).superRefine((r,ctx)=>{
@@ -433,6 +448,75 @@ export const reportSchema=z.object({
  if(r.complete && [r.portfolio,r.macro,r.synthesis].some(s=>s.status!=="ok" || !s.report.findings.length)) ctx.addIssue({code:"custom",message:"완료 상태가 일치하지 않습니다."});
 });
 export const packetSchema=z.object({snapshot:snapshotSchema.optional(),report:reportSchema.optional()}).refine(d=>d.snapshot||d.report,"포트폴리오 또는 보고서가 필요합니다.");
+
+/** Validate and normalise a browser import without discarding the
+ * missing-item section type used to determine report completeness. */
+export function prepareImportPacket(raw: unknown) {
+  const clean = packetSchema.parse(raw);
+  if (!clean.report || !raw || typeof raw !== "object") return clean;
+  const source = (raw as {report?: unknown}).report;
+  if (!source || typeof source !== "object") return clean;
+  const original = source as {missing_items?: unknown; price_history_status?: unknown; technical_analysis?: unknown; warnings?: unknown;
+    section_status?: unknown; diagnostics?: {missing_items?: unknown;
+      collection_status?: unknown; section_status?: unknown; pipeline_error?: unknown}};
+  if ((original.diagnostics?.collection_status != null && !clean.report.diagnostics?.collection_status)
+      || (original.diagnostics?.section_status != null && !clean.report.diagnostics?.section_status)
+      || (original.diagnostics?.pipeline_error != null && clean.report.diagnostics?.pipeline_error == null)
+      || (original.section_status != null && !clean.report.section_status)) {
+    throw new Error("수집·분석 진단 형식을 확인해 주세요.");
+  }
+  for (const [value, count, label] of [
+    [original.price_history_status, clean.report.price_history_status.length, "가격 이력"],
+    [original.technical_analysis, clean.report.technical_analysis.length, "기술적 분석"],
+  ] as const) {
+    if (value != null && (typeof value !== "object" ||
+        (Array.isArray(value) ? value.length : Object.keys(value).length) !== count
+        || (!Array.isArray(value) && Object.entries(value).some(([symbol, entry]) =>
+            entry && typeof entry === "object" && "symbol" in entry
+            && entry.symbol != null && entry.symbol !== symbol)))) {
+      throw new Error(label + " 진단 형식 또는 종목 수를 확인해 주세요.");
+    }
+  }
+  if (original.warnings != null && (!Array.isArray(original.warnings)
+      || original.warnings.length > 300
+      || original.warnings.some(value => typeof value !== "string" || value.length > 10000))) {
+    throw new Error("수집 경고는 최대 300개, 각 10,000자까지 가져올 수 있습니다.");
+  }
+  const details = [...(clean.report.missing_items_detail ?? [])];
+  const seen = new Set(details.map(row => JSON.stringify(row)));
+  for (const [field, group] of [["report", original.missing_items],
+    ["diagnostics", original.diagnostics?.missing_items]] as const) {
+    // Bind categories to the display index, not text. A same-label
+    // legacy string in a different slot must never inherit "coverage".
+    let index = 0;
+    if (group != null && (!Array.isArray(group) || group.length > 200)) {
+      throw new Error("누락 진단은 목록별 최대 200개까지 가져올 수 있습니다.");
+    }
+    for (const item of Array.isArray(group) ? group : []) {
+      const detail = missingItemDetailSchema.safeParse(item);
+      if (typeof item !== "string" && !detail.success) {
+        throw new Error("누락 진단 항목 형식을 확인해 주세요.");
+      }
+      if (detail.success) {
+        const row = {...detail.data, field, index};
+        const key = JSON.stringify(row);
+        if (!seen.has(key)) {seen.add(key); details.push(row);}
+      }
+      // The display schema trims strings to 300 characters. If the
+      // original was longer, explicitly keep its unknown category
+      // instead of allowing the trimmed text to match a stale companion.
+      if (typeof item === "string" && item.length > 300) {
+        const row = {reason:item.slice(0,10000), field, index};
+        const key = JSON.stringify(row);
+        if (!seen.has(key)) {seen.add(key); details.push(row);}
+      }
+      index++;
+    }
+  }
+  if (details.length > 600) throw new Error("구조화된 누락 진단 항목 수를 확인해 주세요.");
+  if (details.length) clean.report.missing_items_detail = details;
+  return clean;
+}
 export type Snapshot=z.infer<typeof snapshotSchema>;
 export type ResearchReport=z.infer<typeof reportSchema>;
 export const researchRoles = ["portfolio", "macro", "synthesis"] as const;
@@ -644,9 +728,17 @@ export function mainReportComplete(report: ResearchReport): boolean {
   if (!report.complete || report.preliminary || report.partial_reasons.length) return false;
   // A partial/failed structured collection is not complete either,
   // even in an older saved report that stored complete=true.
-  const collection = report.collection_status ??
-    report.research_v2?.collection_status;
-  if (collection && collection.status !== "completed") return false;
+  const collections = [report.collection_status, report.research_v2?.collection_status,
+    report.diagnostics?.collection_status];
+  if (collections.some(collection => collection && collection.status !== "completed")) return false;
+  if (report.diagnostics?.pipeline_error) return false;
+  for (const sections of [report.section_status, report.research_v2?.section_status,
+    report.diagnostics?.section_status]) {
+    if (sections && typeof sections === "object" &&
+        Object.values(sections).some(section => section && typeof section === "object" &&
+          "status" in section && section.status !== "completed")) return false;
+  }
+  if (report.missing_items_detail?.some(item => item.section !== "coverage" && !!item.reason)) return false;
   return sectionDiagnostics(report).every(row => row.status === "completed") &&
     researchRoles.every(key => report[key].status === "ok" && report[key].report.findings.length > 0);
 }

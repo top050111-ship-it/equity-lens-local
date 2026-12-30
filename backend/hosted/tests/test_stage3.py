@@ -7,6 +7,7 @@ matters. Live behaviour stays unverified.
 """
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+import hashlib
 import io
 import json
 import os
@@ -32,8 +33,10 @@ from hosted.settings import POLICIES, Settings
 from hosted.store import (PUBLIC_CACHE, PUBLIC_RATE, PUBLIC_USAGE,
                           CONTROL, REPORTS, Store, epoch)
 from hosted.terms import TERMS_VERSION, consent_version, terms_payload
-from market_sessions import last_completed_session
-from portfolio_scenarios import scenario_report
+from market_sessions import LONDON_FX, last_completed_session
+from portfolio_scenarios import _month_end_levels, scenario_report
+from price_history import FX_SYMBOL, TOTAL_RETURN_CHART_RANGE, YAHOO_SOURCE
+from tests.test_partial_session import epoch as market_epoch, yahoo_fx_chart
 from official_sources import OfficialError
 
 from .test_hosted import ISSUER, KEY, Visitor
@@ -439,6 +442,85 @@ class PriceTests(Stage3Case):
                                    market="NASDAQ")
             self.assertTrue(history["cached"])
         self.assertEqual(len(calls), 2)
+
+    def test_fx_month_end_dates_and_summer_midnight_refetch(self):
+        june27, june30, july1, july2 = (date(2025, 6, 27), date(2025, 6, 30),
+                                       date(2025, 7, 1), date(2025, 7, 2))
+        pinned = [market_epoch(june30, 23, 50, LONDON_FX)]
+        calls = []
+
+        def transport(url, **kwargs):
+            calls.append(url)
+            return yahoo_fx_chart([june27, june30, july1, july2], [1000, 1300, 1500, 1600])
+
+        market = self.market(transport, now_fn=lambda: pinned[0])
+        def daily():
+            return market.daily(FX_SYMBOL, yahoo_symbol=FX_SYMBOL, chart_range=TOTAL_RETURN_CHART_RANGE)
+        with patch("hosted.public_data.epoch", lambda: int(pinned[0])):
+            first = daily()
+            self.assertEqual(first["status"], "ok")
+            self.assertEqual(first["as_of"], june27.isoformat())
+            self.assertEqual(first["partial_session_excluded"], june30.isoformat())
+            pinned[0] = market_epoch(july1, 0, 1, LONDON_FX)
+            self.assertTrue(daily()["cached"])
+            pinned[0] = market_epoch(july1, 0, 2, LONDON_FX)
+            final = daily()
+            self.assertFalse(final["cached"])
+            self.assertEqual(final["as_of"], june30.isoformat())
+            self.assertEqual(final["partial_session_excluded"], july1.isoformat())
+            pinned[0] = market_epoch(july2, 0, 3, LONDON_FX)
+            next_day = daily()
+            self.assertEqual(next_day["dates"], ["2025-06-27", "2025-06-30", "2025-07-01"])
+            self.assertEqual(next_day["exchange_timezone"], LONDON_FX)
+            self.assertEqual(list(_month_end_levels(next_day, "closes", july1).values()),
+                             [("2025-06-30", 1300)])
+            self.assertTrue(daily()["cached"])
+        self.assertEqual(len(calls), 3)
+
+    def test_fx_response_without_london_metadata_is_not_cached(self):
+        pinned = market_epoch(date(2026, 1, 2), 12, 0, LONDON_FX)
+        calls = []
+        def transport(url, **kwargs):
+            calls.append(url)
+            chart = yahoo_fx_chart([date(2025, 12, 31), date(2026, 1, 1)], [1300, 1500])
+            chart["chart"]["result"][0]["meta"].pop("exchangeTimezoneName")
+            return chart
+        market = self.market(transport, now_fn=lambda: pinned)
+        with patch("hosted.public_data.epoch", lambda: int(pinned)):
+            for _ in range(2):
+                result = market.daily(FX_SYMBOL, yahoo_symbol=FX_SYMBOL, chart_range=TOTAL_RETURN_CHART_RANGE)
+                self.assertEqual(result["status"], "missing")
+                self.assertIn("런던 관측일", result["reason"])
+        self.assertEqual(len(calls), 2)
+
+    def test_legacy_fx_shared_cache_key_not_reused(self):
+        pinned = market_epoch(date(2026, 1, 2), 12, 0, LONDON_FX)
+        calls = []
+        def blocked(url, **kwargs):
+            calls.append(url)
+            raise NetworkError(403)
+        market = self.market(blocked, now_fn=lambda: pinned)
+        old_identity = json.dumps(["price-v2", YAHOO_SOURCE, FX_SYMBOL,
+                                   FX_SYMBOL, TOTAL_RETURN_CHART_RANGE], sort_keys=True)
+        old_key = hashlib.sha256(old_identity.encode()).hexdigest()
+        self.assertNotEqual(market._price_key(YAHOO_SOURCE, FX_SYMBOL, FX_SYMBOL,
+                                               TOTAL_RETURN_CHART_RANGE), old_key)
+        # This pre-fix record has plausible dates under its old policy.
+        # Neither relabelling its stored zone nor treating it as fallback
+        # is permitted when the live source is blocked.
+        old = {"dates": ["2025-12-30", "2025-12-31"], "closes": [1300, 1500],
+               "volumes": None, "adjusted_closes": None, "meta_symbol": FX_SYMBOL,
+               "currency": "KRW", "instrument_type": "CURRENCY",
+               "exchange_timezone": "America/New_York", "complete_through": "2025-12-31"}
+        with patch("hosted.public_data.epoch", lambda: int(pinned)):
+            market.cache.write(old_key, YAHOO_SOURCE,
+                               "https://query1.finance.yahoo.com/v8/finance/chart/KRW%3DX",
+                               json.dumps(old).encode(), 86400)
+            self.assertIsNotNone(market.cache.read(old_key))
+            result = market.daily(FX_SYMBOL, yahoo_symbol=FX_SYMBOL, chart_range=TOTAL_RETURN_CHART_RANGE)
+            self.assertEqual(result["status"], "missing")
+            self.assertNotIn("dates", result)
+        self.assertEqual(len(calls), 1)
 
     def test_cloud_block_403_partial_reason_and_fallback(self):
         calls = []

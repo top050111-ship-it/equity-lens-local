@@ -233,6 +233,107 @@ def _missing_item_strings(raw):
     return items
 
 
+def _missing_item_details(raw, raw_diag):
+    """Return display-indexed structured companions and any blocking item.
+
+    A coverage row cannot exempt an unrelated legacy string, even if
+    their normalised text (or 300-character prefix) is identical.
+    """
+    details = []
+    incoming = raw.get('missing_items_detail')
+    if incoming is not None and not isinstance(incoming, list):
+        raise ValueError('invalid missing item details')
+    incoming = incoming or []
+    by_slot = {}
+    blocking = False
+    for item in incoming:
+        if not isinstance(item, dict) or not isinstance(item.get('reason'), str):
+            raise ValueError('invalid missing item detail')
+        if item.get('section') != 'coverage' and item['reason']:
+            blocking = True
+        field, index = item.get('field'), item.get('index')
+        if field in ('report', 'diagnostics') and type(index) is int and 0 <= index < 200:
+            by_slot.setdefault((field, index), []).append(item)
+
+    for field, group in (('report', raw.get('missing_items')),
+                         ('diagnostics', raw_diag.get('missing_items'))):
+        index = 0
+        if group is not None and not isinstance(group, list):
+            raise ValueError('invalid missing items')
+        for item in group or []:
+            labels = _missing_item_strings([item])
+            if not labels:
+                raise ValueError('invalid missing item')
+            label = labels[0]
+            detail = item if isinstance(item, dict) else None
+            if detail is None:
+                # Only a companion at this exact field/index may explain
+                # a string. Full input equality is required, not a prefix.
+                matches = by_slot.get((field, index), [])
+                if (matches and item == label and all(
+                        _missing_item_strings([entry]) == [item]
+                        and entry.get('section') == 'coverage' for entry in matches)):
+                    detail = matches[0]
+                elif item:
+                    blocking = True
+            elif detail.get('section') != 'coverage' and detail.get('reason'):
+                blocking = True
+
+            if detail is not None and index < 200:
+                row = {'reason': detail['reason'][:10000], 'field': field, 'index': index}
+                for key in ('section', 'symbol', 'scope', 'provider'):
+                    if isinstance(detail.get(key), str):
+                        row[key] = detail[key][:300]
+                details.append(row)
+            index += 1
+    return details, blocking
+
+
+def _price_history_status(raw):
+    """Accept stored maps and client-normalised arrays without losing fields."""
+    if raw is None:
+        return None
+    if not isinstance(raw, (dict, list)) or (
+            isinstance(raw, list) and any(not isinstance(row, dict) for row in raw)):
+        raise ValueError('invalid price history status')
+    fields = ('status', 'symbol', 'yahoo_symbol', 'data_points', 'as_of',
+              'cached', 'attempts', 'reason', 'source',
+              'partial_session_excluded', 'complete_through',
+              'currency', 'price_basis', 'cache_age_seconds',
+              'cache_fetched_at', 'warnings')
+    entries = (raw.items() if isinstance(raw, dict) else
+               ((entry.get('symbol'), entry) for entry in raw if isinstance(entry, dict)))
+    result = {}
+    for symbol, entry in entries:
+        if not isinstance(symbol, str) or not symbol or not isinstance(entry, dict):
+            raise ValueError('invalid price history entry')
+        if symbol in result or (entry.get('symbol') and entry['symbol'] != symbol):
+            raise ValueError('duplicate or inconsistent price history symbol')
+        if len(result) >= 100:
+            raise ValueError('price history status limit')
+        if entry.get('status') not in ('ok', 'missing'):
+            raise ValueError('invalid price history status')
+        age = entry.get('cache_age_seconds')
+        if age is not None and (type(age) not in (int, float) or
+                                not 0 <= age <= 1e12):
+            raise ValueError('invalid price history cache age')
+        for field in ('yahoo_symbol', 'as_of', 'currency', 'reason', 'source',
+                      'partial_session_excluded', 'complete_through', 'price_basis',
+                      'cache_fetched_at'):
+            if entry.get(field) is not None and not isinstance(entry[field], str):
+                raise ValueError('invalid price history text field')
+        for field in ('data_points', 'attempts'):
+            if field in entry and (type(entry[field]) is not int or entry[field] < 0):
+                raise ValueError('invalid price history count')
+        if 'cached' in entry and type(entry['cached']) is not bool:
+            raise ValueError('invalid price history cache flag')
+        if 'warnings' in entry and (not isinstance(entry['warnings'], list)
+                or any(not isinstance(w, str) for w in entry['warnings'])):
+            raise ValueError('invalid price history warnings')
+        result[symbol] = {**{k: entry[k] for k in fields if k in entry}, 'symbol': symbol}
+    return result
+
+
 def report(raw):
     if not isinstance(raw, dict):
         raise ValueError('analysis_status.json is not a report')
@@ -326,49 +427,78 @@ def report(raw):
     scenarios = raw.get('portfolio_scenarios')
     if isinstance(scenarios, dict) and scenarios.get('version') == 1:
         result['portfolio_scenarios'] = scenarios
-    # v3: top-level price_history_status (written by research_runtime as a
-    # dict keyed by symbol, values are summaries only — no price series).
-    # Passed through as a shallow copy of known summary fields, capped at
-    # 100 symbols. Note the frontend reportSchema does not yet declare this
-    # field, so it is stripped on parse (no breakage); it is preserved here
-    # for API readers and for a future frontend display.
-    if isinstance(raw.get('price_history_status'), dict):
-        _ph_fields = ('status', 'symbol', 'yahoo_symbol', 'data_points', 'as_of',
-                      'cached', 'attempts', 'reason', 'source',
-                      'partial_session_excluded', 'complete_through',
-                      'currency', 'price_basis', 'cache_age_seconds',
-                      'cache_fetched_at', 'warnings')
-        result['price_history_status'] = {
-            symbol: {k: entry[k] for k in _ph_fields if k in entry}
-            for symbol, entry in list(raw['price_history_status'].items())[:100]
-            if isinstance(entry, dict)}
+    # Preserve diagnostics both when reading a generated file and when
+    # importing a report already normalised by the browser's Zod schema.
+    price_status = _price_history_status(raw.get('price_history_status'))
+    if price_status is not None:
+        result['price_history_status'] = price_status
+
+    # Older reports may have only a top-level collection verdict or
+    # warnings. Use the same fail-closed merged collection computation as
+    # the Markdown renderer instead of silently dropping that verdict.
+    from diagnostics import collection_status_for_result, _valid_collection_status
+    raw_diag = raw.get('diagnostics') if isinstance(raw.get('diagnostics'), dict) else {}
+    candidates = (raw.get('collection_status'),
+                  result.get('research_v2', {}).get('collection_status'),
+                  raw_diag.get('collection_status'))
+    for candidate in candidates:
+        if candidate is not None and (not _valid_collection_status(candidate)
+                                      or len(candidate['entries']) > 1000):
+            raise ValueError('invalid collection status')
+    collection = collection_status_for_result(raw)
+    for candidate in candidates:
+        if isinstance(candidate, dict) and candidate.get('status') in ('partial', 'failed') \
+                and collection['status'] == 'completed':
+            # A malformed/older verdict with no retained gap entry must
+            # not silently become complete or conflict with the UI.
+            raise ValueError('inconsistent collection status')
+    if len(collection['entries']) > 1000:
+        raise ValueError('collection status limit')
+    result['collection_status'] = collection
     # A stored complete=True must not survive contradictory section,
     # missing-item or technical state (older or hand-edited reports):
     # normalise to partial instead of passing the contradiction on.
     # Coverage-topic gaps alone stay a checklist, as in
     # research_runtime.record_section_status.
     def _sections_incomplete(sections):
-        return isinstance(sections, dict) and any(
-            isinstance(entry, dict) and entry.get('status') not in (None, 'completed')
+        if sections is None:
+            return False
+        return not isinstance(sections, dict) or any(
+            not isinstance(entry, dict) or entry.get('status') != 'completed'
             for entry in sections.values())
-    def _missing_incomplete(items):
+    deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else {}
+    details, missing_blocking = _missing_item_details(raw, raw_diag)
+    if details:
+        # Existing API consumers still receive string[] missing_items.
+        # The typed companion makes a read/import/read round trip lossless.
+        result['missing_items_detail'] = details
+
+    def _deep_missing_incomplete(items):
         return isinstance(items, list) and any(
             (isinstance(item, str) and bool(item))
             or (isinstance(item, dict) and item.get('section') != 'coverage'
                 and bool(item.get('reason')))
             for item in items)
-    deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else {}
+
     if (result.get('preliminary') or result.get('partial_reasons')
-            or _sections_incomplete(result.get('section_status'))
+            or collection['status'] != 'completed'
+            or _sections_incomplete(raw.get('section_status'))
             or _sections_incomplete(deep.get('section_status'))
-            or _missing_incomplete(raw.get('missing_items'))
-            or _missing_incomplete(deep.get('missing_items'))
+            or _sections_incomplete(raw_diag.get('section_status'))
+            or bool(raw_diag.get('pipeline_error'))
+            or missing_blocking
+            or _deep_missing_incomplete(deep.get('missing_items'))
             or any(result[key].get('section_status') not in (None, 'completed')
                    for key in ('portfolio', 'macro', 'synthesis'))
             or any(isinstance(entry, dict)
                    and entry.get('status') not in (None, 'completed')
-                   for entry in result.get('technical_analysis', []))):
+                   for entry in result.get('technical_analysis', []))
+            or any(entry.get('status') not in (None, 'ok')
+                   for entry in (price_status or {}).values())):
         result['complete'] = False
+    # Reject non-finite imported/stored values before a file write or
+    # JSONResponse can raise outside the local endpoint's error guard.
+    json.dumps(result, allow_nan=False)
     return result
 
 

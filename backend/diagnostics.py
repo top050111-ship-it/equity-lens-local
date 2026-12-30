@@ -363,6 +363,7 @@ def collection_status_for_result(result):
     stored gap entries survive even if the warning list was trimmed.
     """
     deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else {}
+    diagnostics = result.get('diagnostics') if isinstance(result.get('diagnostics'), dict) else {}
     companies = deep.get('companies') or []
     symbols = [c.get('symbol') for c in companies if isinstance(c, dict) and c.get('symbol')]
     entries = []
@@ -375,12 +376,15 @@ def collection_status_for_result(result):
         entry = dict(entry)
         entry.setdefault('scope', 'portfolio')
         entry.setdefault('symbol', None)
+        if not isinstance(entry['scope'], str) or not (
+                entry['symbol'] is None or isinstance(entry['symbol'], str)):
+            raise ValueError('invalid collection entry scope or symbol')
         entry['provider'] = str(entry.get('provider') or '기타')
         entry['reason'] = str(entry.get('reason') or '')
         entry.setdefault('warning', None)
         try:
-            entry['sources'] = int(entry.get('sources') or 0)
-        except (TypeError, ValueError):
+            entry['sources'] = max(0, int(entry.get('sources') or 0))
+        except (TypeError, ValueError, OverflowError):
             entry['sources'] = 0
         # The same warning stored as an entry and re-derived from the
         # warning list is one gap, even if the provider label differs.
@@ -393,13 +397,17 @@ def collection_status_for_result(result):
             existing['status'] = entry['status']
             existing['provider'] = entry['provider']
 
-    for candidate in (result.get('collection_status'), deep.get('collection_status')):
+    for candidate in (result.get('collection_status'), deep.get('collection_status'),
+                      diagnostics.get('collection_status')):
         if _valid_collection_status(candidate):
             for entry in candidate['entries']:
                 add(entry)
-    # Stored per-bundle section status carries the original warnings.
-    sections = result.get('section_status') or deep.get('section_status') or {}
-    if isinstance(sections, dict):
+    # Saved reports may disagree across these copies; merge every one
+    # rather than allowing a stale top-level section to mask a nested gap.
+    for sections in (result.get('section_status'), deep.get('section_status'),
+                     diagnostics.get('section_status')):
+        if not isinstance(sections, dict):
+            continue
         for scope in ('portfolio', 'macro'):
             section = sections.get('collection_' + scope)
             if not isinstance(section, dict):
@@ -408,10 +416,18 @@ def collection_status_for_result(result):
                 add(classify_collection_warning(
                     warning, symbols if scope == 'portfolio' else (),
                     scope=scope, assume_collection=True))
-            if section.get('status') in ('partial', 'failed') and section.get('reason'):
-                add(classify_collection_warning(
-                    str(section['reason']), symbols if scope == 'portfolio' else (),
-                    scope=scope, assume_collection=True))
+            if section.get('status') in ('partial', 'failed'):
+                reason = str(section.get('reason') or '저장된 수집 단계 미완료')
+                derived = classify_collection_warning(
+                    reason, symbols if scope == 'portfolio' else (),
+                    scope=scope, assume_collection=True)
+                if derived is None:
+                    derived = {'scope': scope, 'symbol': None, 'provider': '수집 단계',
+                               'reason': reason, 'warning': None, 'sources': 0,
+                               'status': section['status']}
+                elif section['status'] == 'failed':
+                    derived['status'] = 'failed'
+                add(derived)
     for company in companies:
         if not isinstance(company, dict):
             continue

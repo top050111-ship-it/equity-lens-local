@@ -20,7 +20,7 @@ from tests.test_research import FixtureModel, bundles
 from tests.test_transfer import config, full
 
 VALUATION_AT = '2025-02-01T00:00:00+00:00'
-REPORT_AT = '2025-02-01T00:01:00+00:00'
+REPORT_AT = '2025-02-01T00:03:00+00:00'
 SETTINGS = ScenarioSettings(paths=32)
 
 
@@ -38,7 +38,7 @@ def daily_history(dates, adjusted, *, currency='KRW', ticker='005930.KS', fx=Fal
     return {'status': 'ok', 'source': YAHOO_SOURCE, 'dates': dates,
             'closes': list(adjusted) if fx else [100.0] * len(dates), 'volumes': None,
             'adjusted_closes': None if fx else adjusted, 'currency': currency,
-            'instrument_type': 'CURRENCY' if fx else 'EQUITY', 'exchange_timezone': 'UTC',
+            'instrument_type': 'CURRENCY' if fx else 'EQUITY', 'exchange_timezone': 'Europe/London' if fx else 'UTC',
             'yahoo_symbol': ticker, 'as_of': dates[-1], 'data_points': len(dates),
             'chart_range': TOTAL_RETURN_CHART_RANGE}
 
@@ -121,6 +121,47 @@ class ScenarioCalculationTests(unittest.TestCase):
         self.assertEqual(report['price_sources'][0]['last_date'], '2025-01-31')
         self.assertEqual(report['fx_source']['last_date'], '2025-01-30')
         self.assertAlmostEqual(report['horizons'][0]['rolling']['median'], 1.1 * 1.2 - 1)
+
+    def test_fx_report_timestamp_does_not_adopt_later_final_close(self):
+        # Report time is during the midnight grace. Even if collection
+        # returns Jan 31's final bar later, neither that bar nor Jan
+        # 30 substituted as the endpoint can enter the scenario yet.
+        dates = ["2024-12-31", "2025-01-30", "2025-01-31"]
+        fx = daily_history(dates, [1000, 1100, 1400], ticker=FX_SYMBOL, fx=True)
+        prices = daily_history(["2024-12-31", "2025-01-31"], [100, 110], currency="USD", ticker="ACME")
+        valued = snapshot(("ACME", "USD", 100, 1))
+        result = calculate_scenarios(valued, {"ACME": prices}, fx,
+                                     "2025-02-01T00:01:00+00:00", SETTINGS)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["coverage_pct"], 0)
+        self.assertEqual(result["fx_source"]["last_date"], "2024-12-31")
+        self.assertIn("아직 런던 기준으로 완료되지 않았습니다", result["fx_source"]["reason"])
+        self.assertEqual(result["historical_risk"], [])
+        after = calculate_scenarios(valued, {"ACME": prices}, fx,
+                                    "2025-02-01T00:02:00+00:00", SETTINGS)
+        self.assertEqual(after["coverage_pct"], 100)
+        self.assertEqual(after["fx_source"]["last_date"], "2025-01-31")
+        self.assertAlmostEqual(after["historical_risk"][0]["cumulative_return"], 1.1 * 1.4 - 1)
+
+    def test_fx_weekend_month_end_uses_completed_friday(self):
+        # February 28 is Saturday; the last eligible weekday is Friday.
+        # The March 1 UTC midnight grace does not block Friday's close.
+        dates = ["2026-01-30", "2026-02-27"]
+        fx = daily_history(dates, [1000, 1100], ticker=FX_SYMBOL, fx=True)
+        prices = daily_history(dates, [100, 110], currency="USD", ticker="ACME")
+        result = calculate_scenarios(snapshot(("ACME", "USD", 100, 1)), {"ACME": prices}, fx,
+                                     "2026-03-01T00:01:00+00:00", SETTINGS)
+        self.assertEqual(result["coverage_pct"], 100)
+        self.assertEqual(result["fx_source"]["last_date"], "2026-02-27")
+        self.assertAlmostEqual(result["historical_risk"][0]["cumulative_return"], 1.1 * 1.1 - 1)
+
+    def test_fx_legacy_new_york_date_labels_are_not_accepted(self):
+        fx = synthetic_history(180, ticker=FX_SYMBOL, fx=True)
+        fx["exchange_timezone"] = "America/New_York"
+        prices = synthetic_history(180, currency="USD", ticker="ACME")
+        result = self.calculate(snapshot(("ACME", "USD", 100, 1)), {"ACME": prices}, fx)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("런던 기준 관측일", result["fx_source"]["reason"])
 
     def test_bootstrap_seed_reproduces_whole_vectors_and_contiguous_blocks(self):
         rows = [(2.0, 0.5), (0.5, 2.0)] * 8

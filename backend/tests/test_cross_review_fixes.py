@@ -171,6 +171,7 @@ def raw_report(**overrides):
 class ServerCompleteTests(unittest.TestCase):
     def test_contradictory_complete_normalised_to_partial(self):
         self.assertTrue(server.report(raw_report())['complete'])
+        self.assertTrue(server.report(raw_report(research_v2=None))['complete'])
         for overrides in (
                 {'section_status': {'macro': {'status': 'partial'}}},
                 {'missing_items': [{'section': 'macro', 'reason': 'gap'}]},
@@ -182,6 +183,109 @@ class ServerCompleteTests(unittest.TestCase):
         # Coverage checklist alone does not clear complete.
         self.assertTrue(server.report(raw_report(missing_items=[
             {'section': 'coverage', 'reason': '미충족 주제: x'}]))['complete'])
+
+
+    def test_browser_import_roundtrip_keeps_coverage_and_price_diagnostics(self):
+        from fastapi.testclient import TestClient
+        raw = raw_report(missing_items=[
+            {'section': 'coverage', 'symbol': 'ACME', 'reason': '미충족 주제: x'}],
+            price_history_status={'ACME': {'status': 'ok', 'symbol': 'ACME',
+                'data_points': 220, 'cached': True, 'cache_age_seconds': 3600,
+                'cache_fetched_at': '2026-01-01T00:00:00+00:00',
+                'warnings': ['TTL 안 시세 캐시 사용']}})
+        first = server.report(raw)
+        self.assertTrue(first['complete'])
+        self.assertTrue(server.report(first)['complete'])
+        self.assertEqual(first['missing_items'], ['ACME: 미충족 주제: x'])
+        # The browser serialises the display strings, structured companion
+        # and array form of the price history, not the original map.
+        browser = copy.deepcopy(first)
+        browser['price_history_status'] = list(browser['price_history_status'].values())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server, 'DATA', Path(tmp)), \
+                patch.object(server, 'MODE', 'local'), patch.object(server, 'job', None):
+            client = TestClient(server.api, base_url='http://127.0.0.1:8000',
+                                client=('127.0.0.1', 32000))
+            response = client.post('/api/workspace', json={'report': browser},
+                                   headers={'Origin': 'http://127.0.0.1:8000'})
+            self.assertEqual(response.status_code, 200, response.text)
+            saved = client.get('/api/workspace').json()['report']
+            self.assertTrue(saved['complete'])
+            self.assertEqual(saved['missing_items_detail'], first['missing_items_detail'])
+            self.assertEqual(saved['price_history_status'], first['price_history_status'])
+            self.assertEqual(saved['collection_status'], first['collection_status'])
+            self.assertEqual(server.report(saved), saved)
+
+    def test_missing_items_block_without_matching_coverage_type(self):
+        coverage = {'section': 'coverage', 'symbol': 'ACME', 'reason': '미충족 주제: x'}
+        label = 'ACME: 미충족 주제: x'
+        for overrides in (
+            {'missing_items': [label]},  # legacy text alone proves no category
+            {'missing_items': [label], 'missing_items_detail': [coverage,
+                {**coverage, 'section': 'technical_analysis'}]},
+            {'missing_items': [coverage, label]},  # exact same label in another slot
+            {'missing_items': [label], 'diagnostics': {'missing_items': [coverage]}},
+            {'missing_items': ['a'*300 + ' blocking suffix'], 'missing_items_detail': [
+                {'section': 'coverage', 'reason': 'a'*300, 'field': 'report', 'index': 0}]},
+            {'diagnostics': {'missing_items': [{'section': 'macro', 'reason': 'gap'}]}},
+            {'diagnostics': {'section_status': {'macro': {'status': 'partial'}}}},
+            {'diagnostics': {'pipeline_error': 'SyntheticError'}},
+            {'price_history_status': [{'symbol': 'ACME', 'status': 'missing'}]},
+        ):
+            self.assertFalse(server.report(raw_report(**overrides))['complete'], overrides)
+
+    def test_saved_collection_verdict_merges_top_warning_and_nested_copies(self):
+        good = {'status': 'completed', 'entries': [
+            {'scope': 'portfolio', 'symbol': 'ACME', 'provider': 'SEC',
+             'status': 'success', 'reason': '자료 확보'}]}
+        bad = {'status': 'partial', 'entries': [
+            {'scope': 'portfolio', 'symbol': 'ACME', 'provider': 'Yahoo Finance',
+             'status': 'failed', 'reason': 'HTTP_429'}]}
+        with self.assertRaises(ValueError):
+            server.report(raw_report(collection_status={'status':'failed', 'entries':[]}))
+        for overrides in (
+            {'collection_status': bad},
+            {'warnings': ['ACME: Yahoo 수집 실패 (HTTP_429)']},
+            {'collection_status': good, 'diagnostics': {'collection_status': bad}},
+            {'section_status': {'collection_portfolio': {'status': 'completed'}},
+             'diagnostics': {'section_status': {'collection_portfolio': {
+                'status': 'partial', 'reason': 'ACME: Yahoo 수집 실패 (HTTP_429)'}}}},
+        ):
+            parsed = server.report(raw_report(**overrides))
+            self.assertFalse(parsed['complete'], overrides)
+            self.assertEqual(parsed['collection_status']['status'], 'partial')
+            self.assertTrue(any(entry['status'] == 'failed'
+                                for entry in parsed['collection_status']['entries']))
+            self.assertFalse(server.report(parsed)['complete'])
+
+    def test_malformed_missing_item_rejected_before_serialization(self):
+        for overrides in (
+            {'missing_items': [{'section': 'macro', 'reason': 123}]},
+            {'missing_items': {}}, {'diagnostics': {'missing_items': [None]}},
+            {'missing_items_detail': [{'section': 'coverage', 'reason': 42}]},
+        ):
+            with self.assertRaises(ValueError):
+                server.report(raw_report(**overrides))
+
+    def test_malformed_price_history_rejected_before_serialization(self):
+        for field in ([42], [None], 'bad', [{'status': 'ok'}],
+                      [{'symbol': 'ACME', 'status': None}],
+                      [{'symbol': 'ACME', 'status': 'missing', 'currency': 123}],
+                      [{'symbol': 'ACME', 'status': 'ok', 'cache_age_seconds': float('inf')}]):
+            with self.assertRaises(ValueError):
+                server.report(raw_report(price_history_status=field))
+
+    def test_malformed_collection_returns_422_not_server_error(self):
+        from fastapi.testclient import TestClient
+        raw = raw_report(collection_status={'status': 'partial', 'entries': [
+            {'scope': {}, 'symbol': 'ACME', 'provider': 'Yahoo',
+             'status': 'failed', 'reason': 'bad fixture'}]})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server, 'DATA', Path(tmp)), \
+                patch.object(server, 'MODE', 'local'), patch.object(server, 'job', None):
+            client = TestClient(server.api, base_url='http://127.0.0.1:8000',
+                                client=('127.0.0.1', 32000))
+            response = client.post('/api/workspace', json={'report': raw},
+                                   headers={'Origin': 'http://127.0.0.1:8000'})
+            self.assertEqual(response.status_code, 422, response.text)
 
 
 class DuplicateInsightTests(unittest.TestCase):
