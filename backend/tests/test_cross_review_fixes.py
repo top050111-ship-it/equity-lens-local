@@ -357,10 +357,23 @@ class FallbackCacheIdentityTests(unittest.TestCase):
             def fetch(*args):
                 raise RuntimeError('offline fixture')
 
-            result = price_history.get_price_history(
-                'ACME', cache_dir=directory, attempts=1, fetch=fetch,
-                sleep=lambda _: None, import_dir=directory, now=now_epoch)
+            # The injected ``fetch`` only replaces the Yahoo leg; the
+            # diversified alternate channels (Naver US, Nasdaq) must
+            # also stay offline. Unmocked, they reach the real network
+            # and a runner whose egress they accept returns a valid
+            # ACME series, so the result is 'ok' there and 'missing'
+            # only where they refuse this client (CI failure,
+            # 2026-12-30). Refuse them like the observed 409/timeout.
+            with patch('price_history.fetch_alternate',
+                       side_effect=NetworkError(409)) as alternate:
+                result = price_history.get_price_history(
+                    'ACME', cache_dir=directory, attempts=1, fetch=fetch,
+                    sleep=lambda _: None, import_dir=directory, now=now_epoch)
+        self.assertEqual(
+            [call.args[0] for call in alternate.call_args_list],
+            ['네이버페이 증권(미국)', 'Nasdaq'])
         self.assertEqual(result['status'], 'missing')
+        self.assertEqual(result['data_points'], 0)
 
 
 class Gate403Tests(unittest.TestCase):
