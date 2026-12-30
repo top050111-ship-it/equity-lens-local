@@ -33,8 +33,6 @@ function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
   const missing = researchMissingItems(report);
   const collectionLines = collectionDiagnosticLines(report);
   const crossReviewLines = crossReviewDiagnosticLines(report);
-  const collectionStatus = (report.collection_status ??
-    report.research_v2?.collection_status)?.status;
   return (
     <section className="rounded-xl border border-slate-200 bg-slate-50 p-4" aria-label="섹션 상태 및 진단">
       <h3 className="text-sm font-semibold text-slate-900">섹션 상태 · 진단</h3>
@@ -53,23 +51,29 @@ function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
         ))}
       </ul>
       {!!report.partial_reasons.length && (
-        <p className="mt-2 text-xs leading-5 text-amber-800">
-          부분 완료 사유: {report.partial_reasons.join(" · ")}
-        </p>
+        <details className="mt-2 text-xs leading-5 text-amber-800">
+          <summary>부분 완료 사유 {new Set(report.partial_reasons).size}건 보기</summary>
+          <ul className="list-disc pl-5">{[...new Set(report.partial_reasons)].map(reason =>
+            <li key={reason}>{reason}</li>)}</ul>
+        </details>
       )}
       {report.preliminary && (
         <p className="mt-2 text-xs leading-5 text-amber-800">중간 저장본입니다. 기술적 분석이 끝나기 전이라 최종본이 아닙니다.</p>
       )}
       {!!missing.length && (
-        <p className="mt-2 text-xs leading-5 text-slate-500">
-          전체 부족 항목 ({missing.length}개): {missing.join(", ")}
-        </p>
+        <details className="mt-2 text-xs leading-5 text-slate-500">
+          <summary>전체 부족 항목 ({missing.length}개) 보기</summary>
+          <ul className="list-disc pl-5">{missing.map((reason, index) =>
+            <li key={index}>{reason}</li>)}</ul>
+        </details>
       )}
       {!!collectionLines.length && (
         <div className="mt-2">
-          {collectionLines.map(line => (
-            <p key={line} className="text-xs leading-5 text-slate-500">{line}</p>
-          ))}
+          <p className="text-xs leading-5 text-slate-500">{collectionLines[0]}</p>
+          {collectionLines.length > 1 && <details className="text-xs leading-5 text-slate-500">
+            <summary>공급처별 수집 진단 보기</summary>
+            {collectionLines.slice(1).map((line, index) => <p key={index}>{line}</p>)}
+          </details>}
         </div>
       )}
       {!!crossReviewLines.length && (
@@ -85,8 +89,7 @@ function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
           <p key={line} className="mt-1 text-xs leading-5 text-slate-500">{line}</p>
         ))}
       </div>
-      {!missing.length && rows.every((d) => d.status === "completed") &&
-       collectionStatus !== "partial" && collectionStatus !== "failed" && (
+      {!missing.length && mainReportComplete(report) && (
         <p className="mt-2 text-xs text-slate-500">모든 섹션이 완료되었습니다. 부족한 항목이 없습니다.</p>
       )}
     </section>
@@ -209,12 +212,16 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
   <div className={demo?"notice demo-notice":"notice private-notice"}>{demo?<FlaskIcon/>:<ShieldCheck size={17}/>}<span>{demo?<><strong>가상 데이터 시연</strong><span className="notice-divider">|</span>가격·뉴스·보고서는 예시입니다. 실제 계좌나 AI에 연결되어 있지 않습니다.</>:<><strong>나만의 리서치 공간</strong><span className="notice-divider">|</span>마지막 수신 {formattedAt(data.updated_at)} · 화면은 10초마다 확인합니다.</>}</span>{demo&&<a href={import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true"?"/project":"/dashboard"}>{import.meta.env.VITE_PUBLIC_DEMO_ONLY==="true"?"프로젝트 소개":"내 데이터 연결"}<ArrowRight size={15}/></a>}</div>
   {error&&<div role="alert" className="notice error-notice"><AlertTriangle size={18}/>{error}<Button size="sm" variant="outline" onClick={()=>refresh()}>다시 시도</Button></div>}
   {loading?<div className="grid gap-4 md:grid-cols-3 py-6">{[1,2,3].map(n=><Skeleton className="h-32 rounded-xl" key={n}/>)}</div>:<>
-  <div className="metrics-grid"><Metric label="주식 평가액 · 현금 제외" value={s?won(s.calculated_equity_value_krw):"—"} foot={demo?"가상 환율 1 USD = 1,400 KRW":"원화 환산 참고치"}/><Metric label="보유 종목" value={s?`${s.positions.length}`:"—"} foot="국내 · 미국 주식과 ETF" suffix="종목"/><Metric label="최대 종목 비중" value={s?topWeight.toFixed(1)+"%":"—"} foot={s?.positions.find(p=>p.weight_pct===topWeight)?.name||"자료 연결 대기"}/><Metric label="에이전트 상태" value={demo?"DEMO":pending&&!currentJobReport?"분석 중":agentStatus} foot={demo?"4개의 역할 · 시연 결과":r?"저장된 보고서 상태 · 연결 상태와 별개":online?"연결됨 · 첫 보고서 대기":"결과 파일을 가져오거나 수집기를 실행하세요"} compact/></div>
+  <div className="metrics-grid"><Metric label={s?.valuation_status==="recent_market_quotes"?"주식 평가액 · 현금 제외":"주식 평가액(참고) · 현금 제외"} value={s?won(s.calculated_equity_value_krw):"—"} foot={demo?"가상 환율 1 USD = 1,400 KRW":s?.valuation_at?"계산 "+formattedAt(s.valuation_at)+" · 시세/환율 기준 확인":"계산 시각 미확인 · 원화 환산 참고치"}/><Metric label="보유 종목" value={s?`${s.positions.length}`:"—"} foot="국내 · 미국 주식과 ETF" suffix="종목"/><Metric label="최대 종목 비중" value={s?topWeight.toFixed(1)+"%":"—"} foot={s?.positions.find(p=>p.weight_pct===topWeight)?.name||"자료 연결 대기"}/><Metric label="에이전트 상태" value={demo?"DEMO":pending&&!currentJobReport?"분석 중":agentStatus} foot={demo?"4개의 역할 · 시연 결과":r?"저장된 보고서 상태 · 연결 상태와 별개":online?"연결됨 · 첫 보고서 대기":"결과 파일을 가져오거나 수집기를 실행하세요"} compact/></div>
   <div className="overview-grid">
-   <section className="panel portfolio-panel"><div className="panel-heading"><div><h2>포트폴리오 구성</h2><p>주식 평가액 기준 비중</p></div><span className="quiet-badge">{demo?"SAMPLE":s?"MY PORTFOLIO":"NO DATA"}</span></div>
+   <section className="panel portfolio-panel"><div className="panel-heading"><div><h2>포트폴리오 구성</h2><p>선택한 포트폴리오 평가액 기준 비중 · 아래 분석 결과의 입력 시점과 다를 수 있음</p></div><span className="quiet-badge">{demo?"SAMPLE":s?"MY PORTFOLIO":"NO DATA"}</span></div>
+    {s&&!demo&&<div className="mb-2 text-xs leading-5 text-slate-500">
+      {s.valuation_status==="recent_market_quotes"?"최근 공개 시세·종가 반영(실시간 보장 아님)":"저장·수기 가격 또는 확인되지 않은 입력값 기준 참고치"}
+      {s.fx&&<> · 적용 USD/KRW {s.fx.midRate.toLocaleString("ko-KR",{maximumFractionDigits:4})} · {s.fx.source} · {formattedAt(s.fx.validFrom)}{s.fx_refresh_status==="failed"?" (갱신 실패·참고 환율)":s.fx_refresh_status==="quote"?" (공개 관측)":" (갱신 여부 미확인)"}</>}
+    </div>}
     {s&&s.positions.length>0?<><div className="allocation-area"><div className="donut-wrap"><ResponsiveContainer width="100%" height={206}><PieChart><Pie data={s.positions} dataKey="weight_pct" nameKey="name" innerRadius={69} outerRadius={92} paddingAngle={2} stroke="none">{s.positions.map((p,i)=><Cell key={p.symbol} fill={colors[i%colors.length]}/>)}</Pie><Tooltip formatter={value=>Number(value).toFixed(1)+"%"}/></PieChart></ResponsiveContainer><div className="donut-center"><strong>{s.positions.length}</strong><span>HOLDINGS</span></div></div><div className="allocation-legend">{s.positions.slice(0,6).map((p,i)=><div key={p.symbol}><span className="color-key" style={{background:colors[i%colors.length]}}/><span>{p.name}</span><strong>{p.weight_pct.toFixed(1)}<small>%</small></strong></div>)}{s.positions.length>6&&<span className="meta">외 {s.positions.length-6}개 종목은 아래 표에서 확인</span>}</div></div>
-    <Table><TableHeader><TableRow><TableHead>종목</TableHead><TableHead className="text-right">가격</TableHead><TableHead className="text-right">수량</TableHead><TableHead className="text-right">비중</TableHead><TableHead className="text-right">시세 기준</TableHead></TableRow></TableHeader><TableBody>{s.positions.map((p,i)=><TableRow key={p.symbol}><TableCell><div className="ticker-cell"><span className="ticker-mark" style={{color:colors[i%colors.length],background:colors[i%colors.length]+"12"}}>{p.symbol.slice(0,2)}</span><div><strong>{p.name}</strong><small>{p.symbol} · {p.market}</small></div></div></TableCell><TableCell className="text-right tabular-nums whitespace-nowrap">{p.currency==="USD"?"$":"₩"}{p.price.toLocaleString("ko-KR",{maximumFractionDigits:2})}</TableCell><TableCell className="text-right tabular-nums">{p.quantity.toLocaleString("ko-KR",{maximumFractionDigits:5})}</TableCell><TableCell className="text-right tabular-nums font-semibold">{p.weight_pct.toFixed(1)}%</TableCell><TableCell className="text-right"><span className="meta whitespace-nowrap">{demo?"가상 가격":formattedAt(p.price_at)}</span></TableCell></TableRow>)}</TableBody></Table></>:<Empty className="min-h-80"><EmptyHeader><BriefcaseBusiness className="mx-auto text-slate-400" size={32}/><EmptyTitle>{s?"보유 주식이 없습니다":"포트폴리오를 연결해 주세요"}</EmptyTitle><EmptyDescription>{manual?"보유 종목을 직접 입력하면 종목별 평가액과 비중을 확인할 수 있습니다.":"계좌 자료를 연결하거나 수기 포트폴리오에 보유 종목을 직접 입력하세요."}</EmptyDescription></EmptyHeader><Button asChild variant="outline"><a href={manual?"/portfolio/manual":"/connect"}>{manual?"종목 직접 입력":"데이터 연결"}<ArrowRight size={15}/></a></Button></Empty>}
-    <div className="panel-foot"><Clock3 size={14}/>보유 수량 기준 {formattedAt(s?.as_of)}{demo&&" · 시연 시점"}</div>
+    <Table><TableHeader><TableRow><TableHead>종목</TableHead><TableHead className="text-right">가격</TableHead><TableHead className="text-right">수량</TableHead><TableHead className="text-right">비중</TableHead><TableHead className="text-right">시세 기준</TableHead></TableRow></TableHeader><TableBody>{s.positions.map((p,i)=><TableRow key={p.symbol}><TableCell><div className="ticker-cell"><span className="ticker-mark" style={{color:colors[i%colors.length],background:colors[i%colors.length]+"12"}}>{p.symbol.slice(0,2)}</span><div><strong>{p.name}</strong><small>{p.symbol} · {p.market}</small></div></div></TableCell><TableCell className="text-right tabular-nums whitespace-nowrap">{p.currency==="USD"?"$":"₩"}{p.price.toLocaleString("ko-KR",{maximumFractionDigits:2})}</TableCell><TableCell className="text-right tabular-nums">{p.quantity.toLocaleString("ko-KR",{maximumFractionDigits:5})}</TableCell><TableCell className="text-right tabular-nums font-semibold">{p.weight_pct.toFixed(1)}%</TableCell><TableCell className="text-right"><span className="meta whitespace-nowrap">{demo?"가상 가격":formattedAt(p.price_at)}</span>{!demo&&<span className="block text-xs text-slate-500">{p.price_source} · {p.price_quality}{p.price_refresh_status==="failed"?" · 갱신 실패":p.price_refresh_status==="completed_close"?" · 완료 거래일 종가":""}</span>}</TableCell></TableRow>)}</TableBody></Table></>:<Empty className="min-h-80"><EmptyHeader><BriefcaseBusiness className="mx-auto text-slate-400" size={32}/><EmptyTitle>{s?"보유 주식이 없습니다":"포트폴리오를 연결해 주세요"}</EmptyTitle><EmptyDescription>{manual?"보유 종목을 직접 입력하면 종목별 평가액과 비중을 확인할 수 있습니다.":"계좌 자료를 연결하거나 수기 포트폴리오에 보유 종목을 직접 입력하세요."}</EmptyDescription></EmptyHeader><Button asChild variant="outline"><a href={manual?"/portfolio/manual":"/connect"}>{manual?"종목 직접 입력":"데이터 연결"}<ArrowRight size={15}/></a></Button></Empty>}
+    <div className="panel-foot"><Clock3 size={14}/>보유 수량 기준 {formattedAt(s?.as_of)}{demo&&" · 시연 시점"}{!demo&&" · 갱신 실패 시 저장 가격·환율 참고"}</div>
    </section>
    <section className="agents-panel">
     <div className="flex justify-between items-center"><span className="micro-label">AGENT CONSOLE</span><span className="agent-count">{agentRoles.length} AGENTS</span></div>

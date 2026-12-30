@@ -87,7 +87,7 @@ export function ManualPortfolio() {
 
   return <AppShell active="manual" user="내 컴퓨터 · 로컬 전용">
     <header className="page-heading"><div><h1>포트폴리오 직접 입력</h1>
-      <p>보유 수량과 현지 통화 가격을 입력하세요. 저장하면 종목별 원화 평가액과 비중을 확인할 수 있습니다.</p></div></header>
+      <p>보유 수량과 공개 시세 조회 실패 시 사용할 현지 통화 참고 가격을 입력하세요. 저장 시 입력값으로 평가액을 계산하고, 분석 시 공개 가격·환율로 다시 계산합니다.</p></div></header>
     {error && <div className="notice error-notice" role="alert">{error}</div>}
     {!saved ? <p role="status">{error ? "새로고침해 다시 불러오세요." : "보유 내역을 불러오는 중…"}</p> :
     <form onSubmit={save} className="manual-form"><fieldset disabled={busy}>
@@ -104,7 +104,7 @@ export function ManualPortfolio() {
             <label>자산 유형<select value={row.asset_type} onChange={e=>change(row.id,"asset_type",e.target.value)}>
               <option value="auto">설정에 따름</option><option value="company">기업 주식</option><option value="fund">ETF·펀드</option></select></label>
             <label>보유 수량<Input type="number" step="any" min="0.0000000001" required value={row.quantity} onChange={e=>change(row.id,"quantity",e.target.value)}/></label>
-            <label>주당 평가가격 ({domestic(row.market)?"KRW":"USD"})<Input type="number" step="any" min="0.0000000001" required value={row.price} onChange={e=>change(row.id,"price",e.target.value)}/></label>
+            <label>주당 참고가격 ({domestic(row.market)?"KRW":"USD"})<Input type="number" step="any" min="0.0000000001" required value={row.price} onChange={e=>change(row.id,"price",e.target.value)}/></label>
           </div>
           <Button type="button" variant="ghost" aria-label={'종목 '+(index+1)+' 삭제'} disabled={rows.length===1} onClick={()=>setRows(all=>all.filter(r=>r.id!==row.id))}><Trash2 size={15}/>삭제</Button>
         </fieldset>)}
@@ -112,7 +112,7 @@ export function ManualPortfolio() {
       </section>
       <section className="panel settings-panel"><h2>평가 기준</h2>
         <div className="holding-fields valuation-fields">
-          {hasUSD&&<label>원/달러 환율 (1 USD당 KRW)<Input type="number" step="any" min="0.0000000001" required value={fx} onChange={e=>setFx(e.target.value)}/></label>}
+          {hasUSD&&<label>참고 원/달러 환율 (1 USD당 KRW)<Input type="number" step="any" min="0.0000000001" required value={fx} onChange={e=>setFx(e.target.value)}/></label>}
           <label>가격·환율 기준 시각 (선택)<Input type="datetime-local" value={time} onChange={e=>setTime(e.target.value)}/></label>
         </div>
         <p>기준 시각을 비우면 ‘시각 미확인’으로 표시합니다. 분석 시 공개 시세와 환율을 조회하고, 조회에 실패한 항목에는 입력값을 사용합니다.</p>

@@ -10,7 +10,7 @@ from typing import Literal
 from evidence_grounding import observation_choices, numeric_tokens, numeric_issues, interpretation_issues, evidence_scope_issues, prohibited_expression_issues, QualitativeText
 from common import now, stamp
 from broker import analysis_positions
-from model_runtime import CODEX_USAGE_LIMIT, codex_usage_limited
+from model_runtime import CLOUD_BACKENDS, CODEX_USAGE_LIMIT, codex_usage_limited
 from remaining_fixes import equity_fund_rate_candidate, overseas_financing_rate_candidate
 
 TOPICS=('growth','profitability','cashflow','balance_sheet','business','capital_allocation','catalyst','risk','valuation','fund_structure')
@@ -137,6 +137,25 @@ def source_budget(sources,limit=24,char_limit=15000,*,profile=None):
         if has_body and s.get('kind')=='filing_index':
             continue
         groups.setdefault(s.get('kind','news'),[]).append(s)
+    # The newest event often has many repetitive SEC cover/signature
+    # fragments. Give each substantive excerpt topic a chance before
+    # spending the budget on context fragments or another same-topic item.
+    # This is a sampling order, not a claim of accuracy or materiality.
+    excerpt_groups = {}
+    context = []
+    for source in groups['filing_excerpt']:
+        match = re.search(r' · ([^·]+) · 문자 \d+$', source.get('title', ''))
+        topic = match[1].strip() if match else None
+        if topic and topic != 'context':
+            excerpt_groups.setdefault(topic, []).append(source)
+        else:
+            context.append(source)
+    diverse = []
+    while any(excerpt_groups.values()):
+        for items in excerpt_groups.values():
+            if items:
+                diverse.append(items.pop(0))
+    groups['filing_excerpt'] = diverse + context
     byte_limit = _evidence_byte_limit(profile, char_limit)
     selected=[];used=0;used_bytes=0;seen=set()
     while any(groups.values()) and len(selected)<limit:
@@ -179,6 +198,8 @@ def coverage(dossier,insights):
         if topic in covered:status='검토 통과';reason='해당 주제의 근거 검토를 통과한 논점이 있음; 완전한 실사는 아님'
         elif topic in needs and not needs[topic]<=available:
             status='자료 부족';reason='필요 재무계정 미확보: '+', '.join(sorted(needs[topic]-available))
+        elif topic in needs and needs[topic] <= available:
+            status='미충족';reason='필요 재무계정은 확보했으나 해당 주제의 검토 통과 해석 없음'
         else:status='미충족';reason='자료 미확보 또는 해당 주제의 검토 통과 논점 없음'
         result.append(dict(topic=topic,label=TOPIC_LABELS[topic],status=status,reason=reason))
     return result
@@ -233,6 +254,33 @@ def review_draft(model,draft,payload):
     return kept,numeric_audit+audit,checked
 
 
+def material_repair_topics(selected, accepted, asset_type):
+    """Choose at most two uncovered topics with selected material evidence."""
+    from evidence_grounding import financial_rows
+    covered = {i['topic'] for i in accepted}
+    available = {r.get('metric') for r in financial_rows(selected)}
+    candidates = []
+    if asset_type != 'fund':
+        for topic, required in (
+                ('growth', {'revenue'}), ('profitability', {'revenue', 'operating_income'}),
+                ('cashflow', {'operating_cashflow', 'ppe_purchases'}),
+                ('balance_sheet', {'cash', 'liabilities'})):
+            if required <= available:
+                candidates.append(topic)
+    for source in selected:
+        if source.get('primary') is not True or source.get('kind') not in ('filing_excerpt', 'fund_document'):
+            continue
+        match = re.search(r' · ([^·]+) · 문자 \d+$', source.get('title', ''))
+        topic = match[1].strip() if match else None
+        mapped = ({'business':'business', 'capital':'capital_allocation', 'outlook':'catalyst', 'risk':'risk'}
+                  if asset_type != 'fund' else
+                  {'risk':'risk', 'fund_structure':'fund_structure', 'strategy':'fund_structure',
+                   'objective':'fund_structure', 'outlook':'catalyst'})
+        if topic in mapped:
+            candidates.append(mapped[topic])
+    return [topic for topic in dict.fromkeys(candidates) if topic not in covered][:2]
+
+
 def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False):
     from agents import failure, Report, to_dict
     symbol=position['symbol']
@@ -274,6 +322,38 @@ def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False
                 diagnostic_draft={'verified':False,'report':to_dict(draft),'previous_attempt':first_draft}
                 accepted,audit,report=review_draft(model,draft,payload)
                 audit=prior_audit+[{**a,'item_id':'A1_'+a['item_id']} for a in audit]
+            elif (len(accepted) <= 1 and isinstance(model,Model)
+                  and getattr(model,'backend',None) in CLOUD_BACKENDS
+                  and not getattr(model,'comparison_mode',False)
+                  and not payload.get('repair_notes') and not codex_usage_limited(model,first_call)):
+                # A valid first claim is never regenerated or removed. A
+                # single bounded follow-up may add missing material topics,
+                # but only from already selected evidence, and only if the
+                # new claims pass the same independent gates.
+                targets = material_repair_topics(selected, accepted, payload['asset_type'])
+                if targets:
+                    request = {**copy.deepcopy(payload),'repair_target_topics':targets,
+                               'repair_notes':[a['reason'] for a in audit if not a['accepted']][:4]}
+                    prior_draft = diagnostic_draft
+                    try:
+                        extra_draft = ResearchDraft.model_validate(to_dict(model.research(request)))
+                        extra_draft.insights = [i for i in extra_draft.insights if i.topic in targets][:2]
+                        extra, extra_audit, extra_report = review_draft(model,extra_draft,payload)
+                        from agents import is_similar_text, rebuild_summary
+                        for insight, finding in zip(extra, extra_report.findings):
+                            if (insight['topic'] not in {i['topic'] for i in accepted}
+                                    and not any(is_similar_text(finding.claim, old.claim) for old in report.findings)):
+                                accepted.append(insight)
+                                report.findings.append(finding)
+                        report.limitations = list(dict.fromkeys(report.limitations + extra_report.limitations))
+                        rebuild_summary(report)
+                        diagnostic_draft = {'verified':False,'report':to_dict(extra_draft),'previous_attempt':prior_draft,
+                                            'repair_target_topics':targets}
+                        audit = [{**a,'item_id':'A0_'+a['item_id']} for a in audit] + [
+                            {**a,'item_id':'A1_'+a['item_id']} for a in extra_audit]
+                    except Exception as exc:
+                        from agents import error_code
+                        notes.append('미충족 주제 추가 검토 미완료 ['+error_code(exc)+']; 기존 검토 결과 보존')
             stage={'status':'ok' if accepted else 'failed','report':to_dict(report),'quality_audit':audit}
             if not accepted and codex_usage_limited(model, first_call):
                 stage['failure_code'] = CODEX_USAGE_LIMIT

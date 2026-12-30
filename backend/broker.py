@@ -95,6 +95,8 @@ class Toss:
         fx = None
         if any(x['currency'] == 'USD' for x in holdings['items']):
             fx = self.get('/api/v1/exchange-rate', {'baseCurrency': 'USD', 'quoteCurrency': 'KRW'})
+            if isinstance(fx, dict):
+                fx = {**fx, 'source': 'Toss REST USD/KRW'}
         rows = []
         for item in holdings['items']:
             symbol = item['symbol']
@@ -125,6 +127,33 @@ def yahoo_symbol(position, overrides=None):
     raise ValueError('Yahoo symbol mapping required')
 
 
+MARKET_QUOTE_SOURCES = frozenset(('Toss REST', 'Toss WebSocket', 'Yahoo Finance',
+                                  '네이버페이 증권', '네이버페이 증권(미국)'))
+MARKET_FX_SOURCES = frozenset(('Toss REST USD/KRW', 'Yahoo Finance USD/KRW; 매매 체결환율 아님'))
+
+
+def verified_market_quote(position):
+    source = str(position.get('price_source') or '').removesuffix(' · 저장 수량 기준')
+    at = stamp(position.get('price_at'))
+    age = age_seconds(position.get('price_at'))
+    return (source in MARKET_QUOTE_SOURCES
+            and position.get('price_refresh_status') not in ('failed', 'completed_close')
+            and position.get('price_quality') not in ('수량·가격 미확인',)
+            and at is not None and age is not None and 0 <= age <= 900
+            and decimal(position.get('price')) > 0)
+
+
+def verified_market_fx(fx, refresh_status=None):
+    if not isinstance(fx, dict) or refresh_status == 'failed':
+        return False
+    start, end, current = stamp(fx.get('validFrom')), stamp(fx.get('validUntil')), stamp(now())
+    try:
+        return (fx.get('source') in MARKET_FX_SOURCES and decimal(fx.get('midRate')) > 0
+                and start is not None and end is not None and start <= current <= end)
+    except ValueError:
+        return False
+
+
 def value_snapshot(snapshot):
     result = copy.deepcopy(snapshot)
     if not stamp(result.get('as_of')):raise ValueError('invalid holdings timestamp')
@@ -140,15 +169,33 @@ def value_snapshot(snapshot):
     if usdkrw is not None and usdkrw <= 0:
         raise ValueError('invalid FX rate')
     if fx:
-        valid_until = stamp(fx.get('validUntil'))
-        current_time = stamp(now())
-        if valid_until is None or (current_time is not None and valid_until < current_time):
-            warnings.append('환율 유효기간 경과 또는 미확인; 원화 환산은 참고치입니다.')
+        if not verified_market_fx(fx, result.get('fx_refresh_status')):
+            warnings.append('환율 갱신 실패·수기 입력·출처 또는 유효기간 미확인; 원화 환산은 참고치입니다.')
+    fx_reference = any(p.get('currency') == 'USD' for p in rows) and not verified_market_fx(
+        fx, result.get('fx_refresh_status'))
     for p in result['positions']:
         qty, price = decimal(p['quantity']), decimal(p['price'])
         if qty < 0 or price < 0:
             raise ValueError('negative long-only position')
-        p['price_quality'] = freshness(p.get('price_at'))
+        age_quality = freshness(p.get('price_at'))
+        source = str(p.get('price_source') or '')
+        if source == '사용자 입력':
+            quality = '수기 입력 가격 · 시장 시세 미검증'
+        elif p.get('price_refresh_status') == 'completed_close' or '완료 일봉 종가 참고치' in source:
+            quality = '완료 일봉 종가 참고치'
+        elif p.get('price_refresh_status') == 'failed':
+            quality = '시세 갱신 실패 · 저장 가격 참고치'
+        elif source.removesuffix(' · 저장 수량 기준') not in MARKET_QUOTE_SOURCES:
+            quality = '가상 시세' if source == '가상' else '시장 시세 출처 미검증'
+        elif price <= 0:
+            quality = '유효한 시세 미확인'
+        elif stamp(p.get('price_at')) and stamp(p['price_at']) > stamp(now()):
+            quality = '미래 시각 오류'
+        else:
+            quality = age_quality
+        if p.get('price_refresh_status') == 'failed' and source == '사용자 입력':
+            quality += ' · 갱신 실패'
+        p['price_quality'] = quality
         if p['price_quality'] != '최근 관측':
             warnings.append(f"{p['symbol']}: {p['price_quality']}")
         rate = Decimal(1) if p['currency'] == 'KRW' else usdkrw if p['currency'] == 'USD' else None
@@ -159,6 +206,11 @@ def value_snapshot(snapshot):
         total += value
     for p in result['positions']:
         p['weight_pct'] = float(decimal(p['value_krw']) / total * 100) if total > 0 else 0
+    result['valuation_status'] = ('recent_market_quotes' if rows and not fx_reference
+                                  and all(verified_market_quote(p) for p in rows)
+                                  else 'reference_only')
+    if result['valuation_status'] == 'reference_only' and rows:
+        warnings.append('표시 평가금액은 최신 시장 시세·환율을 모두 검증한 금액이 아닌 참고치입니다.')
     result['calculated_equity_value_krw'] = str(total)
     result['warnings'] = list(dict.fromkeys(warnings))
     result['valuation_at'] = now()
@@ -194,7 +246,8 @@ class LiveQuotes:
             tick_time = stamp(tick['timestamp']) if tick else None
             rest_time = stamp(p.get('price_at'))
             if tick and tick_time and (age_seconds(tick['timestamp']) or 0) >= -300 and (not rest_time or tick_time >= rest_time):
-                p.update(price=tick['price'], price_at=tick['timestamp'], price_source='Toss WebSocket')
+                p.update(price=tick['price'], price_at=tick['timestamp'], price_source='Toss WebSocket',
+                         price_refresh_status='quote')
         result['stream_status'] = status
         return result
 

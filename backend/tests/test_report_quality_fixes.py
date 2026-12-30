@@ -47,6 +47,47 @@ class CollectionStatusTests(unittest.TestCase):
         self.assertEqual(partial['status'], 'partial')
         self.assertEqual(partial['provider'], 'DART')
 
+    def test_known_scope_and_refresh_provenance_does_not_block_complete(self):
+        snapshot, portfolio, macro = bundles()
+        notes = [
+            '수기 입력 수량 기준. 공개 시세를 확보하면 평가가격과 환율을 갱신합니다.',
+            'TEST: SEC 최근 submissions 범위만 조회; 공시 본문 일부·첨부 일부 발췌. 기업별 확장 태그·사업부 수치 자동 정규화 제외.',
+            'TEST: DART CFS 단일 기준; 본문은 키워드 발췌, 주석·사업부 수치 완전 정규화 제외.',
+            'TEST: DART OFS 단일 기준; 본문은 키워드 발췌, 주석·사업부 수치 완전 정규화 제외.',
+            'TEST: 네이버 시세는 이번 조회에서 새로 수집했습니다 (캐시 아님).',
+            'TEST: Yahoo 시세 대체 확보 · 네이버페이 증권',
+            'TEST: Yahoo 시세 대체 확보 · 네이버페이 증권(미국)',
+        ]
+        for note in notes:
+            with self.subTest(note=note):
+                self.assertIsNone(classify_collection_warning(note, assume_collection=True))
+                self.assertEqual(classify_collection_warning(note + ' 수집 실패', assume_collection=True)['status'], 'failed')
+                self.assertIsNotNone(classify_collection_warning(note + ' 일부 누락', assume_collection=True))
+        portfolio['warnings'] = notes
+        result = run_deep_research(FixtureModel(), snapshot, portfolio, macro)
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['collection_status']['status'], 'completed')
+        self.assertTrue(all(note in result['warnings'] for note in notes))
+        # Information-only wording never substitutes for actual sources.
+        missing = build_collection_status({'sources': [], 'warnings': notes}, macro, symbols=['TEST'])
+        self.assertNotEqual(missing['status'], 'completed')
+        portfolio['warnings'] += ['TEST: 정규화 가능한 공식 재무값 없음']
+        failed = run_deep_research(FixtureModel(), snapshot, portfolio, macro)
+        self.assertFalse(failed['complete'])
+
+    def test_source_nature_official_unstructured_interim_statement(self):
+        table = source('E6', source_kind='official_interim_table',
+                       content_scope='공식 6-K 미감사 연결 중간재무표')
+        self.assertIn('공식 공시 중간재무표 수치', source_nature(table))
+        self.assertNotIn('API', source_nature(table))
+
+    def test_cash_conversion_missing_pair_is_not_nonpositive_input(self):
+        undefined = 'TEST 2026-01-01 annual: 영업현금흐름/순이익(현금전환비율) 미계산 — 순손실이라 분모가 양수가 아닙니다.'
+        missing = 'TEST 2026-01-01 annual: 영업현금흐름/순이익(현금전환비율) 미계산 — 같은 기간·기준의 짝 입력 당기순이익이(가) 없습니다.'
+        self.assertIsNone(classify_collection_warning(undefined, assume_collection=True))
+        self.assertIsNone(classify_collection_warning(undefined.replace('아닙니다.', '아니어서 비율의 부호·크기를 품질로 해석할 수 없습니다.'), assume_collection=True))
+        self.assertIsNotNone(classify_collection_warning(missing, assume_collection=True))
+
     def test_bundle_status_is_per_symbol_and_provider(self):
         portfolio = {'sources': [source('E1', symbols=['TEST'])],
                      'warnings': ['TEST: Yahoo chart 시세 실패 (HTTP_429)']}

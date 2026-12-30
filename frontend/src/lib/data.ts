@@ -11,6 +11,7 @@ const rawPositionSchema = z.object({
   symbol: short.min(1), name: short, market: short.default("UNKNOWN"), currency: z.enum(["KRW", "USD"]),
   quantity: number, price: number, price_at: timestamp.nullable().optional(),
   price_quality: short.default("시각 미확인"), price_source: short.default("가져온 자료"),
+  price_refresh_status: z.enum(["quote","completed_close","failed"]).optional(),
   value_krw: number, weight_pct: number.optional(),
 });
 export const positionSchema = z.preprocess(value => {
@@ -63,6 +64,9 @@ function convertHostedSnapshot(value: unknown): unknown {
 const rawSnapshotSchema = z.object({
   as_of: timestamp, valuation_at: timestamp.optional(), calculated_equity_value_krw: number,
   positions: z.array(positionSchema).max(100), warnings: z.array(prose).max(200).default([]),
+  valuation_status: z.enum(["recent_market_quotes","reference_only"]).optional(),
+  fx_refresh_status: z.enum(["quote","failed"]).optional(),
+  fx: z.object({midRate: number, validFrom: timestamp.nullable(), validUntil: timestamp.nullable(), source: short}).optional(),
   stream_status: short.optional(), scope: short.optional(), holdings_source: short.optional(), fallback_reason: prose.optional(), account_checked_at: timestamp.nullable().optional(),
 }).superRefine((s, ctx) => {
   const sum = s.positions.reduce((n,p)=>n+p.value_krw,0);
@@ -676,7 +680,7 @@ export function crossReviewDiagnosticLines(
  *  frontend contracts pin these labels so the two cannot drift apart
  *  silently. */
 export function sourceNatureLabel(source: {
-  kind: string; primary?: boolean; content_scope?: string;
+  kind: string; primary?: boolean; content_scope?: string; source_kind?: string;
 }): string {
   const scope = source.content_scope ?? "";
   const primary = source.primary === true ? "primary"
@@ -688,6 +692,8 @@ export function sourceNatureLabel(source: {
     label = "공식 공시·회사 발표 본문 발췌";
   } else if (source.kind === "fund_document") {
     label = "공식 상품 문서";
+  } else if (source.kind === "financial" && source.primary === true && (source.source_kind === "official_interim_table" || scope.includes("공식 6-K 미감사 연결 중간재무표"))) {
+    label = "공식 공시 중간재무표 수치";
   } else if (source.kind === "financial") {
     label = "공식 재무 API 수치";
   } else if (source.kind === "financial_summary") {

@@ -263,7 +263,8 @@ class ProviderGateTests(ResilienceCase):
             items, warnings = yahoo("ACME", 0)
         worker.assert_not_called()
         self.assertTrue(any(i.get("kind") == "quote" for i in items))
-        self.assertTrue(any("회로차단" in w for w in warnings))
+        self.assertIn("회로차단", items[0]["fallback_reason"])
+        self.assertFalse(any("회로차단" in w for w in warnings))
 
 
 class FailureLabelTests(ResilienceCase):

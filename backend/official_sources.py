@@ -22,8 +22,10 @@ from defusedxml.ElementTree import fromstring as parse_safe_xml
 from common import evidence, now, write_private, decimal
 from common import request as _transport_request
 from remaining_fixes import FUND_EQUITY_EXPOSURE, OVERSEAS_FINANCING_EXPOSURE
+from sec_ifrs_interim import iqm_interim_records, _Tables, _compact
 from financials import (
     SEC_REGISTRATION_FORMS,
+    SEC_INTERIM_FORMS,
     sec_records,
     dart_records,
     deduplicate_records,
@@ -435,6 +437,38 @@ def excerpt_sources(payload, *, symbol, provider, title, url, filed, event_key, 
         offset += len(para) + 1
     selected = []
     used = set()
+    # Event disclosures often announce a consequential agreement/closing in
+    # the first narrative after a numbered item. Preserve that statement
+    # before keyword ranking pulls unrelated covenant/risk boilerplate.
+    if provider == "SEC" and re.fullmatch(r"8-K(?:/A)?", title):
+        item_priority = {item: i for i, item in enumerate((
+            "2.01", "1.01", "1.02", "2.02", "2.03", "3.02", "5.02", "7.01", "8.01"))}
+        headings = list(re.finditer(r"(?im)^[ \t]*item[ \t]*(\d\.\d{2})\b", text))
+        # Prefer actual body headings over a preceding table of contents.
+        candidates = []
+        for index, match in enumerate(headings):
+            item = match.group(1)
+            if item not in item_priority:
+                continue
+            stop = min(len(text), match.start() + 1000,
+                       headings[index + 1].start() if index + 1 < len(headings) else len(text))
+            raw = text[match.start():stop]
+            candidate = raw.strip()
+            if len(candidate) >= 100 and len(candidate.split()) >= 14:
+                start = match.start() + len(raw) - len(raw.lstrip())
+                candidates.append((item_priority[item], start, item, candidate))
+        seen_items = set()
+        for _, start, item, candidate in sorted(candidates, key=lambda c: (c[0], -c[1])):
+            if item in seen_items:
+                continue
+            if len(selected) >= min(2, limit):
+                break
+            seen_items.add(item)
+            selected.append(("event_summary", start, candidate))
+            used.add(start)
+    event_spans = [(off, off + len(chunk)) for topic, off, chunk in selected if topic == "event_summary"]
+    def overlaps_event(off, chunk):
+        return any(off < end and off + len(chunk) > start for start, end in event_spans)
     for topic, words in (TOPIC_WORDS if topics is None else topics).items():
         ranked = sorted(
             (
@@ -444,14 +478,14 @@ def excerpt_sources(payload, *, symbol, provider, title, url, filed, event_key, 
             key=lambda x: (-x[0], x[1]),
         )
         for score, off, chunk in ranked:
-            if score and off not in used:
+            if score and off not in used and not overlaps_event(off, chunk):
                 selected.append((topic, off, chunk))
                 used.add(off)
                 break
     for off, chunk in chunks:
         if len(selected) >= limit:
             break
-        if off not in used:
+        if off not in used and not overlaps_event(off, chunk):
             selected.append(("context", off, chunk))
             used.add(off)
     selected = selected[:limit]
@@ -492,6 +526,39 @@ def sec_cik(value):
     return text.zfill(10)
 
 
+# SEC CIK identifies the issuer rather than its ADS trading currency.
+# IQM's official IFRS consolidated statements are EUR-denominated:
+# https://www.sec.gov/Archives/edgar/data/2113060/000119312526448359/iqmx-ex99_1.htm
+SEC_REPORTING_CURRENCIES = {"0002113060": "EUR"}
+
+
+def sec_earnings_exhibit_names(index_html, directory_names):
+    """Resolve a SEC filing's EX-99 document types, not filenames alone.
+
+    Only simple filenames present in its same-accession directory listing
+    can be returned. No links from index HTML are followed or trusted.
+    """
+    try:
+        parser = _Tables()
+        parser.feed(index_html.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        return []
+    if parser.depth:
+        return []
+    result = []
+    for _, rows in parser.tables:
+        for row in rows:
+            cells = _compact(row)
+            if len(cells) != 5 or not cells[0].isdigit() or not cells[-1].replace(',', '').isdigit():
+                continue
+            _, _, name, form, _ = cells
+            if (re.fullmatch(r"EX-99(?:\.\d+)?", form, re.I)
+                and name in directory_names and re.fullmatch(r"[\w.-]+\.html?", name, re.I)
+                and name not in result):
+                result.append(name)
+    return result[:3]
+
+
 class SEC:
     def __init__(self, cache, user_agent=None):
         # Hosted mode injects the operator's declared identity from
@@ -528,7 +595,7 @@ class SEC:
             if str(payload.get("cik", "")).lstrip("0") != str(int(cik)):
                 raise OfficialError("SEC", "CIK_RESPONSE_MISMATCH")
             rows, notes = sec_records(
-                payload, symbol, cfg.get("reporting_currency", "USD"), now()[:10]
+                payload, symbol, cfg.get("reporting_currency", SEC_REPORTING_CURRENCIES.get(cik, "USD")), now()[:10]
             )
             for row in rows:
                 row["cik"] = str(int(cik))
@@ -560,7 +627,7 @@ class SEC:
                         "40-F/A",
                         "8-K",
                         "8-K/A",
-                        "6-K",
+                        *SEC_INTERIM_FORMS,
                         # Registration statements: a newly listed
                         # issuer may have no periodic report yet.
                         *SEC_REGISTRATION_FORMS,
@@ -581,7 +648,11 @@ class SEC:
                         + "/"
                         + quote(doc, safe="/")
                     )
-                    rows.append(dict(form=form, filed=filed, accession=acc, url=url))
+                    items = recent.get("items", [])
+                    row = dict(form=form, filed=filed, accession=acc, url=url)
+                    if i < len(items) and isinstance(items[i], str):
+                        row["items"] = items[i]
+                    rows.append(row)
                 except (KeyError, IndexError, TypeError):
                     continue
             rows.sort(key=lambda r: (r["filed"], r["accession"]), reverse=True)
@@ -601,7 +672,8 @@ class SEC:
                     + registration["form"]
                     + " 등록신고서를 주 공시로 사용합니다. 상장 전 재무·공모 조건 기준이며 "
                     "후속 정기보고서에서 수정될 수 있습니다.")
-            events = [r for r in rows if r["form"].startswith(("8-K", "6-K"))][:2]
+            all_events = [r for r in rows if r["form"].startswith(("8-K", "6-K"))]
+            events = all_events[:2]
             selected = []
             for row in [periodic, annual, *events]:
                 if row and row not in selected:
@@ -636,35 +708,75 @@ class SEC:
                     )
                 except Exception as exc:
                     out["warnings"].append(symbol + " " + row["form"] + " 본문: " + safe_error(exc))
-            # Earnings releases are frequently in exhibits, not the 8-K primary body.
-            for row in events[:1]:
+            # Earnings releases can be buried behind administrative events.
+            # Domestic 8-K Item 2.02 identifies results; 6-K has no comparable
+            # item code, so inspect a bounded set of recent foreign exhibits.
+            # Do not infer that the latest regulatory notice is earnings.
+            earnings_events = [r for r in all_events if r["form"].startswith("8-K")
+                              and "2.02" in re.split(r"[,;\s]+", r.get("items", ""))]
+            foreign_events = [r for r in all_events if r["form"] in SEC_INTERIM_FORMS]
+            unknown_domestic = [r for r in all_events if r["form"].startswith("8-K") and not r.get("items")]
+            candidates = earnings_events[:2] + foreign_events[:12] + unknown_domestic[:2]
+            found_earnings = False
+            found_table = False
+            reporting_currency = cfg.get("reporting_currency", SEC_REPORTING_CURRENCIES.get(cik, "USD"))
+            needs_table = cik == "0002113060" and reporting_currency == "EUR"
+            for row in candidates:
+                if found_earnings and (not needs_table or found_table):
+                    break
                 try:
-                    index = self.get(row["url"].rsplit("/", 1)[0] + "/index.json", ttl=86400)
-                    exhibits = [
-                        x["name"]
-                        for x in index.get("directory", {}).get("item", [])
-                        if re.search(r"(ex[\-_]?99|exhibit[\-_]?99)", x.get("name", ""), re.I)
-                        and x.get("name", "").lower().endswith((".htm", ".html"))
-                        and re.fullmatch(r"[\w.\-]+", x["name"])
-                    ]
-                    if not exhibits:
-                        out["warnings"].append(
-                            symbol + ": 최신 이벤트 공시의 실적 첨부파일 자동 식별 불가"
-                        )
-                    for name in exhibits[:1]:
-                        url = row["url"].rsplit("/", 1)[0] + "/" + name
-                        out["sources"] += excerpt_sources(
-                            self.get(url, ttl=86400, raw=True),
-                            symbol=symbol,
-                            provider="SEC",
-                            title=row["form"] + " Exhibit 99",
-                            url=url,
-                            filed=row["filed"],
-                            event_key="SEC:" + row["accession"],
-                            limit=5,
-                        )
+                    base = row["url"].rsplit("/", 1)[0]
+                    index = self.get(base + "/index.json", ttl=86400)
+                    directory_names = {x["name"] for x in index.get("directory", {}).get("item", [])
+                                       if isinstance(x, dict) and isinstance(x.get("name"), str)}
+                    conventional = sorted(name for name in directory_names
+                        if re.search(r"(ex[\-_]?99|exhibit[\-_]?99|dex99)", name, re.I)
+                        and re.fullmatch(r"[\w.-]+\.html?", name, re.I))
+                    typed = []
+                    for index_name in (row["accession"] + "-index.html", row["accession"] + "-index.htm"):
+                        if index_name in directory_names:
+                            try:
+                                typed = sec_earnings_exhibit_names(self.get(base + "/" + index_name, ttl=86400, raw=True), directory_names)
+                            except Exception as exc:
+                                out["warnings"].append(symbol + " 실적 첨부: " + safe_error(exc))
+                            break
+                    exhibits = typed or conventional
+                    for name in exhibits[:3]:
+                        try:
+                            url = base + "/" + name
+                            raw = self.get(url, ttl=86400, raw=True)
+                            body = document_text(raw)
+                            # A heading plus financial marker avoids premature
+                            # selection of ordinary shareholder notices.
+                            if not (re.search(r"\b(?:interim report|financial results|quarterly results|annual results|financial statements|reports results|financial highlights)\b", body, re.I)
+                                    and re.search(r"\b(?:cash flows?|operating profit|operating loss|operating income|cash and cash equivalents|revenue)\b", body, re.I)):
+                                continue
+                            excerpts = excerpt_sources(
+                                raw, symbol=symbol, provider="SEC",
+                                title=row["form"] + " 실적 Exhibit 99", url=url,
+                                filed=row["filed"], event_key="SEC:" + row["accession"], limit=6,
+                            )
+                            fallback_rows = iqm_interim_records(raw, symbol=symbol, cik=cik, row=row, url=url,
+                                currency=reporting_currency)
+                            if not excerpts and not fallback_rows:
+                                continue
+                            if not found_earnings or fallback_rows:
+                                out["sources"] += excerpts
+                            def record_key(r):
+                                return tuple(r.get(k) for k in ("metric", "start", "end", "basis", "scope", "unit"))
+                            present = {record_key(r) for r in out["records"]}
+                            out["records"] += [r for r in fallback_rows if record_key(r) not in present]
+                            found_earnings = True
+                            found_table = found_table or bool(fallback_rows)
+                            if not needs_table or found_table:
+                                break
+                        except Exception as exc:
+                            # One failed exhibit must not suppress its valid sibling.
+                            out["warnings"].append(symbol + " 실적 첨부: " + safe_error(exc))
                 except Exception as exc:
                     out["warnings"].append(symbol + " 실적 첨부: " + safe_error(exc))
+            if candidates and not found_earnings:
+                out["warnings"].append(symbol + ": 최근 실적 공시 후보의 첨부파일 자동 식별 불가 (검색 범위 제한)")
             out["warnings"].append(
                 symbol
                 + ": SEC 최근 submissions 범위만 조회; 공시 본문 일부·첨부 일부 발췌. 기업별 확장 태그·사업부 수치 자동 정규화 제외."

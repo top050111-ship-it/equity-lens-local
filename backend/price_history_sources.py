@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import math
 import re
 from urllib.parse import quote, urlencode
@@ -12,7 +12,8 @@ from urllib.parse import quote, urlencode
 from defusedxml import ElementTree
 
 from common import NetworkError, age_seconds, decimal, request, stamp
-from market_sessions import NEW_YORK, SEOUL, current_session, last_completed_session, local_now
+from market_sessions import (NEW_YORK, SEOUL, current_session, last_completed_session, local_now,
+                             session_close_epoch, SESSION_CLOSE_GRACE_SECONDS)
 
 NAVER_KR = '네이버페이 증권'
 NAVER_US = '네이버페이 증권(미국)'
@@ -243,6 +244,7 @@ def parse_naver_us(rows, codes, now=None):
     if series['dates'][-1] < (through - timedelta(days=7)).isoformat():
         return None
     series['currency'] = 'USD'
+    series['listing_identity_confirmed'] = bool(named)
     return series
 
 
@@ -334,9 +336,53 @@ def fetch_naver_quote(yahoo_symbol, timeout=5, market=None):
             continue
         at = stamp(row.get('localTradedAt'))
         age = age_seconds(at.isoformat()) if at else None
-        if price <= 0 or age is None or not -300 <= age <= 7 * 86400:
+        if price <= 0 or age is None or not 0 <= age <= 7 * 86400:
             continue
         market = 'domestic' if domestic else 'worldstock'
         return {'provider': provider, 'url': f'https://m.stock.naver.com/{market}/stock/{encoded}/total',
                 'observed_at': at.isoformat(), 'price': str(price), 'currency': currency}
     raise ValueError('네이버 시세의 종목·통화·관측 시각을 확인할 수 없습니다.')
+
+
+def fetch_completed_close_quote(symbol, yahoo_symbol, market, asset_type, timeout=5, now=None):
+    """Last verified daily close when the quote endpoints are unavailable.
+
+    The provider gives a date, not a precise trade time. The timestamp is
+    the conservative regular-session boundary in the exchange timezone;
+    callers must label it as a session reference, never a live quote.
+    Raw close is used only for valuation, never as an adjusted-return series.
+    """
+    failures = []
+    for provider in alternate_sources(symbol, yahoo_symbol):
+        try:
+            series = fetch_alternate(provider, symbol, yahoo_symbol, market, asset_type, timeout, now)
+            if provider == NAVER_US and not series.get('listing_identity_confirmed'):
+                # A different listing may share a bare ticker. The URL alone
+                # is insufficient to overwrite a manually entered valuation.
+                raise ValueError('응답에서 해외 종목 식별자를 검증할 수 없음')
+            zone = PROVIDER_TIMEZONES[provider]
+            through = last_completed_session(zone, now)
+            day = datetime.strptime(series['dates'][-1], '%Y-%m-%d').date()
+            price = decimal(series['closes'][-1])
+            expected_currency = 'KRW' if provider == NAVER_KR else 'USD'
+            if (series.get('currency') != expected_currency or price <= 0
+                    or day.weekday() >= 5 or not through - timedelta(days=7) <= day <= through):
+                raise ValueError('일봉 날짜·통화·종가 확인 실패')
+            # Do not invent an exact transaction timestamp. This regular-close
+            # reference may follow an early close; the source only states a date.
+            at = datetime.fromtimestamp(session_close_epoch(zone, day)
+                                        - SESSION_CLOSE_GRACE_SECONDS, timezone.utc)
+            url = (naver_kr_url(yahoo_symbol) if provider == NAVER_KR else
+                   'https://m.stock.naver.com/worldstock/stock/' + quote(symbol, safe='') + '/total'
+                   if provider == NAVER_US else
+                   'https://www.nasdaq.com/market-activity/' +
+                   ('etf/' if asset_type in ('fund', 'etf') else 'stocks/') +
+                   quote(yahoo_symbol, safe='') + '/historical')
+            return {'provider': provider, 'url': url, 'observed_at': at.isoformat(),
+                    'session_date': day.isoformat(), 'price': str(price),
+                    'currency': expected_currency}
+        except NetworkError as exc:
+            failures.append(provider + ': ' + (f'HTTP {exc.status}' if exc.status else str(exc.category)))
+        except (ValueError, TypeError, KeyError, IndexError):
+            failures.append(provider + ': 일봉 날짜·통화·종가 확인 실패')
+    raise ValueError('; '.join(failures) or '동일 종목 일봉 대체 경로 없음')

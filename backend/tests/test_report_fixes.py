@@ -140,7 +140,7 @@ class ReportFixTests(unittest.TestCase):
         self.assertIn('claim',seen[0]['macro_agent']['findings'][0])
 
     def test_yahoo_news_failure_keeps_valid_quote(self):
-        chart={'chart':{'result':[{'meta':{'regularMarketPrice':10,'regularMarketTime':1794826800,'currency':'USD'}}]}}
+        chart={'chart':{'result':[{'meta':{'symbol':'TEST','regularMarketPrice':10,'regularMarketTime':1794826800,'currency':'USD'}}]}}
         with patch('collectors.request',return_value=chart) as call, patch('collectors.rss',side_effect=TimeoutError):
             sources,warnings=_yahoo_fetch('TEST',8)
         self.assertEqual(sources[0]['kind'],'quote');self.assertTrue(warnings)

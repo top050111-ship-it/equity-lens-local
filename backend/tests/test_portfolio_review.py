@@ -1,6 +1,7 @@
 """Portfolio-weighted coverage, valuation guards and the saved report contract."""
 from copy import deepcopy
 import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -82,6 +83,25 @@ class PortfolioReviewTests(unittest.TestCase):
         self.assertIn('거래량 자료가 없어', text)
         self.assertIn('히스토그램', text)
 
+    def test_partial_headline_preserves_details_and_distinguishes_coverage(self):
+        reasons = ['ALPHA: Yahoo 수집 실패 (HTTP_429)',
+                   'BETA: Yahoo 수집 실패 (HTTP_429)']
+        text = '\n'.join(partial_summary_lines({
+            'complete': True, 'partial_reasons': reasons + reasons,
+            'sources': [{'id': 'E1'}],
+            'missing_items': [{'section':'coverage','symbol':'ALPHA','reason':'미충족 주제: 수익성'}]}))
+        self.assertIn('분석 단계: 부분 완료', text)
+        self.assertIn('부분 완료 사유 2건', text)
+        self.assertIn('미충족 검토 주제 1건 · 1종목', text)
+        self.assertEqual(text.count(reasons[0]), 1)
+        self.assertEqual(text.count(reasons[1]), 1)
+        self.assertLess(text.index('<details><summary>부분 완료 사유 원문 전체 보기'),
+                        text.index(reasons[0]))
+        review = '\n'.join(portfolio_review_lines(portfolio_review(self.result, self.snapshot)))
+        self.assertIn('논점 하나라도 통과한 종목의 비중은 주제 전체 검토율이 아닙니다', review)
+        self.assertIn('수익률 시나리오 커버리지와 별개', review)
+        self.assertIn('갱신 실패 시 현재 평가 비중이 아닙니다', review)
+
     def test_interim_final_markdown_json_and_server_use_same_review(self):
         _, portfolio, macro = bundles()
         result = run_deep_research(FixtureModel(), self.snapshot, portfolio, macro)
@@ -101,6 +121,12 @@ class PortfolioReviewTests(unittest.TestCase):
             self.assertEqual(summary['coverage_pct']['technical'], 60)
             self.assertFalse({'quantity','price','value_krw','average_price'} & summary['holdings'][0].keys())
             text = path.read_text()
+            anchors = re.findall(r'<a id="([^"]+)"></a>', text)
+            self.assertEqual(len(anchors), len(set(anchors)))
+            self.assertEqual(set(anchors), {source['id'].lower() for source in saved['sources']})
+            self.assertTrue(set(re.findall(r'\]\(#([^)]*)\)', text)) <= set(anchors))
+            self.assertIn('보고서 평가액(현금 제외·참고):', text)
+            self.assertIn('평가 계산 시각:', text)
             self.assertIn('기술 지표 산출 60.00%', text)
             self.assertIn('| -10% | -5% | -8.70% |', text)
             self.assertIn('| 1개월 | 2024-12~2025-01 | -6.70% | — | -6.70% |', text)

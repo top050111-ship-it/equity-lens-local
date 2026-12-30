@@ -25,6 +25,7 @@ through. Adding ``'section_status'`` and ``'missing_items'`` to the
 them through ``/api/workspace``.
 """
 from pathlib import Path
+import re
 from typing import Literal
 from pydantic import BaseModel, ConfigDict
 from common import now, request, write_private
@@ -84,13 +85,37 @@ _COLLECTION_INFO_MARKERS = (
     # checked first in classify_collection_warning).
     '상장 전 등록신고서',
     '등록신고서를 주 공시로 사용합니다',
-    '현금전환비율) 미계산',
+    '현금전환비율) 미계산 — 순손실이라 분모가 양수가 아니어서',
+    '현금전환비율) 미계산 — 순손실이라 분모가 양수가 아닙니다.',
+    '현금전환비율) 미계산 — 순이익 0이라 분모가 양수가 아니어서',
+    '현금전환비율) 미계산 — 순이익 0이라 분모가 양수가 아닙니다.',
     '시세 캐시 사용',
     # Model-input trimming is an analysis-stage limit, not a
     # collection gap: the sources stay in the tables/evidence list.
     '문맥 예산으로',
     'AI 입력에서 제외',
 )
+
+# These exact statements are generated on successful, intentionally
+# scoped collections or at input selection. They are provenance notes,
+# not incomplete acquisitions; an unrelated suffix or failure message
+# remains subject to normal fail-closed detection. Keep this allowlist
+# tied to the actual producer wording, not generic terms like "발췌".
+_COLLECTION_INFO_EXACT = frozenset({
+    '수기 입력 수량 기준. 공개 시세를 확보하면 평가가격과 환율을 갱신합니다.',
+})
+_COLLECTION_INFO_PATTERNS = tuple(re.compile(pattern) for pattern in (
+    r'[^\s:]+: SEC 최근 submissions 범위만 조회; 공시 본문 일부·첨부 일부 발췌\. 기업별 확장 태그·사업부 수치 자동 정규화 제외\.',
+    r'[^\s:]+: DART (?:CFS|OFS) 단일 기준; 본문은 키워드 발췌, 주석·사업부 수치 완전 정규화 제외\.',
+    r'[^\s:]+: 네이버 시세는 이번 조회에서 새로 수집했습니다 \(캐시 아님\)\.',
+    r'[^\s:]+: Yahoo 시세 대체 확보 · 네이버페이 증권(?:\(미국\))?',
+))
+
+
+def _known_collection_info(text):
+    return (text in _COLLECTION_INFO_EXACT or
+            any(pattern.fullmatch(text) for pattern in _COLLECTION_INFO_PATTERNS))
+
 _COLLECTION_FAILED_MARKERS = (
     '수집 실패', '수집 단계 실패', '조회 실패', '갱신 실패', '확인 실패',
     '응답 없음', '자료 없음', '공식자료 수집 결과 없음',
@@ -196,7 +221,7 @@ def classify_collection_warning(warning, symbols=(), *, scope='portfolio',
     # failure, never swallowed by the informational marker.
     if any(marker in lowered for marker in _COLLECTION_FAILED_MARKERS):
         status = 'failed'
-    elif any(marker in text for marker in _COLLECTION_INFO_MARKERS):
+    elif _known_collection_info(text) or any(marker in text for marker in _COLLECTION_INFO_MARKERS):
         return None
     elif any(marker in lowered for marker in _COLLECTION_PARTIAL_MARKERS):
         status = 'partial'
