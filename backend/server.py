@@ -124,7 +124,7 @@ def snapshot(raw, *, imported=False):
     result = {k:raw[k] for k in ('scope','stream_status','holdings_source','fallback_reason') if k in raw}
     if raw.get('valuation_status') in ('recent_market_quotes', 'reference_only'):
         result['valuation_status'] = raw['valuation_status']
-    if raw.get('fx_refresh_status') in ('quote', 'failed'):
+    if raw.get('fx_refresh_status') in ('quote', 'completed_close', 'failed'):
         result['fx_refresh_status'] = raw['fx_refresh_status']
     fx = raw.get('fx')
     if isinstance(fx, dict) and fx.get('midRate') is not None:
@@ -259,6 +259,14 @@ def _missing_item_details(raw, raw_diag):
     their normalised text (or 300-character prefix) is identical.
     """
     details = []
+    from diagnostics import resolved_gap_reason
+
+    def _item_scope(item):
+        if not isinstance(item, dict):
+            return None
+        if item.get('scope') in ('portfolio', 'macro'):
+            return item['scope']
+        return 'macro' if item.get('section') in ('collection_macro', 'macro') else None
     incoming = raw.get('missing_items_detail')
     if incoming is not None and not isinstance(incoming, list):
         raise ValueError('invalid missing item details')
@@ -268,7 +276,9 @@ def _missing_item_details(raw, raw_diag):
     for item in incoming:
         if not isinstance(item, dict) or not isinstance(item.get('reason'), str):
             raise ValueError('invalid missing item detail')
-        if item.get('section') != 'coverage' and item['reason']:
+        if item.get('section') != 'coverage' and item['reason'] \
+                and not resolved_gap_reason(item['reason'], raw,
+                                            scope=_item_scope(item)):
             blocking = True
         field, index = item.get('field'), item.get('index')
         if field in ('report', 'diagnostics') and type(index) is int and 0 <= index < 200:
@@ -293,11 +303,17 @@ def _missing_item_details(raw, raw_diag):
                         _missing_item_strings([entry]) == [item]
                         and entry.get('section') == 'coverage' for entry in matches)):
                     detail = matches[0]
-                elif item:
+                elif item and not resolved_gap_reason(item, raw):
                     blocking = True
-            elif detail.get('section') != 'coverage' and detail.get('reason'):
+            elif detail.get('section') != 'coverage' and detail.get('reason') \
+                    and not resolved_gap_reason(str(detail['reason']), raw,
+                                                scope=_item_scope(detail)):
                 blocking = True
 
+            if detail is not None and detail.get('section') != 'coverage' \
+                    and resolved_gap_reason(str(detail.get('reason', '')), raw,
+                                            scope=_item_scope(detail)):
+                detail = None  # re-judged resolved; not a missing item
             if detail is not None and index < 200:
                 row = {'reason': detail['reason'][:10000], 'field': field, 'index': index}
                 for key in ('section', 'symbol', 'scope', 'provider'):
@@ -366,7 +382,8 @@ def report(raw):
             raise ValueError('unsafe source link')
         sources.append({k:s[k] for k in ('id','provider','title','content','url','kind','observed_at','retrieved_at','quality','content_scope','symbols',
                         'primary','period_start','period_end','basis','event_key','input_evidence_ids',
-                        'document_date','observation_period','unit','scope') if k in s})
+                        'document_date','observation_period','unit','scope','substitute_for',
+                        'completed_close','fresh','session_date','fallback_reason') if k in s})
     ids={s['id'] for s in sources}
     if len(ids)!=len(sources) or len(sources)>3000:
         raise ValueError('source IDs')
@@ -390,13 +407,27 @@ def report(raw):
             result[key]['reason'] = stage['reason'][:1000]
         if isinstance(stage.get('missing_items'), list):
             result[key]['missing_items'] = [item for item in stage['missing_items'] if isinstance(item, str)][:100]
-    if result['complete'] and any(result[k]['status']!='ok' or not result[k]['report']['findings'] for k in ('portfolio','macro','synthesis')):
+    from diagnostics import macro_link_complete
+    _raw_companies = (raw.get('research_v2') or {}).get('companies') \
+        if isinstance(raw.get('research_v2'), dict) else None
+    _links_finished = bool(_raw_companies) and all(
+        isinstance(c, dict) and macro_link_complete(c) for c in _raw_companies)
+    if result['complete'] and any(
+            result[k]['status']!='ok' or not result[k]['report']['findings']
+            for k in ('portfolio','macro')):
+        raise ValueError('inconsistent completion')
+    # A synthesis aggregate with no findings is consistent with
+    # complete only when every link stage finished attempted-empty.
+    if result['complete'] and not _links_finished and (
+            result['synthesis']['status']!='ok'
+            or not result['synthesis']['report']['findings']):
         raise ValueError('inconsistent completion')
     if isinstance(raw.get('research_v2'), dict):
         from deep_research import validate_deep_result
         result['research_v2'] = validate_deep_result(raw['research_v2'], ids)
         if result['complete'] and (not result['research_v2']['companies'] or
-            any(c['status']!='ok' or c.get('macro_status')!='ok' for c in result['research_v2']['companies'])):
+            any(c['status']!='ok' or not macro_link_complete(c)
+                for c in result['research_v2']['companies'])):
             raise ValueError('inconsistent deep completion')
     result['sources']=sources
     for field in ('portfolio_context', 'model'):
@@ -433,7 +464,9 @@ def report(raw):
         result['preliminary'] = raw['preliminary']
     # Older saved reports may claim complete alongside partial reasons or
     # as a preliminary save; never pass that contradiction to clients.
-    if result.get('preliminary') or result.get('partial_reasons'):
+    # Partial reasons that re-judge as informational / offset /
+    # attempted-empty are filtered in the re-judgement below.
+    if result.get('preliminary'):
         result['complete'] = False
     for field in ('usage', 'budget'):
         if isinstance(raw.get(field), dict):
@@ -455,7 +488,8 @@ def report(raw):
     # Older reports may have only a top-level collection verdict or
     # warnings. Use the same fail-closed merged collection computation as
     # the Markdown renderer instead of silently dropping that verdict.
-    from diagnostics import collection_status_for_result, _valid_collection_status
+    from diagnostics import (collection_status_for_result, resolved_gap_reason,
+                             _valid_collection_status)
     raw_diag = raw.get('diagnostics') if isinstance(raw.get('diagnostics'), dict) else {}
     candidates = (raw.get('collection_status'),
                   result.get('research_v2', {}).get('collection_status'),
@@ -468,9 +502,18 @@ def report(raw):
     for candidate in candidates:
         if isinstance(candidate, dict) and candidate.get('status') in ('partial', 'failed') \
                 and collection['status'] == 'completed':
-            # A malformed/older verdict with no retained gap entry must
-            # not silently become complete or conflict with the UI.
-            raise ValueError('inconsistent collection status')
+            gap_entries = [e for e in candidate['entries']
+                           if e.get('status') != 'success']
+            if not gap_entries or not all(
+                    resolved_gap_reason(str(e.get('warning') or e.get('reason')), raw,
+                                        scope=e.get('scope') if e.get('scope') in ('portfolio','macro') else None)
+                    for e in gap_entries):
+                # A malformed/older verdict with no retained gap entry
+                # (or a gap that still blocks) must not silently
+                # become complete or conflict with the UI.  A verdict
+                # whose gaps all re-judge as informational/offset
+                # resolves retroactively.
+                raise ValueError('inconsistent collection status')
     if len(collection['entries']) > 1000:
         raise ValueError('collection status limit')
     result['collection_status'] = collection
@@ -479,13 +522,62 @@ def report(raw):
     # normalise to partial instead of passing the contradiction on.
     # Coverage-topic gaps alone stay a checklist, as in
     # research_runtime.record_section_status.
+    deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else {}
+    _companies = deep.get('companies') or []
+    def _section_resolved(key, entry):
+        if not isinstance(entry, dict):
+            return False
+        if entry.get('status') == 'completed':
+            return True
+        if key in ('collection_portfolio', 'collection_macro', 'collection'):
+            warnings = entry.get('warnings') or []
+            key_scope = key.removeprefix('collection_') \
+                if key != 'collection' else None
+            return collection['status'] == 'completed' and bool(
+                warnings or entry.get('reason')) and all(
+                resolved_gap_reason(str(w), raw, scope=key_scope)
+                for w in warnings) and (
+                not entry.get('reason')
+                or resolved_gap_reason(str(entry['reason']), raw,
+                                       scope=key_scope))
+        if key == 'synthesis':
+            return bool(_companies) and all(
+                macro_link_complete(c) for c in _companies)
+        if key == 'macro':
+            reason = str(entry.get('reason') or '')
+            return result['macro']['status'] == 'ok' \
+                and collection['status'] == 'completed' \
+                and reason.startswith('거시 수집이 부분 완료: ') \
+                and resolved_gap_reason(
+                    reason.removeprefix('거시 수집이 부분 완료: '), raw,
+                    scope='macro')
+        if key == 'companies':
+            reason = str(entry.get('reason') or '')
+            return bool(_companies) and all(
+                c.get('status') == 'ok' for c in _companies) \
+                and collection['status'] == 'completed' \
+                and reason.startswith('기업 자료 수집이 부분 완료: ') \
+                and resolved_gap_reason(
+                    reason.removeprefix('기업 자료 수집이 부분 완료: '), raw,
+                    scope='portfolio')
+        return False
     def _sections_incomplete(sections):
         if sections is None:
             return False
         return not isinstance(sections, dict) or any(
-            not isinstance(entry, dict) or entry.get('status') != 'completed'
-            for entry in sections.values())
-    deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else {}
+            not _section_resolved(key, entry)
+            for key, entry in sections.items())
+    def _normalise_sections(sections):
+        if not isinstance(sections, dict):
+            return sections
+        normalised = {}
+        for key, entry in sections.items():
+            if isinstance(entry, dict) and entry.get('status') != 'completed' \
+                    and _section_resolved(key, entry):
+                entry = {**entry, 'status': 'completed'}
+                entry.pop('reason', None)
+            normalised[key] = entry
+        return normalised
     details, missing_blocking = _missing_item_details(raw, raw_diag)
     if details:
         # Existing API consumers still receive string[] missing_items.
@@ -494,10 +586,52 @@ def report(raw):
 
     def _deep_missing_incomplete(items):
         return isinstance(items, list) and any(
-            (isinstance(item, str) and bool(item))
+            (isinstance(item, str) and bool(item)
+             and not resolved_gap_reason(item, raw))
             or (isinstance(item, dict) and item.get('section') != 'coverage'
-                and bool(item.get('reason')))
+                and bool(item.get('reason'))
+                and not resolved_gap_reason(str(item['reason']), raw))
             for item in items)
+    # Filter re-judged-resolved reasons/items from the output and
+    # normalise section verdicts that rested only on them.
+    if isinstance(result.get('partial_reasons'), list):
+        result['partial_reasons'] = [
+            reason for reason in result['partial_reasons']
+            if not resolved_gap_reason(reason, raw)]
+    if isinstance(result.get('missing_items'), list):
+        result['missing_items'] = [
+            item for item in result['missing_items']
+            if not resolved_gap_reason(item, raw)]
+    _diag = result.get('diagnostics')
+    if isinstance(_diag, dict):
+        if isinstance(_diag.get('missing_items'), list):
+            _diag['missing_items'] = [
+                item for item in _diag['missing_items']
+                if not resolved_gap_reason(item, raw)]
+        if isinstance(_diag.get('section_status'), dict):
+            _diag['section_status'] = _normalise_sections(_diag['section_status'])
+    if isinstance(result.get('section_status'), dict):
+        result['section_status'] = _normalise_sections(result['section_status'])
+    if isinstance(deep.get('section_status'), dict):
+        deep['section_status'] = _normalise_sections(deep['section_status'])
+    if isinstance(deep.get('missing_items'), list):
+        deep['missing_items'] = [
+            item for item in deep['missing_items']
+            if isinstance(item, dict) and item.get('section') == 'coverage'
+            or not (isinstance(item, dict)
+                    and resolved_gap_reason(str(item.get('reason', '')), raw))
+            and not (isinstance(item, str)
+                     and resolved_gap_reason(item, raw))]
+    from diagnostics import checklist_items as _checklist_items
+    result['checklist_items'] = _checklist_items(raw)
+    for _key, _section in (('portfolio', 'companies'), ('macro', 'macro'),
+                           ('synthesis', 'synthesis')):
+        if result[_key].get('section_status') not in (None, 'completed') \
+                and _section_resolved(_section, {
+                    'status': result[_key].get('section_status'),
+                    'reason': result[_key].get('reason')}):
+            result[_key]['section_status'] = 'completed'
+            result[_key].pop('reason', None)
 
     if (result.get('preliminary') or result.get('partial_reasons')
             or collection['status'] != 'completed'
@@ -508,6 +642,10 @@ def report(raw):
             or missing_blocking
             or _deep_missing_incomplete(deep.get('missing_items'))
             or any(result[key].get('section_status') not in (None, 'completed')
+                   and not _section_resolved(
+                       {'portfolio': 'companies'}.get(key, key),
+                       {'status': result[key].get('section_status'),
+                        'reason': result[key].get('reason')})
                    for key in ('portfolio', 'macro', 'synthesis'))
             or any(isinstance(entry, dict)
                    and entry.get('status') not in (None, 'completed')
@@ -515,6 +653,17 @@ def report(raw):
             or any(entry.get('status') not in (None, 'ok')
                    for entry in (price_status or {}).values())):
         result['complete'] = False
+    elif not result['complete']:
+        # Saved-report re-judgement through the one shared gate
+        # (diagnostics.rejudged_complete): every stage re-verified,
+        # technical analysis present, and the stored gap record
+        # still on file.  Lost warnings never promote.
+        from diagnostics import rejudged_complete
+        if rejudged_complete(raw, collection,
+                             [1] if missing_blocking else [],
+                             result.get('partial_reasons') or []):
+            result['complete'] = True
+    result['report_status'] = 'complete' if result['complete'] else 'partial'
     # Reject non-finite imported/stored values before a file write or
     # JSONResponse can raise outside the local endpoint's error guard.
     json.dumps(result, allow_nan=False)

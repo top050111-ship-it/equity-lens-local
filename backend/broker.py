@@ -13,6 +13,7 @@ import threading
 import time
 from decimal import Decimal
 from common import request, NetworkError, now, decimal, stamp, age_seconds, freshness
+from market_sessions import completed_close_is_current
 
 BASE = 'https://openapi.tossinvest.com'
 READ_PATHS = {'/api/v1/accounts', '/api/v1/holdings', '/api/v1/stocks',
@@ -154,6 +155,38 @@ def verified_market_fx(fx, refresh_status=None):
         return False
 
 
+def _fresh_completed_close(session_date, zone, fetched_at, prompt=True):
+    """Re-judge a stored completed close at valuation time.
+
+    A close that was current when collected stops being current once
+    a newer session completes, so the stored session date, zone and
+    collection time are re-evaluated instead of trusting a stored
+    boolean. Legacy rows without those fields are never fresh.
+    """
+    fetched = stamp(fetched_at)
+    if not session_date or not zone or fetched is None:
+        return False
+    return completed_close_is_current(
+        session_date, zone, fetched.timestamp(), time.time(),
+        prompt_publication=bool(prompt))
+
+
+def fresh_completed_close_position(position):
+    return (position.get('price_refresh_status') == 'completed_close'
+            and _fresh_completed_close(
+                position.get('price_session_date'),
+                position.get('price_session_zone'),
+                position.get('price_close_fetched_at')))
+
+
+def fresh_completed_close_fx(fx, refresh_status=None):
+    return (isinstance(fx, dict) and refresh_status == 'completed_close'
+            and _fresh_completed_close(
+                fx.get('session_date'), fx.get('session_zone'),
+                fx.get('close_fetched_at'),
+                fx.get('prompt_publication', True)))
+
+
 def value_snapshot(snapshot):
     result = copy.deepcopy(snapshot)
     if not stamp(result.get('as_of')):raise ValueError('invalid holdings timestamp')
@@ -168,8 +201,11 @@ def value_snapshot(snapshot):
     usdkrw = decimal(fx['midRate']) if fx else None
     if usdkrw is not None and usdkrw <= 0:
         raise ValueError('invalid FX rate')
+    fx_fresh_close = fresh_completed_close_fx(fx, result.get('fx_refresh_status'))
     if fx:
-        if not verified_market_fx(fx, result.get('fx_refresh_status')):
+        if fx_fresh_close:
+            warnings.append(f"USD/KRW {fx['session_date']} 완료 기준환율 기준 환산 ({fx.get('source')})")
+        elif not verified_market_fx(fx, result.get('fx_refresh_status')):
             warnings.append('환율 갱신 실패·수기 입력·출처 또는 유효기간 미확인; 원화 환산은 참고치입니다.')
     fx_reference = any(p.get('currency') == 'USD' for p in rows) and not verified_market_fx(
         fx, result.get('fx_refresh_status'))
@@ -196,7 +232,9 @@ def value_snapshot(snapshot):
         if p.get('price_refresh_status') == 'failed' and source == '사용자 입력':
             quality += ' · 갱신 실패'
         p['price_quality'] = quality
-        if p['price_quality'] != '최근 관측':
+        if fresh_completed_close_position(p):
+            warnings.append(f"{p['symbol']}: {p['price_session_date']} 완료 일봉 종가 기준 평가 ({source.removesuffix(' · 저장 수량 기준')})")
+        elif p['price_quality'] != '최근 관측':
             warnings.append(f"{p['symbol']}: {p['price_quality']}")
         rate = Decimal(1) if p['currency'] == 'KRW' else usdkrw if p['currency'] == 'USD' else None
         if rate is None:
@@ -210,7 +248,19 @@ def value_snapshot(snapshot):
                                   and all(verified_market_quote(p) for p in rows)
                                   else 'reference_only')
     if result['valuation_status'] == 'reference_only' and rows:
-        warnings.append('표시 평가금액은 최신 시장 시세·환율을 모두 검증한 금액이 아닌 참고치입니다.')
+        # A valuation built only from verified quotes and current
+        # completed closes/references is disclosed as such; it is
+        # not a collection gap. Anything else keeps the reference
+        # warning that diagnostics classifies as partial.
+        covered = all(verified_market_quote(p)
+                      or fresh_completed_close_position(p) for p in rows)
+        fx_covered = (not any(p['currency'] == 'USD' for p in rows)
+                      or verified_market_fx(fx, result.get('fx_refresh_status'))
+                      or fx_fresh_close)
+        if covered and fx_covered:
+            warnings.append('표시 평가금액은 완료 일봉 종가·기준환율로 계산했습니다 (실시간 시세 아님).')
+        else:
+            warnings.append('표시 평가금액은 최신 시장 시세·환율을 모두 검증한 금액이 아닌 참고치입니다.')
     result['calculated_equity_value_krw'] = str(total)
     result['warnings'] = list(dict.fromkeys(warnings))
     result['valuation_at'] = now()

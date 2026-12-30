@@ -83,6 +83,29 @@ class OppositeFactDedupTests(unittest.TestCase):
         self.assertTrue(is_similar_text(
             '영업이익이 흑자였습니다.', '영업이익이 흑자였습니다!'))
 
+    def test_opposite_comparison_conditions_are_not_duplicates(self):
+        left = '다음 보고서에서 영업현금흐름 > 0 여부를 확인합니다.'
+        right = '다음 보고서에서 영업현금흐름 < 0 여부를 확인합니다.'
+        self.assertNotEqual(normalized(left), normalized(right))
+        self.assertFalse(is_similar_text(left, right))
+        self.assertEqual(len(deduplicate_texts([left, right])), 2)
+        self.assertEqual(
+            len(deduplicate_texts([
+                '부채비율 ≥ 100%이면 확인합니다.',
+                '부채비율 ≤ 100%이면 확인합니다.',
+            ])), 2)
+        # ASCII spellings are the same operators, and "≥" differs
+        # from a bare ">" condition.
+        self.assertEqual(normalized('부채비율 >= 100%'),
+                         normalized('부채비율 ≥ 100%'))
+        self.assertFalse(is_similar_text(
+            '부채비율 ≥ 100%이면 확인합니다.',
+            '부채비율 > 100%이면 확인합니다.'))
+        # The same condition with different spacing still dedupes.
+        self.assertTrue(is_similar_text(
+            '영업현금흐름>0 여부를 확인합니다.',
+            '영업현금흐름 > 0 여부를 확인합니다!'))
+
 
 INFO_WARNINGS = [
     'TEST: 상장 전 등록신고서(S-1) 재무 3건을 포함했습니다. 상장 후 정기보고서가 아니므로 확인해야 합니다.',

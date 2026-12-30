@@ -4,20 +4,26 @@
 from __future__ import annotations
 
 import csv
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as day_time, timedelta, timezone
+from decimal import Decimal
 import math
 import re
+import threading
+import time
 from urllib.parse import quote, urlencode
+from zoneinfo import ZoneInfo
 
 from defusedxml import ElementTree
 
 from common import NetworkError, age_seconds, decimal, request, stamp
-from market_sessions import (NEW_YORK, SEOUL, current_session, last_completed_session, local_now,
+from market_sessions import (NEW_YORK, SEOUL, completed_close_is_current, current_session,
+                             last_completed_session, local_now,
                              session_close_epoch, SESSION_CLOSE_GRACE_SECONDS)
 
 NAVER_KR = '네이버페이 증권'
 NAVER_US = '네이버페이 증권(미국)'
 NASDAQ = 'Nasdaq'
+ECB = 'ECB'
 
 # Exchange timezone each provider's session dates are judged in. The
 # completed-session policy (market_sessions) is identical for all of
@@ -29,6 +35,67 @@ BROWSER_HEADERS = {
                   'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Accept': 'application/json',
 }
+
+# --- Alternate-channel circuit breaker ------------------------------------
+# Naver's api.stock.naver.com answers HTTP 409 to every symbol when it
+# is refusing this client (observed across all positions in one run),
+# and api.nasdaq.com can time out for every symbol the same way.
+# Without a breaker each position re-probes the dead channel (basic
+# quote, then daily chart, then again in the bundle/technical stages),
+# which both delays the report by a timeout per symbol and hammers a
+# provider that is already refusing. Two 409/timeout failures in one
+# channel family therefore rest that family for ten minutes; calls
+# fail fast with the same status/category label and the next channel
+# (or the completed-close cache) takes over. The first failures still
+# probe alternate code spellings, so a 409 that is really a wrong-code
+# rejection can still recover on the next spelling.
+CHANNEL_CIRCUIT_FAILURES = 2
+CHANNEL_CIRCUIT_SECONDS = 600.0
+_channel_failures = {}
+_channel_lock = threading.Lock()
+
+
+def reset_channel_circuits():
+    """Clear alternate-channel circuit state (tests; fresh process)."""
+    with _channel_lock:
+        _channel_failures.clear()
+
+
+def _channel_circuit_open(family):
+    with _channel_lock:
+        entry = _channel_failures.get(family)
+        return bool(entry and entry[0] >= CHANNEL_CIRCUIT_FAILURES
+                    and time.monotonic() - entry[1] < CHANNEL_CIRCUIT_SECONDS)
+
+
+def _note_channel_failure(family, exc):
+    """Record a 409/timeout; return True when the circuit is now open."""
+    if not isinstance(exc, NetworkError):
+        return False
+    if exc.status != 409 and exc.category != 'timeout':
+        return False
+    moment = time.monotonic()
+    with _channel_lock:
+        count, last = _channel_failures.get(family, (0, 0.0))
+        if moment - last >= CHANNEL_CIRCUIT_SECONDS:
+            count = 0
+        _channel_failures[family] = (count + 1, moment)
+        return count + 1 >= CHANNEL_CIRCUIT_FAILURES
+
+
+def _note_channel_success(family):
+    """A delivered response clears the family's failure count, so
+    one recovered symbol reopens the channel for the rest."""
+    with _channel_lock:
+        _channel_failures.pop(family, None)
+
+
+def _raise_if_channel_circuit_open(family):
+    if not _channel_circuit_open(family):
+        return
+    if family == 'nasdaq':
+        raise NetworkError(0, category='timeout (반복 타임아웃으로 회로차단 중)')
+    raise NetworkError(409, category='channel_circuit')
 
 
 def _number(value):
@@ -123,8 +190,14 @@ def parse_naver_kr(payload, yahoo_symbol, now=None):
 
 
 def fetch_naver(yahoo_symbol, timeout, now=None):
-    payload = request(naver_kr_url(yahoo_symbol), raw=True,
-                      timeout=timeout, attempts=1, max_bytes=750_000)
+    _raise_if_channel_circuit_open('naver_fchart')
+    try:
+        payload = request(naver_kr_url(yahoo_symbol), raw=True,
+                          timeout=timeout, attempts=1, max_bytes=750_000)
+    except NetworkError as exc:
+        _note_channel_failure('naver_fchart', exc)
+        raise
+    _note_channel_success('naver_fchart')
     return parse_naver_kr(payload, yahoo_symbol, now)
 
 
@@ -162,6 +235,7 @@ def parse_nasdaq(reply, ticker, now=None):
 
 
 def fetch_nasdaq(ticker, asset_type, timeout, now=None):
+    _raise_if_channel_circuit_open('nasdaq')
     today = local_now(NEW_YORK, now).date()
     # US regular close is 16:00 America/New_York; the request window may
     # include today, but only completed sessions are adopted.
@@ -172,11 +246,15 @@ def fetch_nasdaq(ticker, asset_type, timeout, now=None):
                             headers=NASDAQ_HEADERS, timeout=timeout,
                             attempts=1, max_bytes=750_000)
         except NetworkError as exc:
+            # A timeout is a channel failure, not a wrong asset class:
+            # probing the second class would just time out again.
+            _note_channel_failure('nasdaq', exc)
             if exc.status not in (400, 404):
                 raise
             continue
         series = parse_nasdaq(reply, ticker, now)
         if series is not None:
+            _note_channel_success('nasdaq')
             return series
     raise ValueError('종목이 일치하는 Nasdaq 가격 이력이 없습니다.')
 
@@ -255,16 +333,23 @@ def fetch_naver_us(symbol, market, timeout, now=None):
     # close 16:00 America/New_York (this replaces the old hour<16 rule,
     # which also let a weekend date through as the bound).
     for code in codes:
+        _raise_if_channel_circuit_open('naver_api')
         try:
             rows = request(naver_us_url(code, now),
                            headers=NAVER_US_HEADERS, timeout=timeout,
                            attempts=1, max_bytes=750_000)
         except NetworkError as exc:
-            if exc.status in (400, 404):
+            # 409 joins 400/404 as a per-code rejection worth one more
+            # spelling, until the channel circuit proves the refusal
+            # is client-wide rather than code-specific.
+            if _note_channel_failure('naver_api', exc):
+                raise
+            if exc.status in (400, 404, 409):
                 continue
             raise
         series = parse_naver_us(rows, codes, now)
         if series is not None:
+            _note_channel_success('naver_api')
             return series
     raise ValueError('네이버 해외 일봉에 해당 종목의 유효한 종가가 없습니다.')
 
@@ -305,13 +390,18 @@ def fetch_naver_quote(yahoo_symbol, timeout=5, market=None):
     currency = 'KRW' if domestic else 'USD'
     expected_exchange = {'KS': 'KOSPI', 'KQ': 'KOSDAQ'}.get(yahoo_symbol.rsplit('.', 1)[-1])
     headers = {**BROWSER_HEADERS, 'Referer': 'https://m.stock.naver.com/'}
+    last_rejection = None
     for code in codes:
+        _raise_if_channel_circuit_open('naver_api')
         encoded = quote(code, safe='')
         try:
             row = request(f'https://api.stock.naver.com/stock/{encoded}/basic',
                           headers=headers, timeout=timeout, attempts=1, max_bytes=300_000)
         except NetworkError as exc:
-            if exc.status in (400, 404):
+            if _note_channel_failure('naver_api', exc):
+                raise
+            if exc.status in (400, 404, 409):
+                last_rejection = exc
                 continue
             raise
         if not isinstance(row, dict) or row.get('currencyType') != currency:
@@ -339,9 +429,71 @@ def fetch_naver_quote(yahoo_symbol, timeout=5, market=None):
         if price <= 0 or age is None or not 0 <= age <= 7 * 86400:
             continue
         market = 'domestic' if domestic else 'worldstock'
+        _note_channel_success('naver_api')
         return {'provider': provider, 'url': f'https://m.stock.naver.com/{market}/stock/{encoded}/total',
                 'observed_at': at.isoformat(), 'price': str(price), 'currency': currency}
+    if last_rejection is not None and last_rejection.status == 409:
+        # Keep the refusal label distinguishable from an identity
+        # mismatch, especially for the single-code domestic path.
+        raise last_rejection
     raise ValueError('네이버 시세의 종목·통화·관측 시각을 확인할 수 없습니다.')
+
+
+ECB_FX_URL = 'https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml'
+ECB_ZONE = 'Europe/Berlin'
+
+
+def parse_ecb_usd_krw(payload, now=None):
+    """USD/KRW cross from the ECB daily euro reference rates.
+
+    The ECB publishes units per 1 EUR (USD and KRW) once per TARGET
+    working day, concertation 14:10 CET, published about 16:00 CET;
+    the cross EUR/KRW divided by EUR/USD is a computed reference, not
+    an ECB-printed USD/KRW rate, and the result says so. Verified
+    live 2026-12-30: reference date 2026-12-29, USD 1.0662,
+    KRW 1419.40. Pure parser; ``now`` is epoch seconds or a datetime.
+    """
+    root = ElementTree.fromstring(payload)
+    dated = None
+    for cube in root.iter():
+        if cube.tag.split('}')[-1] == 'Cube' and cube.get('time'):
+            dated = cube
+            break
+    if dated is None:
+        raise ValueError('ECB 기준환율 날짜를 확인할 수 없습니다.')
+    day = datetime.strptime(dated.get('time'), '%Y-%m-%d').date()
+    rates = {}
+    for cube in dated:
+        if cube.tag.split('}')[-1] == 'Cube' and cube.get('currency'):
+            rates[cube.get('currency')] = decimal(cube.get('rate'))
+    eur_usd, eur_krw = rates.get('USD'), rates.get('KRW')
+    if not eur_usd or not eur_krw or eur_usd <= 0 or eur_krw <= 0:
+        raise ValueError('ECB 기준환율에서 USD·KRW를 확인할 수 없습니다.')
+    rate = (eur_krw / eur_usd).quantize(Decimal('0.0001'))
+    # Publication reference, not a trade time: the fixing belongs to
+    # the reference date and is published that afternoon in Berlin.
+    at = datetime.combine(day, day_time(16, 0), ZoneInfo(ECB_ZONE))
+    fetched_epoch = (now.timestamp() if isinstance(now, datetime)
+                     else float(now) if now is not None else time.time())
+    return {'provider': ECB, 'url': ECB_FX_URL,
+            'observed_at': at.astimezone(timezone.utc).isoformat(),
+            'session_date': day.isoformat(), 'price': str(rate),
+            'currency': 'KRW',
+            'fresh': completed_close_is_current(
+                day, ECB_ZONE, fetched_epoch, fetched_epoch),
+            'fetched_at': datetime.fromtimestamp(
+                fetched_epoch, timezone.utc).isoformat(),
+            'detail': (f'ECB 유로 기준환율 교차 계산 '
+                       f'(EUR/KRW {eur_krw} ÷ EUR/USD {eur_usd}); '
+                       '매매 체결환율 아님')}
+
+
+def fetch_ecb_usd_krw(timeout=8, now=None):
+    """One keyless ECB daily-reference fetch; no personal data sent."""
+    payload = request(ECB_FX_URL, raw=True,
+                      headers={**BROWSER_HEADERS, 'Accept': 'application/xml'},
+                      timeout=timeout, attempts=1, max_bytes=300_000)
+    return parse_ecb_usd_krw(payload, now)
 
 
 def fetch_completed_close_quote(symbol, yahoo_symbol, market, asset_type, timeout=5, now=None):
@@ -378,9 +530,15 @@ def fetch_completed_close_quote(symbol, yahoo_symbol, market, asset_type, timeou
                    'https://www.nasdaq.com/market-activity/' +
                    ('etf/' if asset_type in ('fund', 'etf') else 'stocks/') +
                    quote(yahoo_symbol, safe='') + '/historical')
+            fetched_epoch = (now.timestamp() if isinstance(now, datetime)
+                             else float(now) if now is not None else time.time())
             return {'provider': provider, 'url': url, 'observed_at': at.isoformat(),
                     'session_date': day.isoformat(), 'price': str(price),
-                    'currency': expected_currency}
+                    'currency': expected_currency,
+                    'fresh': completed_close_is_current(
+                        day, zone, fetched_epoch, fetched_epoch),
+                    'fetched_at': datetime.fromtimestamp(
+                        fetched_epoch, timezone.utc).isoformat()}
         except NetworkError as exc:
             failures.append(provider + ': ' + (f'HTTP {exc.status}' if exc.status else str(exc.category)))
         except (ValueError, TypeError, KeyError, IndexError):

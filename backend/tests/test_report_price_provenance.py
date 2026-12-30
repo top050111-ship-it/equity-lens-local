@@ -56,7 +56,11 @@ class ReportPriceProvenanceTests(TestCase):
         close = {'provider': NASDAQ, 'url': 'https://www.nasdaq.com/market-activity/stocks/acme/historical',
                  'observed_at': older, 'session_date': older[:10], 'price': '120', 'currency': 'USD'}
         with patch('research_runtime.yahoo', return_value=([], ['HTTP 429'])), \
-                patch('research_runtime.fetch_completed_close_quote', return_value=close):
+                patch('research_runtime.fetch_completed_close_quote', return_value=close), \
+                patch('research_runtime.fetch_ecb_usd_krw',
+                      side_effect=NetworkError(503)), \
+                patch.dict(os.environ):
+            os.environ.pop('FRED_API_KEY', None)
             out = value_snapshot(refresh_public_prices(original, config()))
         self.assertEqual(out['positions'][0]['price'], original['positions'][0]['price'])
         self.assertEqual(out['positions'][0]['price_at'], original['positions'][0]['price_at'])
@@ -70,7 +74,11 @@ class ReportPriceProvenanceTests(TestCase):
         close = {'provider': NASDAQ, 'url': 'https://www.nasdaq.com/market-activity/stocks/acme/historical',
                  'observed_at': now(), 'session_date': '2026-06-29', 'price': '120', 'currency': 'USD'}
         with patch('research_runtime.yahoo', return_value=([], ['HTTP 429'])), \
-                patch('research_runtime.fetch_completed_close_quote', return_value=close):
+                patch('research_runtime.fetch_completed_close_quote', return_value=close), \
+                patch('research_runtime.fetch_ecb_usd_krw',
+                      side_effect=NetworkError(503)), \
+                patch.dict(os.environ):
+            os.environ.pop('FRED_API_KEY', None)
             out = value_snapshot(refresh_public_prices(original, config()))
         self.assertEqual(out['positions'][0]['price'], '120')
         self.assertEqual(out['positions'][0]['price_refresh_status'], 'completed_close')

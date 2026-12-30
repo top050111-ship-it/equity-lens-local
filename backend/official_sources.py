@@ -63,6 +63,11 @@ FUND_DOCUMENTS = {
               'url': 'https://www.schwabassetmanagement.com/products/schd'}],
     'URA': [{'title': 'Global X Uranium ETF 공식 상품 안내',
              'url': 'https://www.globalxetfs.com/funds/ura'}],
+    # Verified reachable 2026-12-30; other issuers' pages were not
+    # added unverified -- the SEC EDGAR dynamic channel below covers
+    # every U.S. fund without a hard-coded issuer URL.
+    'VOO': [{'title': 'Vanguard S&P 500 ETF 공식 상품 안내',
+             'url': 'https://investor.vanguard.com/investment-products/etfs/profile/voo'}],
 }
 FUND_FALLBACK_DOCUMENTS = {
     'SCHD': {'title':'SCHD SEC 요약 투자설명서', 'filed':'2026-02-27', 'document_date':'2026-02-27',
@@ -1059,6 +1064,178 @@ def recent_records(records):
     return selected
 
 
+def _sec_declared_headers():
+    ua = os.getenv('SEC_USER_AGENT', '').strip()
+    if not re.search(r'[^\s@]+@[^\s@]+\.[^\s@]+', ua):
+        raise OfficialError('SEC', 'SEC_USER_AGENT_REQUIRED')
+    return {'User-Agent': ua, 'Accept-Encoding': 'identity'}
+
+
+def _resolve_fund_cik(cache, symbol, cfg, headers):
+    """Ticker -> registrant CIK for a fund, via SEC's own ticker files.
+
+    company_tickers.json first (exchange-listed funds appear there),
+    then company_tickers_mf.json (series/class registrations; rows
+    are [cik, seriesId, classId, symbol]). A non-unique or absent
+    mapping is an explicit failure, never a guessed CIK.
+    """
+    if cfg.get('cik'):
+        return sec_cik(cfg['cik'])
+    tickers = cache.get('https://www.sec.gov/files/company_tickers.json',
+                        provider='SEC', headers=headers, ttl=86400)
+    if isinstance(tickers, dict):
+        matches = {sec_cik(row['cik_str']) for row in tickers.values()
+                   if isinstance(row, dict)
+                   and str(row.get('ticker', '')).upper() == symbol.upper()
+                   and str(row.get('cik_str', '')).isdigit()}
+        if len(matches) == 1:
+            return matches.pop()
+    mf = cache.get('https://www.sec.gov/files/company_tickers_mf.json',
+                   provider='SEC', headers=headers, ttl=86400)
+    rows = mf.get('data') if isinstance(mf, dict) else None
+    if isinstance(rows, list):
+        matches = {sec_cik(str(row[0])) for row in rows
+                   if isinstance(row, (list, tuple)) and len(row) >= 4
+                   and str(row[3]).upper() == symbol.upper()
+                   and str(row[0]).isdigit()}
+        if len(matches) == 1:
+            return matches.pop()
+    raise OfficialError('SEC', 'FUND_CIK_MAPPING_NOT_UNIQUE')
+
+
+# Summary prospectus first (the document written for this series),
+# then the annual shareholder report. A trust files for many series,
+# so candidates are identity-checked against the ticker and scanned
+# in bounded number until one actually names this fund.
+_FUND_FORM_PRIORITY = ('497K', '497', '485BPOS', 'N-CSR', 'N-CSRS')
+
+
+def _fund_document_identity(text, symbol, registrant_tickers=()):
+    """True when a filing is this fund's document, not merely a
+    document mentioning the ticker.
+
+    A trust filing for another series can mention this ticker in a
+    comparison or holdings table, so a bare word match is not
+    identity.  Accepted: an explicit ticker label on the cover
+    (``Ticker: VOO``, ``NYSE Arca: VOO``), a single-ticker
+    registrant whose document names the ticker, or the ticker
+    recurring throughout the document as its subject."""
+    ticker = re.escape(symbol)
+    if re.search(r'(?i)ticker(?:\s+symbol)?\s*[:\-]?\s*' + ticker + r'\b', text):
+        return True
+    if re.search(r'(?i)\b(?:NYSE(?:\s+Arca)?|NASDAQ|Cboe(?:\s+BZX)?)\s*[:\-]\s*'
+                 + ticker + r'\b', text):
+        return True
+    occurrences = len(re.findall(r'\b' + ticker + r'\b', text))
+    if registrant_tickers == [symbol.upper()] and occurrences:
+        return True
+    return occurrences >= 5
+
+
+def _sec_dynamic_fund_sources(cache, symbol, cfg):
+    """Latest identity-checked SEC fund document for any U.S. fund.
+
+    Generalises the two hard-coded SCHD/URA fallbacks: resolve the
+    registrant, read its submissions, and excerpt the newest
+    497K/497/485BPOS/N-CSR whose text names this ticker. Returns
+    (sources, form, filed). Raises OfficialError when no channel
+    step can be verified -- the caller keeps that as a gap warning.
+    """
+    headers = _sec_declared_headers()
+    cik = _resolve_fund_cik(cache, symbol, cfg, headers)
+    payload = cache.get(SEC_BASE + '/submissions/CIK' + cik + '.json',
+                        provider='SEC', headers=headers, ttl=3600)
+    if not isinstance(payload, dict) or \
+            str(payload.get('cik', '')).lstrip('0') != str(int(cik)):
+        raise OfficialError('SEC', 'SUBMISSIONS_CIK_MISMATCH')
+    recent = payload.get('filings', {}).get('recent', {})
+    candidates = []
+    for i, form in enumerate(recent.get('form', [])):
+        if form not in _FUND_FORM_PRIORITY:
+            continue
+        try:
+            filed = recent['filingDate'][i]
+            acc = recent['accessionNumber'][i]
+            doc = recent['primaryDocument'][i]
+            report_date = (recent.get('reportDate') or [None] * (i + 1))[i]
+        except (KeyError, IndexError, TypeError):
+            continue
+        if (not re.fullmatch(r'\d{4}-\d{2}-\d{2}', str(filed))
+                or filed > now()[:10]
+                or not re.fullmatch(r'\d{10}-\d{2}-\d{6}', str(acc))
+                or not doc or '..' in doc or doc.startswith('/')
+                or not re.fullmatch(r'[\w.\-/]+', doc)):
+            continue
+        candidates.append({
+            'form': form, 'filed': filed, 'accession': acc,
+            'report_date': report_date if re.fullmatch(
+                r'\d{4}-\d{2}-\d{2}', str(report_date or '')) else None,
+            'url': ('https://www.sec.gov/Archives/edgar/data/' + str(int(cik))
+                    + '/' + acc.replace('-', '') + '/' + quote(doc, safe='/')),
+        })
+    # Newest first within each form priority.
+    ordered = []
+    for form in _FUND_FORM_PRIORITY:
+        ordered.extend(sorted((row for row in candidates if row['form'] == form),
+                              key=lambda row: (row['filed'], row['accession']),
+                              reverse=True))
+    registrant_tickers = [str(t).upper() for t in payload.get('tickers') or []
+                          if isinstance(t, str)]
+    # Bounded scan: at most six candidate documents under one time
+    # budget, so a many-series trust cannot stretch collection by
+    # downloading filing after filing.
+    deadline = time.monotonic() + 60.0
+    for row in ordered[:6]:
+        if time.monotonic() >= deadline:
+            raise OfficialError('SEC', 'FUND_DOCUMENT_TIME_BUDGET')
+        raw = cache.get(row['url'], provider='SEC', headers=headers,
+                        raw=True, ttl=86400)
+        if not isinstance(raw, (bytes, bytearray)):
+            continue
+        text = document_text(bytes(raw))
+        if not _fund_document_identity(text, symbol, registrant_tickers):
+            continue  # another series of the same trust
+        document_date = row['report_date'] or row['filed']
+        sources = excerpt_sources(
+            bytes(raw), symbol=symbol, provider='SEC',
+            title=f"{symbol} SEC {row['form']} 상품문서", url=row['url'],
+            filed=row['filed'], event_key='SEC:' + row['accession'],
+            limit=6, topics=FUND_TOPICS)
+        if not sources:
+            continue
+        for source in sources:
+            source['document_date'] = document_date
+            source['content_scope'] += (
+                f"; SEC EDGAR 동적 조회 최신 {row['form']}; 제출일 {row['filed']}; "
+                f"문서 기준일 {document_date}; 현재 편입비중 자료가 아님")
+        return sources, row['form'], row['filed']
+    raise OfficialError('SEC', 'FUND_DOCUMENT_NOT_FOUND')
+
+
+def _hardcoded_fund_sources(cache, symbol, fallback):
+    """The identity-verified hard-coded 497K for SCHD/URA."""
+    headers = _sec_declared_headers()
+    raw = cache.get(fallback['url'], provider='SEC', headers=headers,
+                    raw=True, ttl=86400)
+    if not isinstance(raw, (bytes, bytearray)):
+        raise OfficialError('SEC', 'INVALID_RESPONSE')
+    text = document_text(bytes(raw))
+    normalized = re.sub(r'\s+', ' ', text).casefold()
+    if fallback['identity'].casefold() not in normalized or \
+            not re.search(r'\b' + re.escape(symbol) + r'\b', text):
+        raise OfficialError('SEC', 'FUND_DOCUMENT_IDENTITY_MISMATCH')
+    sources = excerpt_sources(
+        bytes(raw), symbol=symbol, provider='SEC', title=fallback['title'],
+        url=fallback['url'], filed=fallback['filed'],
+        event_key='SEC-DOC:' + fallback['url'], limit=6, topics=FUND_TOPICS)
+    for source in sources:
+        source['document_date'] = fallback['document_date']
+        source['content_scope'] += ('; 대체 투자설명서 기준일 '
+                                    + fallback['document_date']
+                                    + '; 현재 편입비중 자료가 아님')
+    return sources
+
+
 def collect_official(snapshot, config):
     settings = config.get("research", {})
     instruments = config.get("instruments", {})
@@ -1074,15 +1251,28 @@ def collect_official(snapshot, config):
         asset_type = "fund" if symbol in FUNDS or cfg.get("asset_type") == "fund" else (
             manual_type if manual_type in ("fund", "company") else cfg.get("asset_type", "company"))
         documents = cfg.get('documents') if 'documents' in cfg else FUND_DOCUMENTS.get(symbol, [])
+        # Opt-out semantics (restored): an explicit ``documents: []``
+        # or ``skip_official_documents: true`` disables only the
+        # *automatic* product-document channel (SEC EDGAR dynamic /
+        # hard-coded prospectus).  User-specified documents are
+        # always attempted.  Removing the ``documents`` key entirely
+        # re-enables the automatic channel.  An opt-out is the
+        # user's choice, disclosed informationally, not a gap.
+        auto_documents_opt_out = bool(
+            cfg.get('skip_official_documents')
+            or ('documents' in cfg and not cfg.get('documents')))
         out = {"sources": [], "records": [], "warnings": [], "filings": []}
         print("  - 공식 자료 수집:", symbol, flush=True)
         try:
             if asset_type == "fund":
-                out["warnings"].append(
-                    symbol
-                    + (": ETF/펀드 경로; 기업 재무비율 미적용. 공식 상품문서 수집 시도."
-                       if documents else ": ETF/펀드 경로; 기업 재무비율 미적용. 상품 공식문서 URL을 instruments.documents에 설정하세요.")
-                )
+                if cfg.get('skip_official_documents'):
+                    note = ": ETF/펀드 경로; 기업 재무비율 미적용. 상품 공식문서 수집을 설정에서 건너뜀."
+                elif 'documents' in cfg and not cfg.get('documents'):
+                    note = (": ETF/펀드 경로; 기업 재무비율 미적용. "
+                            "documents: [] 설정으로 상품 공식문서 자동 수집을 끔 (opt-out).")
+                else:
+                    note = ": ETF/펀드 경로; 기업 재무비율 미적용. 공식 상품문서 수집 시도."
+                out["warnings"].append(symbol + note)
             elif p["market"] in ("KOSPI", "KOSDAQ"):
                 out = DART(cache).collect(symbol, cfg)
             elif p["market"] in ("NASDAQ", "NYSE", "AMEX"):
@@ -1091,46 +1281,120 @@ def collect_official(snapshot, config):
                 out["warnings"].append(symbol + ": 공식 공시 시장 매핑 미지원")
         except Exception as exc:
             out["warnings"].append(symbol + " 공식자료: " + safe_error(exc))
+        # Product/IR documents through a channel chain per document:
+        # primary URL -> alternate_urls (same document, another host
+        # or path, for 403/429 bot blocks) -> for funds, SEC EDGAR.
+        # A failure that a later channel covers is recorded on the
+        # evidence (fallback_reason) with one informational note,
+        # not left as an unresolved gap; only all-channel failures
+        # reach out["warnings"].
+        doc_failures = []
         for doc in (documents or [])[:3]:
-            try:
-                url = doc["url"]
-                u = urlsplit(url)
-                if u.scheme != "https" or not u.hostname or u.username or u.password:
-                    raise ValueError("document URL")
-                out["sources"] += excerpt_sources(
-                    cache.get(url, provider="IR", raw=True, ttl=86400),
-                    symbol=symbol,
-                    provider="사용자 지정 공식문서",
-                    title=doc.get("title", "공식 자료"),
-                    url=url,
-                    filed=doc.get("filed"),
-                    event_key="IR:" + url,
-                    limit=6,
-                    topics=FUND_TOPICS if asset_type == 'fund' else None,
-                )
-            except Exception as exc:
-                out["warnings"].append(symbol + " 추가 공식문서: " + safe_error(exc))
-        # An independently hosted SEC filing can remain available when a product site blocks bots.
-        fallback = FUND_FALLBACK_DOCUMENTS.get(symbol) if 'documents' not in cfg else None
-        if asset_type == 'fund' and not out['sources'] and fallback:
-            try:
-                ua = os.getenv('SEC_USER_AGENT', '').strip()
-                if not re.search(r'[^\s@]+@[^\s@]+\.[^\s@]+', ua):
-                    raise OfficialError('SEC','SEC_USER_AGENT_REQUIRED')
-                raw = cache.get(fallback['url'],provider='SEC',headers={'User-Agent':ua,'Accept-Encoding':'identity'},raw=True,ttl=86400)
-                text = document_text(raw)
-                normalized = re.sub(r'\s+',' ',text).casefold()
-                if fallback['identity'].casefold() not in normalized or not re.search(r'\b'+re.escape(symbol)+r'\b',text):
-                    raise OfficialError('SEC','FUND_DOCUMENT_IDENTITY_MISMATCH')
-                extra = excerpt_sources(raw,symbol=symbol,provider='SEC',title=fallback['title'],url=fallback['url'],
-                    filed=fallback['filed'],event_key='SEC-DOC:'+fallback['url'],limit=6,topics=FUND_TOPICS)
-                for source in extra:
-                    source['document_date'] = fallback['document_date']
-                    source['content_scope'] += '; 대체 투자설명서 기준일 '+fallback['document_date']+'; 현재 편입비중 자료가 아님'
+            # alternate_urls capped: an unbounded list would sum a
+            # full timeout per URL into collection latency.
+            urls = [doc.get("url")] + list(doc.get("alternate_urls") or [])[:2]
+            failures_before = len(doc_failures)
+            obtained = []
+            for url in urls:
+                try:
+                    u = urlsplit(str(url))
+                    if u.scheme != "https" or not u.hostname or u.username or u.password:
+                        raise ValueError("document URL")
+                    obtained = excerpt_sources(
+                        cache.get(url, provider="IR", raw=True, ttl=86400),
+                        symbol=symbol,
+                        provider="사용자 지정 공식문서",
+                        title=doc.get("title", "공식 자료"),
+                        url=url,
+                        filed=doc.get("filed"),
+                        event_key="IR:" + url,
+                        limit=6,
+                        topics=FUND_TOPICS if asset_type == 'fund' else None,
+                    )
+                    if not obtained:
+                        raise OfficialError("IR", "NO_EXCERPTS")
+                    break
+                except Exception as exc:
+                    doc_failures.append(
+                        symbol + " 추가 공식문서: " + safe_error(exc))
+                    obtained = []
+            if obtained:
+                # Only this document's earlier-URL failures are
+                # resolved by its alternate; another document's
+                # all-channel failure stays a visible gap.
+                own_failures = doc_failures[failures_before:]
+                if own_failures:
+                    reason = ' · '.join(own_failures)
+                    for source in obtained:
+                        source['fallback_reason'] = reason
+                        source['content_scope'] += ' · 대체 경로: ' + reason
+                    out["warnings"].append(
+                        symbol + ": 대체 채널 확보 · 공식문서 대체 URL")
+                    del doc_failures[failures_before:]
+                out["sources"] += obtained
+        if asset_type == 'fund' and not out['sources'] \
+                and not auto_documents_opt_out:
+            # An independently hosted SEC filing can remain
+            # available when a product site blocks bots (403/429).
+            # The identity-verified hard-coded document goes
+            # first while it is within its annual update cycle;
+            # past that, or for every other fund, the dynamic
+            # EDGAR lookup finds the latest filing. Expired-cache
+            # stale fallback inside PublicCache stays explicit
+            # (its warning is drained below and remains a gap).
+            fallback = FUND_FALLBACK_DOCUMENTS.get(symbol)
+            channels = []
+            if fallback:
+                try:
+                    age = (datetime.now(timezone.utc).date()
+                           - datetime.fromisoformat(
+                               fallback['document_date']).date()).days
+                except ValueError:
+                    age = 10 ** 9
+                hardcoded = ('SEC 하드코딩 투자설명서',
+                             lambda: _hardcoded_fund_sources(
+                                 cache, symbol, fallback))
+                dynamic = ('SEC EDGAR 동적 조회',
+                           lambda: _sec_dynamic_fund_sources(
+                               cache, symbol, cfg)[0])
+                channels = ([hardcoded, dynamic] if age <= 400
+                            else [dynamic, hardcoded])
+            else:
+                channels = [('SEC EDGAR 동적 조회',
+                             lambda: _sec_dynamic_fund_sources(
+                                 cache, symbol, cfg)[0])]
+            for channel, fetch in channels:
+                try:
+                    extra = fetch()
+                    if not extra:
+                        raise OfficialError('SEC', 'NO_EXCERPTS')
+                except Exception as exc:
+                    doc_failures.append(
+                        symbol + ' 대체 상품문서: ' + safe_error(exc))
+                    continue
+                if doc_failures:
+                    reason = ' · '.join(doc_failures)
+                    for source in extra:
+                        source['fallback_reason'] = reason
+                        source['content_scope'] += ' · 대체 경로: ' + reason
+                    doc_failures = []
                 out['sources'].extend(extra)
-                out['warnings'].append(symbol+': 상품 페이지 대신 SEC 투자설명서 사용; 문서 기준일 '+fallback['document_date']+'; 최신 편입비중을 보장하지 않음')
-            except Exception as exc:
-                out['warnings'].append(symbol+' 대체 상품문서: '+safe_error(exc))
+                out['warnings'].append(
+                    symbol + ': 대체 채널 확보 · ' + channel
+                    + ' (문서 기준일은 각 근거에 표시)')
+                break
+            if not out['sources'] and doc_failures and all(
+                    'SEC_USER_AGENT_REQUIRED' in failure
+                    for failure in doc_failures):
+                # No SEC identity configured: the automatic channel
+                # is optional (like the FRED key), so its skip is an
+                # informational disclosure, not a gap.  A configured
+                # document that also failed keeps the gap above.
+                doc_failures = []
+                out["warnings"].append(
+                    symbol + ": SEC_USER_AGENT 미설정으로 SEC 상품문서 "
+                    "동적 조회를 생략했습니다. 상품문서는 수집되지 않았습니다.")
+        out["warnings"].extend(doc_failures)
         drain = getattr(cache, "drain_fallback_warnings", None)
         drained = drain() if callable(drain) else None
         if isinstance(drained, list):

@@ -213,7 +213,7 @@ def _open_url(req, timeout):
 # conservative defaults for public endpoints without a published quota.
 _PROVIDER_INTERVALS = {
     'yahoo': 0.35, 'naver': 0.35, 'nasdaq': 0.5, 'sec': 0.4,
-    'dart': 0.6, 'fred': 0.35, 'toss': 0.4,
+    'dart': 0.6, 'fred': 0.35, 'toss': 0.4, 'ecb': 0.5,
 }
 _DEFAULT_PROVIDER_INTERVAL = 0.25
 # After a 429 the provider rests: new requests fail fast (callers fall
@@ -244,7 +244,7 @@ def provider_for_url(url):
             ('finance.yahoo.com', 'yahoo'), ('stock.naver.com', 'naver'),
             ('nasdaq.com', 'nasdaq'), ('sec.gov', 'sec'),
             ('fss.or.kr', 'dart'), ('stlouisfed.org', 'fred'),
-            ('tossinvest.com', 'toss')):
+            ('tossinvest.com', 'toss'), ('ecb.europa.eu', 'ecb')):
         if host == suffix or host.endswith('.' + suffix):
             return provider
     return None
@@ -352,7 +352,8 @@ def _retry_after_seconds(headers):
 
 def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, attempts=3,
             max_bytes=8_000_000, capture_error=False, public_only=False,
-            sleep=None, max_retry_delay=30.0, deadline=None):
+            sleep=None, max_retry_delay=30.0, deadline=None,
+            retry_rate_limit_without_header=True):
     """Unified bounded transport for every outbound HTTP call.
 
     Policy, identical for collectors, official sources and credentialled
@@ -376,6 +377,11 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
     gate wait must fit inside it, the socket timeout shrinks to what
     remains after the gate, and a retry backoff that would cross it
     is abandoned instead of slept through (``category='deadline'``).
+    ``retry_rate_limit_without_header=False`` (Yahoo chart) abandons a
+    429 that carries no Retry-After instead of re-hitting the provider
+    one second later, which almost never succeeds and can extend the
+    rate-limit window; a 429 with an explicit Retry-After within the
+    wait cap still retries after the full provider-specified wait.
     """
     if public_only:
         assert_public_http_url(url)
@@ -439,7 +445,9 @@ def request(url, *, headers=None, body=None, form=False, timeout=25, raw=False, 
                 delay = (max(1.0, retry_after)
                          if retry_after is not None else float(2 ** attempt))
                 remaining = _remaining()
-                if ((retry_after is not None and retry_after > max_retry_delay)
+                if ((exc.code == 429 and retry_after is None
+                        and not retry_rate_limit_without_header)
+                        or (retry_after is not None and retry_after > max_retry_delay)
                         or (remaining is not None and delay >= remaining)):
                     pass  # give up this call; fallback / partial instead
                 else:

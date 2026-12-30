@@ -880,6 +880,12 @@ def normalized(value):
     # punctuation strip below, then restore it attached to the number.
     text = re.sub(r'(?<![\w.])([+-])\s*(?=\d)',
                   lambda m: ' \x01' if m.group(1) == '-' else ' \x02', text)
+    # Comparison operators are part of the condition: "> 0" and "< 0"
+    # state opposite triggers and must never normalise identically.
+    # ASCII ">="/"<=" are the same operators as "≥"/"≤".
+    text = (text.replace('>=', ' \x03 ').replace('<=', ' \x04 ')
+                .replace('≥', ' \x03 ').replace('≤', ' \x04 ')
+                .replace('>', ' \x05 ').replace('<', ' \x06 '))
     text = re.sub(r'(?<=\d),(?=\d)', '', text)
 
     def canonical_number(match):
@@ -889,8 +895,10 @@ def normalized(value):
         return number.lstrip('0') or '0' if number.isdigit() else number
 
     text = re.sub(r'\d+(?:\.\d+)?', canonical_number, text)
-    text = re.sub(r'[^\w\s%\x01\x02]', ' ', text, flags=re.UNICODE)
-    text = text.replace('\x01', '-').replace('\x02', '+')
+    text = re.sub(r'[^\w\s%\x01\x02\x03\x04\x05\x06]', ' ', text, flags=re.UNICODE)
+    text = (text.replace('\x01', '-').replace('\x02', '+')
+                .replace('\x03', '≥').replace('\x04', '≤')
+                .replace('\x05', '>').replace('\x06', '<'))
     return re.sub(r'\s+', ' ', text).strip()
 
 
@@ -939,8 +947,9 @@ def text_similarity(left, right):
 def is_similar_text(left, right, threshold=0.88):
     """Near-duplicate test that never merges different facts.
 
-    Sentences whose numbers, direction words or negations differ are
-    different claims however similar their wording, so they are kept.
+    Sentences whose numbers, comparison operators, direction words or
+    negations differ are different claims however similar their
+    wording, so they are kept.
     """
     tokens_a, tokens_b = _comparison_tokens(left), _comparison_tokens(right)
     if not tokens_a or not tokens_b:
@@ -948,6 +957,13 @@ def is_similar_text(left, right, threshold=0.88):
     numbers_a = [t for t in tokens_a if any(ch.isdigit() for ch in t)]
     numbers_b = [t for t in tokens_b if any(ch.isdigit() for ch in t)]
     if numbers_a != numbers_b:
+        return False
+    # Opposite comparison operators ("> 0" vs "< 0", "≥" vs "≤") are
+    # opposite conditions; the small-edit allowance below must not
+    # merge them just because the rest of the wording matches.
+    operators_a = [ch for t in tokens_a for ch in t if ch in '><≥≤']
+    operators_b = [ch for t in tokens_b for ch in t if ch in '><≥≤']
+    if operators_a != operators_b:
         return False
     text_a, text_b = ' '.join(tokens_a), ' '.join(tokens_b)
     for vocabulary in (_DIRECTION_WORDS, _NEGATION_WORDS):
@@ -1541,8 +1557,20 @@ def safe_analyze(model, role, payload, *, source_candidate=None, allow_fund_rech
             report.limitations.append(result['reason'])
             if codex_usage_limited(model, first_call):
                 result['failure_code'] = CODEX_USAGE_LIMIT
-            elif role == 'synthesis' and not diagnostics['report']['findings']:
+            elif role == 'synthesis' and not any(
+                    '연결 근거 오류 재검토 미완료' in note
+                    for note in report.limitations):
+                # Generation and evidence review both finished
+                # normally and no link survived: an explicit
+                # attempted-empty outcome (empty draft, or every
+                # proposed link rejected in review), distinct from
+                # never attempted / usage limit / review failure,
+                # which keep their own codes above and in the
+                # exception path.  Diagnostics treat only this code
+                # as a finished link stage.
                 result['failure_code'] = 'EMPTY_SYNTHESIS'
+                report.limitations.append(
+                    '기업·거시 연결을 시도했으나 검토를 통과한 연결 근거가 없어 빈 결과로 확정했습니다.')
             result['report'] = to_dict(report)
         return result
     except Exception as exc:

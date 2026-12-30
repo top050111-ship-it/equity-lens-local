@@ -701,8 +701,12 @@ def run_deep_research(model,snapshot,portfolio,macro):
             ('status','comparison_count','checked_links','rejected','empty_reasons')}
     first=aggregate(company_stages);final=aggregate(synthesis_stages)
     # A partial/failed collection is not complete even when every
-    # analysis stage passed on the material that did arrive.
-    complete=(bool(details) and all(x['status']=='ok' and x['macro_status']=='ok' for x in details)
+    # analysis stage passed on the material that did arrive.  A link
+    # stage that finished attempted-empty (EMPTY_SYNTHESIS) counts as
+    # finished; never-attempted, usage-limited, and review-failed
+    # link stages do not.
+    from diagnostics import macro_link_complete
+    complete=(bool(details) and all(x['status']=='ok' and macro_link_complete(x) for x in details)
               and second['status']=='ok' and collection['status']=='completed')
     return dict(portfolio=first,macro=second,synthesis=final,sources=sources,warnings=warnings,created_at=now(),complete=complete,
         collection_status=collection,
@@ -733,6 +737,12 @@ def validate_deep_result(raw,ids):
             raise ValueError('deep company status')
         if company['status']=='ok' and not company.get('insights'):raise ValueError('empty verified company')
         if company['macro_status']=='ok' and not company.get('macro_links'):raise ValueError('empty verified links')
+        # Attempted-empty is a finished link stage only with no links;
+        # the code must not decorate a company that has links or an
+        # ok status.
+        if company.get('macro_failure_code')=='EMPTY_SYNTHESIS' and (
+                company['macro_status']=='ok' or company.get('macro_links')):
+            raise ValueError('inconsistent empty synthesis')
         if len(company.get('insights',[]))>5:raise ValueError('insight limit')
         for item in company.get('insights',[]):
             insight=Insight.model_validate(item)

@@ -102,6 +102,73 @@ def last_completed_session(zone_name, now=None) -> date:
     return day
 
 
+# A completed-close fallback counts as *current* (informational, not a
+# partial-collection gap) only when it is the freshest close that can
+# exist: either its session is the last completed session itself, or
+# the series was (re)fetched well after that session's close and still
+# ends earlier -- the bound day then had no bar to publish (exchange
+# holiday or a halt), which is indistinguishable without a calendar.
+# The publication lag keeps a fetch minutes after the close, when the
+# final bar may simply not be published yet, from claiming the older
+# close is current. The weekday-gap cap keeps a provider data hole
+# (several missing sessions in a row) partial even when refetched:
+# three weekdays is the longest regular holiday stretch on the
+# supported exchanges (e.g. Seollal/Chuseok, or Christmas plus the
+# following weekend sessions), so a close four or more weekdays
+# behind the bound is a missing-data hole, not a holiday. The same
+# cap judges the ECB daily reference rate. Anything older is still
+# usable as a disclosed reference within the callers' 7-day window,
+# but it stays a partial-collection reason.
+COMPLETED_CLOSE_PUBLICATION_LAG_SECONDS = 1800
+COMPLETED_CLOSE_MAX_WEEKDAY_GAP = 3
+
+
+def _weekday_gap(start, end):
+    """Weekdays in (start, end]; 0 when start >= end."""
+    gap = 0
+    day = start
+    while day < end:
+        day += timedelta(days=1)
+        if day.weekday() < 5:
+            gap += 1
+    return gap
+
+
+def completed_close_is_current(session_date, zone_name, fetched_at_epoch,
+                               now_epoch=None, *, prompt_publication=True):
+    """True when a completed daily close is the freshest obtainable.
+
+    ``session_date`` is the close's session (date or ISO string),
+    ``fetched_at_epoch`` when the series carrying it was collected
+    (cache collection time or the live fetch time). A future session
+    is never current. See the constants above for the rule.
+    ``prompt_publication=False`` is for providers whose release lag is
+    measured in days (FRED H.10): a refetch ending before the bound
+    there proves nothing about newer fixings, so only the bound
+    session itself counts as current.
+    """
+    try:
+        day = (session_date if isinstance(session_date, date)
+               else date.fromisoformat(str(session_date)))
+    except ValueError:
+        return False
+    bound = last_completed_session(zone_name, now_epoch)
+    if day > bound or day.weekday() >= 5:
+        return False
+    if day == bound:
+        return True
+    if not prompt_publication:
+        return False
+    if _weekday_gap(day, bound) > COMPLETED_CLOSE_MAX_WEEKDAY_GAP:
+        return False
+    if not isinstance(fetched_at_epoch, (int, float)) \
+            or isinstance(fetched_at_epoch, bool):
+        return False
+    return float(fetched_at_epoch) >= (
+        session_close_epoch(zone_name, bound)
+        + COMPLETED_CLOSE_PUBLICATION_LAG_SECONDS)
+
+
 def current_session(zone_name, now=None):
     """Today's session date while it may still be incomplete, else ``None``.
 

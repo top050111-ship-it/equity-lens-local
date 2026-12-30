@@ -24,11 +24,12 @@ through. Adding ``'section_status'`` and ``'missing_items'`` to the
 ``server.report()`` diagnostics allow-list is the remaining step to expose
 them through ``/api/workspace``.
 """
+import json
 from pathlib import Path
 import re
 from typing import Literal
 from pydantic import BaseModel, ConfigDict
-from common import now, request, write_private
+from common import age_seconds, now, request, write_private
 from model_runtime import CODEX_USAGE_LIMIT, runtime_info
 
 
@@ -89,6 +90,14 @@ _COLLECTION_INFO_MARKERS = (
     '현금전환비율) 미계산 — 순손실이라 분모가 양수가 아닙니다.',
     '현금전환비율) 미계산 — 순이익 0이라 분모가 양수가 아니어서',
     '현금전환비율) 미계산 — 순이익 0이라 분모가 양수가 아닙니다.',
+    # A ratio/growth figure that cannot be computed because the paired
+    # input or the comparison period does not exist in the official
+    # filings is a disclosed blank, not a collection failure: the
+    # inputs that do exist stay visible as facts, and no retry can
+    # manufacture the missing pair.  (A genuinely absent official
+    # filing still blocks via its own '공식 재무값 없음' warning.)
+    '미계산 — 같은 기간·기준의 짝 입력',
+    '미계산 — 같은 계정·기간 유형의 비교 기간 매출이 없거나 모호합니다',
     '시세 캐시 사용',
     # Model-input trimming is an analysis-stage limit, not a
     # collection gap: the sources stay in the tables/evidence list.
@@ -103,12 +112,42 @@ _COLLECTION_INFO_MARKERS = (
 # tied to the actual producer wording, not generic terms like "발췌".
 _COLLECTION_INFO_EXACT = frozenset({
     '수기 입력 수량 기준. 공개 시세를 확보하면 평가가격과 환율을 갱신합니다.',
+    # Summary disclosure that the displayed valuation is a reference
+    # figure.  The underlying gap (unverified manual price, failed FX
+    # refresh, stale quote) is always recorded as its own per-symbol /
+    # per-currency warning and keeps blocking on its own; this
+    # sentence alone must not double-count it forever.
+    '표시 평가금액은 최신 시장 시세·환율을 모두 검증한 금액이 아닌 참고치입니다.',
+    '저장·가져온 평가금액의 현재 시세 또는 환율을 모두 검증할 수 없어 참고치로 표시합니다.',
 })
 _COLLECTION_INFO_PATTERNS = tuple(re.compile(pattern) for pattern in (
     r'[^\s:]+: SEC 최근 submissions 범위만 조회; 공시 본문 일부·첨부 일부 발췌\. 기업별 확장 태그·사업부 수치 자동 정규화 제외\.',
     r'[^\s:]+: DART (?:CFS|OFS) 단일 기준; 본문은 키워드 발췌, 주석·사업부 수치 완전 정규화 제외\.',
     r'[^\s:]+: 네이버 시세는 이번 조회에서 새로 수집했습니다 \(캐시 아님\)\.',
     r'[^\s:]+: Yahoo 시세 대체 확보 · 네이버페이 증권(?:\(미국\))?',
+    # A current completed daily close / FX reference (the freshest
+    # obtainable session, judged in market_sessions) is provenance,
+    # not a collection gap. These patterns match only the exact
+    # informational wording the producers emit for that case; the
+    # older-close wording (누락/참고치) stays partial, and any failure
+    # marker in the same string still wins above.
+    r'[^\s:]+: 실시간 시세 대신 .+ · [0-9]{4}-[0-9]{2}-[0-9]{2} 완료 일봉 종가(?: 참고치)? 사용 \(.+\)\.',
+    r'[^\s:]+: [0-9]{4}-[0-9]{2}-[0-9]{2} 완료 일봉 종가 기준 평가 \(.+\)',
+    r'USD/KRW: 실시간 환율 대신 .+ · [0-9]{4}-[0-9]{2}-[0-9]{2} 기준환율 사용 \(.+\)\.',
+    r'USD/KRW [0-9]{4}-[0-9]{2}-[0-9]{2} 완료 기준환율 기준 환산 \(.+\)',
+    r'표시 평가금액은 완료 일봉 종가·기준환율로 계산했습니다 \(실시간 시세 아님\)\.',
+    # Explicit product-document opt-outs are the user's own choice,
+    # disclosed as such; they are not collection failures. The
+    # automatic SEC channel likewise stays optional when no
+    # SEC_USER_AGENT identity is configured (like the FRED key):
+    # the skip is named, never silently presented as collected.
+    r'[^\s:]+: ETF/펀드 경로; 기업 재무비율 미적용\. 상품 공식문서 수집을 설정에서 건너뜀\.',
+    r'[^\s:]+: ETF/펀드 경로; 기업 재무비율 미적용\. documents: \[\] 설정으로 상품 공식문서 자동 수집을 끔 \(opt-out\)\.',
+    r'[^\s:]+: SEC_USER_AGENT 미설정으로 SEC 상품문서 동적 조회를 생략했습니다\..*',
+    # NOTE: a "대체 채널 확보" fallback note is deliberately NOT an
+    # informational pattern here. The wording alone proves nothing;
+    # informational_collection_warning accepts it only with matching
+    # delivered-source evidence for the same scope and datum.
 ))
 
 
@@ -235,6 +274,324 @@ def classify_collection_warning(warning, symbols=(), *, scope='portfolio',
             'status': status, 'reason': text, 'warning': text, 'sources': 0}
 
 
+# ---------------------------------------------------------------------------
+# Channel-diversification offsets
+# ---------------------------------------------------------------------------
+#
+# Collection runs over several channels (SEC/DART filings, issuer IR
+# documents, Yahoo/Naver quotes, Yahoo RSS news, FRED and official
+# central-bank feeds).  One channel failing while another channel
+# delivered the *same datum* — same scope, same symbol/series/feed —
+# is a completed collection with the substitute source on record.
+# An unrelated success never offsets: a macro feed cannot cover a
+# portfolio quote failure, a Bank of Korea headline cannot cover a
+# KRW=X rate, and a symbol with no registered substitute (``^HSI``)
+# stays partial when its only channel fails.  Offset evidence must
+# also be fresh (a stale quote/indicator/news item offsets nothing)
+# and must not be a user-specified URL excerpt, whose official
+# status is unverified.  Only when every channel for that datum
+# failed does the gap stay partial/failed.
+
+_OFFICIAL_KINDS = ('filing_excerpt', 'fund_document', 'financial')
+# Macro quote symbols and the official daily series that may stand
+# in for them (mirrors collectors.MACRO_SYMBOL_FRED; kept here so
+# diagnostics stays import-light).  Treasury par yields are the same
+# constant-maturity datum FRED redistributes as DGS*.
+_MACRO_SUBSTITUTE_SERIES = {
+    '^GSPC': ('SP500',), '^VIX': ('VIXCLS',),
+    '^TNX': ('DGS10', 'UST_PAR_10Y'), 'CL=F': ('DCOILWTICO',),
+    'KRW=X': ('DEXKOUS',), 'DX-Y.NYB': ('DTWEXBGS',),
+    '^N225': ('NIKKEI225',),
+}
+_SERIES_EQUIVALENTS = {
+    'DGS2': ('DGS2', 'UST_PAR_2Y'), 'DGS5': ('DGS5', 'UST_PAR_5Y'),
+    'DGS10': ('DGS10', 'UST_PAR_10Y'), 'DGS30': ('DGS30', 'UST_PAR_30Y'),
+}
+_FEED_PUBLISHERS = ('Federal Reserve', 'ECB', 'Bank of Korea',
+                    'Bank of Japan', '한국은행', '일본은행')
+_FALLBACK_NOTE = re.compile(r'^(.+?): 대체 채널 확보 · (.+)$')
+
+
+def _source_symbols(source):
+    symbols = source.get('symbols') if isinstance(source, dict) else None
+    return [s for s in symbols if isinstance(s, str)] if isinstance(symbols, list) else []
+
+
+def _is_user_supplied(source):
+    return '사용자 지정' in str(source.get('provider') or '')
+
+
+def _source_fresh(source):
+    """Delivered evidence is current enough to offset a failure.
+
+    Quotes/news are judged by observation age (a completed close
+    judged not-current by market_sessions never offsets); indicators
+    by their producer quality label (``최근 관측``), falling back to
+    observation age only when no label exists; official documents
+    may legitimately be months old, so only an explicit stale label
+    disqualifies them.
+    """
+    quality = str(source.get('quality') or '')
+    if any(marker in quality for marker in
+           ('stale', '신선도 판정 불가', '시각 미확인', '미래 시각')):
+        return False
+    kind = source.get('kind')
+    if kind in _OFFICIAL_KINDS:
+        return True
+    if kind == 'quote' and source.get('completed_close') \
+            and source.get('fresh') is False:
+        return False
+    if kind == 'indicator' and quality:
+        return quality == '최근 관측'
+    age = age_seconds(source.get('observed_at'))
+    if age is None or age < -300:
+        return False
+    limit = {'quote': 7 * 86400, 'news': 14 * 86400,
+             'indicator': 45 * 86400}.get(kind, 14 * 86400)
+    return age <= limit
+
+
+def _is_official_source(source):
+    if not isinstance(source, dict) or _is_user_supplied(source):
+        return False
+    provider = str(source.get('provider') or '')
+    if source.get('primary') is True and source.get('kind') in _OFFICIAL_KINDS:
+        return _source_fresh(source)
+    return (_provider_key(provider) in ('SEC', 'DART')
+            and source.get('kind') in _OFFICIAL_KINDS
+            and _source_fresh(source))
+
+
+def _official_symbols(sources):
+    return {symbol for source in sources or [] if _is_official_source(source)
+            for symbol in _source_symbols(source)}
+
+
+def _source_series_id(source):
+    series = source.get('series_id')
+    if isinstance(series, str) and series:
+        return series
+    content = source.get('content')
+    if isinstance(content, str) and content.lstrip().startswith('{'):
+        try:
+            payload = json.loads(content)
+        except ValueError:
+            return None
+        if isinstance(payload, dict) and isinstance(payload.get('series_id'), str):
+            return payload['series_id']
+    return None
+
+
+def _channel_success(sources, symbol, kinds, *, exclude_provider=None):
+    """A fresh delivered source of one of ``kinds`` for ``symbol``
+    (any symbol when ``symbol`` is None), optionally from a different
+    provider.  User-specified excerpts never offset."""
+    for source in sources or []:
+        if not isinstance(source, dict) or source.get('kind') not in kinds:
+            continue
+        if _is_user_supplied(source) or not _source_fresh(source):
+            continue
+        if symbol is not None and symbol not in _source_symbols(source):
+            continue
+        if exclude_provider and _provider_key(source.get('provider')) == exclude_provider:
+            continue
+        return source
+    return None
+
+
+def _macro_datum_evidence(head, sources):
+    """Fresh evidence for exactly the macro datum ``head``: its
+    registered substitute series, an equivalent series, a source
+    recorded as ``substitute_for`` it, or a quote/indicator naming
+    the symbol itself.  Anything else (another feed, another
+    series) is not this datum."""
+    substitutes = _MACRO_SUBSTITUTE_SERIES.get(head, ())
+    equivalents = _SERIES_EQUIVALENTS.get(head, (head,))
+    for source in sources or []:
+        if not isinstance(source, dict) or _is_user_supplied(source) \
+                or not _source_fresh(source):
+            continue
+        if source.get('kind') not in ('quote', 'indicator'):
+            continue
+        if source.get('substitute_for') == head:
+            return source
+        if head in _source_symbols(source):
+            return source
+        series = _source_series_id(source)
+        if series and (series in substitutes or series in equivalents):
+            return source
+    return None
+
+
+def _feed_publisher(name):
+    for publisher in _FEED_PUBLISHERS:
+        if name.startswith(publisher):
+            return publisher
+    return None
+
+
+def _feed_evidence(head, sources, *, allow_gdelt=False):
+    """Fresh news from the same publisher as feed ``head`` (another
+    board of the same central bank counts; a different publisher
+    does not), or a GDELT title search when the producer recorded
+    that channel."""
+    publisher = _feed_publisher(head)
+    for source in sources or []:
+        if not isinstance(source, dict) or source.get('kind') != 'news' \
+                or _is_user_supplied(source) or not _source_fresh(source):
+            continue
+        provider = str(source.get('provider') or '')
+        if publisher and provider.startswith(publisher):
+            return source
+        if allow_gdelt and provider == 'GDELT':
+            return source
+    return None
+
+
+def _fallback_note_offset(text, scope, sources):
+    """Evidence behind a producer "대체 채널 확보" note, or ``None``.
+
+    The note's head names the datum and its channel names the
+    substitute; both must match a delivered source.  A note with no
+    matching source (trimmed sources, hand-edited report) is a gap,
+    not provenance.
+    """
+    match = _FALLBACK_NOTE.match(text)
+    if not match:
+        return None
+    head, channel = match.group(1).strip(), match.group(2).strip()
+    if scope == 'macro':
+        if _macro_datum_evidence(head, sources) is not None:
+            return '대체 지표 근거 확인 (' + channel + ')'
+        if _feed_evidence(head, sources,
+                          allow_gdelt='GDELT' in channel) is not None:
+            return '대체 피드 근거 확인 (' + channel + ')'
+        return None
+    # Portfolio scope: the head is the position symbol.  The channel
+    # named in the note must match the evidence kind/provider.
+    for source in sources or []:
+        if not isinstance(source, dict) or head not in _source_symbols(source) \
+                or not _source_fresh(source):
+            continue
+        kind = source.get('kind')
+        provider = str(source.get('provider') or '')
+        if 'GDELT' in channel:
+            if provider == 'GDELT' and kind == 'news':
+                return 'GDELT 뉴스 근거 확인'
+            continue
+        if 'SEC' in channel:
+            if _is_official_source(source):
+                return 'SEC 공식문서 근거 확인'
+            continue
+        if '공식문서 대체 URL' in channel:
+            # The delivered document itself is the evidence; its
+            # user-specified provenance stays labelled on the source
+            # and it offsets only its own document channel.
+            if kind in ('filing_excerpt', 'fund_document'):
+                return '대체 URL 문서 근거 확인'
+            continue
+        if kind in ('quote', 'news', 'indicator') + _OFFICIAL_KINDS \
+                and not _is_user_supplied(source):
+            return '대체 채널 근거 확인 (' + channel + ')'
+    return None
+
+
+def collection_offset_reason(warning, symbols=(), *, scope='portfolio', sources=()):
+    """Substitute-channel evidence offsetting ``warning``, or ``None``.
+
+    Returns a short Korean record of which channel delivered instead.
+    ``sources`` must be the bundle/report sources that actually
+    arrived, in the same scope as the warning; without matching
+    fresh evidence for the same datum nothing is offset.
+    """
+    if not isinstance(warning, str) or not warning.strip():
+        return None
+    text = warning.strip()
+    sources = [s for s in sources or [] if isinstance(s, dict)]
+    if not sources:
+        return None
+    if _FALLBACK_NOTE.match(text):
+        return _fallback_note_offset(text, scope, sources)
+    symbol = _warning_symbol(text, symbols)
+    official = _official_symbols(sources)
+    head = text.split(':', 1)[0].strip()
+    # ETF/fund prospectus substitute: emitted only after the SEC
+    # prospectus sources were added; require that evidence anyway.
+    if '상품 페이지 대신 SEC 투자설명서 사용' in text:
+        if symbol in official or _channel_success(sources, symbol, ('fund_document',)):
+            return 'SEC 투자설명서 대체 확보'
+        return None
+    # One official-document channel (issuer IR page) blocked/rate
+    # limited while another *official* channel delivered for the
+    # symbol.  A user-specified URL excerpt does not count here.
+    if ' 추가 공식문서:' in text or ' 대체 상품문서:' in text:
+        if symbol in official:
+            return '다른 공식 채널로 공식문서 확보'
+        return None
+    # Yahoo RSS news failure: news is a supplementary channel.  An
+    # official filing for the symbol, another fresh news channel for
+    # the same symbol, or (macro scope) the symbol's own substitute
+    # indicator means collection completed.
+    if 'Yahoo RSS 뉴스 실패' in text:
+        if scope == 'macro':
+            if _macro_datum_evidence(head, sources) is not None:
+                return '같은 지표의 공식 대체 시리즈 확보 (뉴스는 보조 채널)'
+            if _channel_success(sources, head, ('news',),
+                                exclude_provider='Yahoo Finance'):
+                return '다른 뉴스 채널 확보'
+            return None
+        if symbol in official:
+            return '공식 자료 확보 (뉴스는 보조 채널)'
+        if symbol and _channel_success(sources, symbol, ('news',),
+                                       exclude_provider='Yahoo Finance'):
+            return '다른 뉴스 채널 확보'
+        return None
+    # Macro datum failure: only the same datum's substitute/equivalent
+    # series, the same publisher's feed, or a GDELT search recorded
+    # for that feed offsets it.  Unrelated official feeds and series
+    # do not, and a symbol with no substitute (^HSI) stays partial.
+    if scope == 'macro' and ('실패' in text or '거부' in text or '차단' in text):
+        evidence = _macro_datum_evidence(head, sources)
+        if evidence is not None:
+            return ('같은 지표 대체 채널 확보 ('
+                    + str(evidence.get('provider') or '지표') + ')')
+        if _feed_publisher(head) and _feed_evidence(head, sources) is not None:
+            return '같은 발행처 대체 피드 확보'
+        return None
+    # Quote channel failure with a substitute quote channel success
+    # for the same symbol (Yahoo <-> Naver/Nasdaq completed close).
+    if symbol and ('시세 실패' in text or '공개 시세 응답 없음' in text
+                   or '공개 시세 갱신 실패' in text):
+        substitute = _channel_success(sources, symbol, ('quote',))
+        if substitute is not None:
+            return '대체 시세 채널 확보 (' + str(substitute.get('provider') or '시세') + ')'
+        return None
+    # Unverified manual price, but a market quote channel delivered a
+    # fresh quote for the symbol in the same run: the valuation no
+    # longer rests on the manual figure alone.  Without the quote it
+    # stays a gap (see broker price_quality warnings).
+    if symbol and '수기 입력 가격' in text and '미검증' in text:
+        substitute = _channel_success(sources, symbol, ('quote',))
+        if substitute is not None:
+            return '시장 시세 채널 확보 (' + str(substitute.get('provider') or '시세') + ')'
+        return None
+    return None
+
+
+def informational_collection_warning(warning, symbols=(), *, scope='portfolio',
+                                     sources=()):
+    """True when ``warning`` must not block ``complete``: known
+    informational wording, or a channel failure offset by a substitute
+    channel success evidenced in ``sources``."""
+    if not isinstance(warning, str) or not warning.strip():
+        return True
+    if classify_collection_warning(warning, symbols, scope=scope,
+                                   assume_collection=True) is None:
+        return True
+    return collection_offset_reason(warning, symbols, scope=scope,
+                                    sources=sources) is not None
+
+
 def _collection_summary(entries, source_count):
     counts = {status: sum(1 for entry in entries if entry['status'] == status)
               for status in ('success', 'partial', 'failed')}
@@ -327,6 +684,26 @@ def build_collection_status(portfolio=None, macro=None, *, symbols=(), dossiers=
                                 'reason': '공식자료 수집 결과 없음',
                                 'warning': None, 'sources': 0})
 
+    # Channel-diversification offsets: a failed channel whose material
+    # another channel delivered (evidenced by the bundle's own sources)
+    # is a completed collection.  The entry is kept as a success
+    # record naming the substitute channel; only all-channel failures
+    # stay partial/failed.
+    bundle_sources = {scope: (bundle.get('sources') or [])
+                      for scope, bundle in bundles if isinstance(bundle, dict)}
+    for entry in entries:
+        if entry['status'] == 'success':
+            continue
+        offset = collection_offset_reason(
+            entry.get('warning') or entry['reason'],
+            symbols if entry['scope'] == 'portfolio' else (),
+            scope=entry['scope'],
+            sources=bundle_sources.get(entry['scope'], []))
+        if offset is not None:
+            entry['status'] = 'success'
+            entry['reason'] = entry['reason'] + ' (대체 채널 확보로 수집 완료: ' + offset + ')'
+            entry['offset_by'] = offset
+
     # Success entries from delivered sources, unless a warning entry for
     # the same (scope, symbol, provider) already tells the story.
     warned = {(entry['scope'], entry['symbol'], _provider_key(entry['provider']))
@@ -413,7 +790,9 @@ def collection_status_for_result(result):
             entry['sources'] = 0
         # The same warning stored as an entry and re-derived from the
         # warning list is one gap, even if the provider label differs.
-        key = (entry['scope'], entry['symbol'], entry['reason'])
+        key = (entry['scope'], entry['symbol'],
+               re.sub(r' \((?:대체 채널 확보로 수집 완료: .*|정보성 고지로 재분류)\)$',
+                      '', entry['reason']))
         existing = by_key.get(key)
         if existing is None:
             by_key[key] = entry
@@ -447,9 +826,11 @@ def collection_status_for_result(result):
                     reason, symbols if scope == 'portfolio' else (),
                     scope=scope, assume_collection=True)
                 if derived is None:
-                    derived = {'scope': scope, 'symbol': None, 'provider': '수집 단계',
-                               'reason': reason, 'warning': None, 'sources': 0,
-                               'status': section['status']}
+                    # The stored section verdict rested on a warning
+                    # that current classification treats as
+                    # informational; re-judging the saved report
+                    # resolves it instead of re-creating the gap.
+                    continue
                 elif section['status'] == 'failed':
                     derived['status'] = 'failed'
                 add(derived)
@@ -478,6 +859,34 @@ def collection_status_for_result(result):
             continue
         add(classify_collection_warning(warning, symbols, scope='portfolio'))
     sources = result.get('sources') or []
+    # Saved-report re-judgement: a stored gap that current
+    # classification treats as informational, or that a substitute
+    # channel's delivered source offsets, resolves retroactively.
+    # The entry stays on record as a success naming the offset; a gap
+    # with no substitute evidence stays partial/failed.
+    for entry in entries:
+        if entry['status'] == 'success':
+            continue
+        text = entry.get('warning') or entry['reason']
+        # Same scope only: a portfolio gap is never re-judged as a
+        # macro gap (or vice versa), so macro evidence cannot offset
+        # a portfolio failure through the saved-report path.
+        scope = entry['scope'] if entry['scope'] in ('portfolio', 'macro') \
+            else 'portfolio'
+        offset = collection_offset_reason(
+            text, symbols if scope == 'portfolio' else (),
+            scope=scope, sources=sources)
+        if offset is not None:
+            entry['status'] = 'success'
+            if '대체 채널 확보로 수집 완료' not in entry['reason']:
+                entry['reason'] += ' (대체 채널 확보로 수집 완료: ' + offset + ')'
+            entry['offset_by'] = offset
+        elif informational_collection_warning(
+                text, symbols if scope == 'portfolio' else (),
+                scope=scope, sources=sources):
+            entry['status'] = 'success'
+            entry['reason'] += ' (정보성 고지로 재분류)'
+            entry['offset_by'] = '정보성 고지'
     if sources and not entries:
         entries.append({'scope': 'portfolio', 'symbol': None, 'provider': '수집 단계',
                         'status': 'success', 'reason': '자료 확보',
@@ -551,6 +960,125 @@ def macro_link_failure_reason(warnings):
                 '연결 근거 부족 또는 검토 탈락')
 
 
+# A macro-link stage that ran to completion — model generation and
+# evidence review both finished normally — and produced no verified
+# link is an explicit "attempted, no link found" outcome, not an
+# unfinished stage.  ``safe_analyze`` records it with this code; a
+# stage that never ran, hit the usage limit, lacked context budget,
+# or failed in the model/review call carries a different code (or
+# none) and stays a blocking gap.  ``complete`` means every pipeline
+# stage finished, not that a link exists for every holding — the
+# same design as unmet coverage topics staying a checklist.
+EMPTY_MACRO_LINK_CODE = 'EMPTY_SYNTHESIS'
+
+
+def macro_link_attempted_empty(company):
+    return (isinstance(company, dict)
+            and company.get('macro_status') != 'ok'
+            and company.get('macro_failure_code') == EMPTY_MACRO_LINK_CODE
+            and not company.get('macro_links'))
+
+
+def macro_link_complete(company):
+    """Link stage finished: verified links, or attempted-empty.
+
+    ``macro_status == 'ok'`` with no links is inconsistent (the deep
+    validator rejects it) and never counts as finished."""
+    return (isinstance(company, dict)
+            and ((company.get('macro_status') == 'ok'
+                  and bool(company.get('macro_links')))
+                 or macro_link_attempted_empty(company)))
+
+
+def _deep_companies(result):
+    deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else {}
+    return [c for c in deep.get('companies', []) if isinstance(c, dict)]
+
+
+def _infer_gap_scope(text, symbols):
+    """Scope of a stored gap reason when the caller does not know it.
+
+    A held-symbol prefix is portfolio; a macro symbol/series/feed
+    head is macro; everything else defaults to portfolio, the
+    stricter reading (macro evidence then cannot offset it)."""
+    head = text.split(':', 1)[0].strip()
+    for prefix in ('수집 실패: ', '수집 부분 완료: '):
+        if text.startswith(prefix):
+            return _infer_gap_scope(text[len(prefix):], symbols)
+    if head in symbols or head == 'USD/KRW':
+        return 'portfolio'
+    if head in _MACRO_SUBSTITUTE_SERIES or _feed_publisher(head) \
+            or re.fullmatch(r'\^[A-Z0-9.\-]+|[A-Z0-9.\-]+(?:=[FX]|Y\.NYB)', head) \
+            or head in _SERIES_EQUIVALENTS:
+        return 'macro'
+    return 'portfolio'
+
+
+def resolved_gap_reason(reason, result, scope=None):
+    """True when a stored gap reason no longer blocks ``complete``
+    under current classification (informational wording, a substitute
+    channel success evidenced by the report's sources, or an
+    attempted-empty macro link).  Unknown reasons stay blocking.
+
+    The reason is judged in exactly one scope — the caller's when
+    known, otherwise inferred from its head — never in both, so a
+    portfolio failure cannot be offset by macro evidence."""
+    if not isinstance(reason, str) or not reason.strip():
+        return False
+    text = reason.strip()
+    companies = _deep_companies(result)
+    symbols = [c.get('symbol') for c in companies if c.get('symbol')]
+    sources = result.get('sources') or []
+    # Attempted-empty macro link, recorded as a stage/company reason.
+    macro_open = [c for c in companies if c.get('macro_status') != 'ok']
+    if macro_open and all(macro_link_attempted_empty(c) for c in macro_open):
+        stripped = text
+        for symbol in symbols:
+            if stripped.startswith(symbol + ': '):
+                stripped = stripped[len(symbol) + 2:]
+        if stripped.startswith('거시 연결 실패:') or re.fullmatch(
+                r'기업·거시 연결 \d+/\d+개 종목만 검토 통과', stripped):
+            return True
+    candidates = [text]
+    for prefix in ('수집 실패: ', '수집 부분 완료: '):
+        if text.startswith(prefix):
+            candidates.append(text[len(prefix):])
+    for symbol in symbols:
+        if text.startswith(symbol + ': '):
+            candidates.append(text[len(symbol) + 2:])
+    # Offset suffix recorded on a re-judged collection entry.
+    candidates = [re.sub(r' \(대체 채널 확보로 수집 완료: .*\)$', '', c)
+                  for c in candidates]
+    candidates = [re.sub(r' \(정보성 고지로 재분류\)$', '', c) for c in candidates]
+    judged_scope = scope if scope in ('portfolio', 'macro') \
+        else _infer_gap_scope(text, symbols)
+    return any(
+        informational_collection_warning(
+            candidate, symbols if judged_scope == 'portfolio' else (),
+            scope=judged_scope, sources=sources)
+        for candidate in candidates)
+
+
+def checklist_items(result):
+    """Non-blocking checklist: unmet coverage topics and
+    attempted-empty macro links.  Kept apart from blocking
+    ``missing_items``; coverage rows also remain in ``missing_items``
+    for compatibility with existing consumers."""
+    items = []
+    for company in _deep_companies(result):
+        symbol = company.get('symbol', '')
+        if macro_link_attempted_empty(company):
+            items.append({'section': 'macro_link', 'symbol': symbol,
+                          'reason': '거시 연결 시도 완료·연결 근거 없음: '
+                                    + macro_link_failure_reason(company.get('macro_warnings'))})
+        for row in company.get('coverage', []):
+            if isinstance(row, dict) and row.get('status') != '검토 통과':
+                items.append({'section': 'coverage', 'symbol': symbol,
+                              'reason': '미충족 주제: ' + str(row.get('label', row.get('topic', ''))) +
+                                        ' (' + str(row.get('reason', row.get('status', ''))) + ')'})
+    return items
+
+
 def issuer_failure_reason(company):
     warnings = company.get('warnings') or ()
     if company.get('failure_code') == CODEX_USAGE_LIMIT or any(
@@ -578,23 +1106,52 @@ def missing_items(result):
     for stored in (diagnostics.get('missing_items'), result.get('missing_items'),
                    (deep or {}).get('missing_items')):
         if isinstance(stored, list):
+            # Stored gaps re-judged as informational / offset by a
+            # substitute channel / attempted-empty macro link resolve
+            # retroactively; coverage checklist rows stay.
             items.extend(dict(entry) for entry in stored
-                         if isinstance(entry, dict) and entry.get('reason'))
+                         if isinstance(entry, dict) and entry.get('reason')
+                         and (entry.get('section') == 'coverage'
+                              or not resolved_gap_reason(
+                                  str(entry['reason']), result,
+                                  scope=('macro' if entry.get('section') in
+                                         ('collection_macro', 'macro')
+                                         else entry.get('scope')
+                                         if entry.get('scope') in
+                                         ('portfolio', 'macro')
+                                         else None))))
     if diagnostics.get('pipeline_error'):
         items.append({'section': 'pipeline',
                       'reason': '분석 파이프라인 구조 검증 실패 (' + str(diagnostics['pipeline_error']) + '); 수집 출처는 보존됨'})
-    items.extend(collection_missing_items(collection_status_for_result(result)))
+    collection = collection_status_for_result(result)
+    items.extend(collection_missing_items(collection))
+    companies = _deep_companies(result)
     for key in ('macro', 'synthesis'):
         summary = _stage_summary(result.get(key))
-        if summary['status'] != 'completed':
-            items.append({'section': key, 'reason': summary.get('reason', key + ' stage failed')})
+        if summary['status'] == 'completed':
+            continue
+        # A stage marked partial only because collection warnings
+        # were gaps under the old classification, or a synthesis
+        # aggregate with no findings because every link stage
+        # finished attempted-empty, is not a missing item.
+        if key == 'macro' and (result.get('macro') or {}).get('status') == 'ok' \
+                and collection['status'] == 'completed':
+            continue
+        if key == 'synthesis' and companies and all(
+                macro_link_complete(c) for c in companies):
+            continue
+        if resolved_gap_reason(str(summary.get('reason', '')), result,
+                               scope='macro' if key == 'macro' else None):
+            continue
+        items.append({'section': key, 'reason': summary.get('reason', key + ' stage failed')})
     if deep is not None:
         for company in deep.get('companies', []):
             symbol = company.get('symbol', '')
             if company.get('status') != 'ok':
                 items.append({'section': 'company', 'symbol': symbol,
                               'reason': '기업 분석 실패: ' + issuer_failure_reason(company)})
-            if company.get('macro_status') != 'ok':
+            if company.get('macro_status') != 'ok' \
+                    and not macro_link_attempted_empty(company):
                 items.append({'section': 'macro_link', 'symbol': symbol,
                               'reason': '거시 연결 실패: ' + macro_link_failure_reason(company.get('macro_warnings'))})
             for row in company.get('coverage', []):
@@ -636,6 +1193,95 @@ def missing_items(result):
     return deduped
 
 
+def _stored_gap_evidence(result, collection=None):
+    """True when the stored report actually records why it was
+    partial.  Promotion on re-judgement requires this: a report
+    whose warnings/reasons were trimmed (or never recorded) has an
+    unknown partial cause and must not silently become complete."""
+    if any(isinstance(r, str) and r.strip()
+           for r in result.get('partial_reasons', []) or []):
+        return True
+    deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else {}
+    diagnostics = result.get('diagnostics') if isinstance(result.get('diagnostics'), dict) else {}
+    for stored in (result.get('missing_items'), deep.get('missing_items'),
+                   diagnostics.get('missing_items')):
+        if isinstance(stored, list) and any(
+                (isinstance(e, dict) and e.get('section') != 'coverage'
+                 and e.get('reason'))
+                or (isinstance(e, str) and e.strip()) for e in stored):
+            return True
+    for sections in (result.get('section_status'), deep.get('section_status'),
+                     diagnostics.get('section_status')):
+        if isinstance(sections, dict) and any(
+                isinstance(v, dict) and v.get('status') in ('partial', 'failed')
+                for v in sections.values()):
+            return True
+    if isinstance(collection, dict) and any(
+            entry.get('offset_by') for entry in collection.get('entries', [])):
+        return True
+    return False
+
+
+def _symbol_status_gate(value, companies, ok_statuses):
+    """Technical/price-history gate: present, covering every
+    company, and ok for each.  Absence is not completion."""
+    if isinstance(value, dict):
+        rows = value
+    elif isinstance(value, list):
+        rows = {row.get('symbol'): row for row in value
+                if isinstance(row, dict) and row.get('symbol')}
+    else:
+        return False
+    if not rows:
+        return False
+    symbols = [c.get('symbol') for c in companies if c.get('symbol')]
+    if symbols and not set(symbols) <= set(rows):
+        return False
+    return all(isinstance(row, dict) and row.get('status') in ok_statuses
+               for row in rows.values())
+
+
+def rejudged_complete(result, collection, blocking, unresolved_reasons):
+    """The one retroactive-promotion gate, shared by diagnostics
+    and the server boundary.
+
+    Every stage is re-verified from stored fields — companies,
+    macro links (ok requires links), portfolio/macro findings,
+    synthesis, collection, technical analysis, and price history
+    when recorded — and the stored report must still show the gap
+    that re-judgement resolved.  Any unverifiable gate, a missing
+    technical stage, or lost warnings keep the report partial."""
+    companies = _deep_companies(result)
+    if not companies or not all(
+            c.get('status') == 'ok' and macro_link_complete(c)
+            for c in companies):
+        return False
+    for key in ('portfolio', 'macro'):
+        stage = result.get(key) or {}
+        if stage.get('status') != 'ok' \
+                or not (stage.get('report') or {}).get('findings'):
+            return False
+    synthesis = result.get('synthesis') or {}
+    if not (synthesis.get('report') or {}).get('findings') \
+            and synthesis.get('status') != 'ok':
+        # Empty synthesis is consistent only as attempted-empty
+        # links, already verified per company above; a failed
+        # synthesis stage with linked companies is not.
+        if any(c.get('macro_status') == 'ok' for c in companies):
+            return False
+    if collection.get('status') != 'completed' or blocking \
+            or unresolved_reasons or result.get('preliminary') \
+            or (result.get('diagnostics') or {}).get('pipeline_error'):
+        return False
+    if not _symbol_status_gate(result.get('technical_analysis'),
+                               companies, ('ok', 'completed')):
+        return False
+    if 'price_history_status' in result and not _symbol_status_gate(
+            result.get('price_history_status'), companies, ('ok',)):
+        return False
+    return _stored_gap_evidence(result, collection)
+
+
 def summarize_report(result):
     """Per-section diagnostics for one saved report dict.
 
@@ -645,7 +1291,10 @@ def summarize_report(result):
     ``reason`` whenever it is not completed. This never relabels a partial
     report as complete: a stored ``complete=True`` is cleared by partial
     reasons, a preliminary save, partial/failed collection, or any
-    non-coverage missing item.
+    non-coverage missing item.  Conversely, a saved report whose only
+    gaps re-judge as informational, substitute-channel offsets, or
+    attempted-empty macro links — with every stage gate re-verified
+    from the stored fields — is complete on re-judgement.
     """
     deep = result.get('research_v2') if isinstance(result.get('research_v2'), dict) else None
     collection = collection_status_for_result(result)
@@ -664,7 +1313,10 @@ def summarize_report(result):
                              or collection['status'] == 'completed' else 'partial')
             companies.append({'symbol': company.get('symbol', ''),
                               'status': 'completed' if company.get('status') == 'ok' else 'failed',
-                              'macro_status': 'completed' if company.get('macro_status') == 'ok' else 'failed',
+                              'macro_status': 'completed' if macro_link_complete(company) else 'failed',
+                              'macro_link_outcome': ('linked' if company.get('macro_status') == 'ok'
+                                                     else 'no_link' if macro_link_attempted_empty(company)
+                                                     else 'failed'),
                               'collection_status': symbol_status,
                               'collection_entries': symbol_entries,
                               'insights': len(company.get('insights', [])),
@@ -708,18 +1360,70 @@ def summarize_report(result):
         for key, value in result['section_status'].items():
             if key != 'collection':
                 sections[key] = value
+    # Re-judged sections: collection sub-sections follow the derived
+    # collection verdict, and synthesis/macro sections marked partial
+    # only by now-resolved gaps return to completed.
+    deep_companies = _deep_companies(result)
+    if collection['status'] == 'completed':
+        for key in ('collection_portfolio', 'collection_macro'):
+            if isinstance(sections.get(key), dict) \
+                    and sections[key].get('status') in ('partial', 'failed'):
+                warnings = sections[key].get('warnings') or []
+                key_scope = key.removeprefix('collection_')
+                if (warnings or sections[key].get('reason')) \
+                        and all(resolved_gap_reason(str(w), result,
+                                                    scope=key_scope)
+                                for w in warnings) \
+                        and (not sections[key].get('reason')
+                             or resolved_gap_reason(
+                                 str(sections[key]['reason']), result,
+                                 scope=key_scope)):
+                    sections[key] = {**sections[key], 'status': 'completed'}
+                    sections[key].pop('reason', None)
+        macro_reason = str((sections.get('macro') or {}).get('reason') or '')
+        if isinstance(sections.get('macro'), dict) \
+                and sections['macro'].get('status') == 'partial' \
+                and (result.get('macro') or {}).get('status') == 'ok' \
+                and macro_reason.startswith('거시 수집이 부분 완료: ') \
+                and resolved_gap_reason(
+                    macro_reason.removeprefix('거시 수집이 부분 완료: '),
+                    result, scope='macro'):
+            sections['macro'] = {'status': 'completed'}
+        companies_reason = str((sections.get('companies') or {}).get('reason') or '')
+        if isinstance(sections.get('companies'), dict) \
+                and sections['companies'].get('status') == 'partial' \
+                and company_status == 'completed' \
+                and companies_reason.startswith('기업 자료 수집이 부분 완료: ') \
+                and resolved_gap_reason(
+                    companies_reason.removeprefix('기업 자료 수집이 부분 완료: '),
+                    result, scope='portfolio'):
+            sections['companies'] = {**sections['companies'], 'status': 'completed'}
+            sections['companies'].pop('reason', None)
+    if deep_companies and all(macro_link_complete(c) for c in deep_companies) \
+            and isinstance(sections.get('synthesis'), dict) \
+            and sections['synthesis'].get('status') in ('partial', 'failed'):
+        sections['synthesis'] = {'status': 'completed'}
     quality = (deep or {}).get('quality') if deep is not None else None
     missing = missing_items(result)
     # Coverage-topic gaps stay a checklist (see research_runtime); every
     # other missing item, and any partial/failed collection, clears
     # complete even in an older report that stored complete=True.
     blocking = [item for item in missing if item.get('section') != 'coverage']
+    unresolved_reasons = [reason for reason in result.get('partial_reasons', [])
+                          if not resolved_gap_reason(str(reason), result)]
+    # Re-judgement promotion: the shared gate re-verifies every
+    # stage (technical analysis included) and requires the stored
+    # gap record that re-judgement resolved.
+    rejudged = rejudged_complete(result, collection, blocking,
+                                 unresolved_reasons)
     return {'at': now(),
-            'complete': bool(result.get('complete')) and not result.get('partial_reasons')
-                        and not result.get('preliminary')
-                        and collection['status'] == 'completed' and not blocking,
+            'complete': (bool(result.get('complete')) and not unresolved_reasons
+                         and not result.get('preliminary')
+                         and collection['status'] == 'completed' and not blocking)
+                        or rejudged,
             'collection_status': collection,
-            'partial_reasons': list(result.get('partial_reasons', [])),
+            'partial_reasons': unresolved_reasons,
+            'checklist_items': checklist_items(result),
             'preliminary': bool(result.get('preliminary')),
             'usage': result.get('usage'),
             'run_id': result.get('run_id'),

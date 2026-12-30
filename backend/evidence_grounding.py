@@ -39,6 +39,9 @@ FRED_LABELS = {
     'PCEPI': '미국 PCE 물가지수', 'PCEPILFE': '미국 근원 PCE 물가지수(식품·에너지 제외)',
     'UNRATE': '미국 실업률', 'GDPC1': '미국 실질 GDP',
     'T10YIE': '미국 10년 기대인플레이션율', 'BAMLH0A0HYM2': '미국 하이일드 옵션조정 스프레드',
+    'SP500': 'S&P 500 지수(일별 종가)', 'VIXCLS': 'VIX 변동성지수(일별 종가)',
+    'DCOILWTICO': 'WTI 원유 현물가격', 'DEXKOUS': '원/달러 환율(FRED 일별)',
+    'DTWEXBGS': '미국 달러 광의지수(명목)', 'NIKKEI225': '닛케이225 지수(일별 종가)',
 }
 
 

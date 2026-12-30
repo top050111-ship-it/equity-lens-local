@@ -166,11 +166,16 @@ class ReportFixTests(unittest.TestCase):
             collect_official(snap,{})
         sec.assert_not_called();self.assertIn('globalxetfs.com/funds/ura',excerpts.call_args.kwargs['url'])
 
-    def test_explicit_empty_documents_respected(self):
+    def test_explicit_empty_documents_is_opt_out(self):
+        # documents: [] is the restored opt-out of the automatic
+        # SEC product-document channel, disclosed informationally;
+        # removing the key re-enables it (test_channel_fallback).
         snap,_,_=bundles();snap['positions'][0]['symbol']='URA'
-        with patch('official_sources.PublicCache') as cache:
-            collect_official(snap,{'instruments':{'URA':{'documents':[]}}})
+        with patch.dict(os.environ,{'SEC_USER_AGENT':''}),patch('official_sources.PublicCache') as cache:
+            cache.return_value.drain_fallback_warnings.return_value=[]
+            result=collect_official(snap,{'instruments':{'URA':{'documents':[]}}})
         cache.return_value.get.assert_not_called()
+        self.assertIn('opt-out',str(result['warnings']))
 
     def test_error_diagnostics_distinguish_context_and_truncation(self):
         self.assertEqual(error_code(ContextBudgetError()),'MODEL_CONTEXT_BUDGET')
