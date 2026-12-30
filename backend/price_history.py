@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from common import NetworkError
-from market_sessions import (NEW_YORK, SEOUL, current_session, last_completed_session,
+from market_sessions import (LONDON_FX, NEW_YORK, SEOUL, current_session, last_completed_session,
                              session_close_epoch, truncate_incomplete)
 from price_history_sources import (NASDAQ, NAVER_KR, NAVER_US, PROVIDER_TIMEZONES,
                                    alternate_sources, fetch_alternate, read_import)
@@ -61,6 +61,10 @@ CACHE_DIR_NAME = "price_history_cache"
 # v5 keeps the provider's raw currency in the cache. Older entries could
 # carry a listing-based guess indistinguishable from a confirmed currency.
 CACHE_VERSION = 5
+# Existing equity caches remain valid. FX v5 candles may have been
+# assigned to the previous calendar day in New York and cannot be reused.
+FX_CACHE_VERSION = 6
+FX_SYMBOL = "KRW=X"
 YAHOO_SOURCE = "Yahoo Finance chart"
 # A session this far in the future is a clock/data error, not a quote.
 _FUTURE_TOLERANCE_SECONDS = 300
@@ -141,6 +145,14 @@ def parse_yahoo_chart(payload, expected_zone=None) -> dict:
 
     meta = result["meta"] if isinstance(result.get("meta"), dict) else {}
     zone_name = meta.get("exchangeTimezoneName")
+    # FX dates are only meaningful under the provider's documented
+    # London-day convention. If the response stops confirming that
+    # convention (or names a different product), do not guess a date.
+    # Equity listings still use the known listing zone below.
+    if expected_zone == LONDON_FX and (
+            zone_name != LONDON_FX or meta.get("symbol") != FX_SYMBOL
+            or meta.get("instrumentType") != "CURRENCY" or meta.get("currency") != "KRW"):
+        raise ValueError("USD/KRW 공급처의 런던 관측일·상품·통화를 확인할 수 없습니다.")
     if isinstance(expected_zone, str) and expected_zone:
         # The caller bound this listing to its exchange zone; the
         # reported zone is not consulted for dates or provenance.
@@ -212,13 +224,20 @@ def _cache_path(cache_dir: Path, yahoo_symbol: str, chart_range: str) -> Path:
     return Path(cache_dir) / (key + ".json")
 
 
+def _cache_version(yahoo_symbol: str) -> int:
+    return FX_CACHE_VERSION if yahoo_symbol == FX_SYMBOL else CACHE_VERSION
+
+
 def _inferred_timezone(yahoo_symbol: str, market=None) -> str:
     """Exchange timezone when the provider did not report one.
 
-    Supported listings are Korean (.KS/.KQ) and US; anything else is
-    judged on the US close, the later of the two, so a bar is adopted
-    late rather than while it may still be partial.
+    Supported listings are Korean (.KS/.KQ), US and Yahoo's USD/KRW
+    currency series. The latter uses London calendar-day timestamps and
+    a separate full-day completion policy, not an equity-market close.
+    Other instruments are judged on the US close.
     """
+    if yahoo_symbol == FX_SYMBOL:
+        return LONDON_FX
     if market in ("KOSPI", "KOSDAQ") or yahoo_symbol.endswith((".KS", ".KQ")):
         return SEOUL
     return NEW_YORK
@@ -293,7 +312,7 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
     """
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(record, dict) or record.get("version") != CACHE_VERSION:
+        if not isinstance(record, dict) or record.get("version") != _cache_version(yahoo_symbol):
             return None
         if record.get("yahoo_symbol") != yahoo_symbol or record.get("chart_range") != chart_range:
             return None
@@ -325,6 +344,11 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
         if provider not in (YAHOO_SOURCE, NAVER_KR, NAVER_US, NASDAQ):
             return None
         zone_name = expected_exchange_timezone(provider, yahoo_symbol, market)
+        # Unlike equity cache bounds, correcting the stored timezone
+        # cannot recover FX dates that were already mislabelled at parse.
+        if yahoo_symbol == FX_SYMBOL and (provider != YAHOO_SOURCE
+                or record.get("exchange_timezone") != LONDON_FX):
+            return None
         bound = last_completed_session(zone_name, now_epoch).isoformat()
         if complete_through > bound or dates[-1] > bound:
             return None  # claims a session that has not completed: never serve it
@@ -359,7 +383,7 @@ def _write_cache(path: Path, symbol: str, yahoo_symbol: str, chart_range: str,
                  parsed: dict, now_epoch: float, provider: str) -> None:
     """Atomically write one cache record (best effort; cache failure is ignored)."""
     try:
-        record = {"version": CACHE_VERSION, "symbol": symbol,
+        record = {"version": _cache_version(yahoo_symbol), "symbol": symbol,
                   "yahoo_symbol": yahoo_symbol, "chart_range": chart_range,
                   "fetched_at": now_epoch, "provider": provider, "dates": parsed["dates"],
                   "closes": parsed["closes"], "volumes": parsed["volumes"],
@@ -462,7 +486,7 @@ def _expected_currency(symbol, yahoo_symbol, market):
         return "KRW"
     if market in ("NASDAQ", "NYSE", "AMEX"):
         return "USD"
-    if yahoo_symbol == "KRW=X":
+    if yahoo_symbol == FX_SYMBOL:
         return "KRW"
     if yahoo_symbol.startswith("^") or "=" in yahoo_symbol:
         return None  # indices/FX: currency varies, do not guess
@@ -477,6 +501,10 @@ def _check_identity(parsed, symbol, yahoo_symbol, market):
     guards identity then.
     """
     meta_symbol = parsed.get("meta_symbol")
+    if yahoo_symbol == FX_SYMBOL and (
+            parsed.get("exchange_timezone") != LONDON_FX or meta_symbol != FX_SYMBOL
+            or parsed.get("instrument_type") != "CURRENCY" or parsed.get("currency") != "KRW"):
+        raise ValueError("USD/KRW 공급처의 런던 관측일·상품·통화를 확인할 수 없습니다.")
     if meta_symbol is not None:
         normalise = lambda value: str(value).upper().replace(".", "-")
         if normalise(meta_symbol) != normalise(yahoo_symbol):
@@ -615,7 +643,7 @@ def get_price_history(symbol: str, *, yahoo_symbol: str | None = None,
             fetch or _default_fetch, yahoo_sym, chart_range, timeout, attempts, sleep or time.sleep)
         if error is None:
             try:
-                expected_zone = _inferred_timezone(yahoo_sym, market)
+                expected_zone = expected_exchange_timezone(YAHOO_SOURCE, yahoo_sym, market)
                 parsed = parse_yahoo_chart(payload, expected_zone=expected_zone)
                 _check_identity(parsed, symbol, yahoo_sym, market)
                 zone_name = trusted_exchange_timezone(

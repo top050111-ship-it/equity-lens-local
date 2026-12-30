@@ -111,10 +111,12 @@ function PriceHistoryStatusPanel({report}:{report:ResearchReport}) {
               <StatusBadge status={p.status === "ok" ? "completed" : "failed"} label={p.status === "missing" ? "가격 이력 부족" : undefined} />
               {p.status === "ok" && (
                 <span className="text-xs text-slate-500">
-                  {p.source ? p.source + " · " : ""}데이터 {p.data_points}개{p.as_of ? ` · 기준 ${formatPriceHistoryDate(p.as_of)}` : ""}{p.cached ? " · 캐시" : ""}
+                  {p.source ? p.source + " · " : ""}데이터 {p.data_points}개{p.as_of ? ` · 기준 ${formatPriceHistoryDate(p.as_of)}` : ""}{p.cached ? " · 캐시" : ""}{p.cache_age_seconds !== undefined ? ` · 캐시 경과 ${Math.round(p.cache_age_seconds / 60)}분` : ""}
                 </span>
               )}
+              {p.cache_fetched_at && <span className="text-xs text-slate-500">캐시 수집 {formattedAt(p.cache_fetched_at)}</span>}
               {p.reason && <span className="text-xs text-slate-500">{p.reason}</span>}
+              {p.warnings?.map((warning,index)=><span key={index} className="text-xs text-slate-500">{warning}</span>)}
             </span>
           </li>
         ))}

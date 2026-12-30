@@ -103,10 +103,10 @@ from datetime import datetime, timezone
 from broker import yahoo_symbol as _yahoo_symbol_for
 from financials import (compute_metrics, deduplicate_records,
                         financial_evidence, financial_summaries)
-from market_sessions import (NEW_YORK, SEOUL, last_completed_session,
+from market_sessions import (LONDON_FX, NEW_YORK, SEOUL, last_completed_session,
                              session_close_epoch, truncate_incomplete)
 from official_sources import DART, FUNDS, SEC, recent_records, safe_error
-from price_history import (CACHE_TTL_SECONDS, DEFAULT_CHART_RANGE,
+from price_history import (CACHE_TTL_SECONDS, DEFAULT_CHART_RANGE, FX_SYMBOL,
                            LAGGING_CACHE_TTL_SECONDS, STALE_SERIES_DAYS,
                            TOTAL_RETURN_CHART_RANGE,
                            _check_identity, _history, _missing, _recent,
@@ -416,8 +416,12 @@ class RealMarket(MarketData):
 
     # -- daily prices ---------------------------------------------------
     def _price_key(self, provider, symbol, yahoo_symbol, chart_range):
+        # FX v2 persisted already-parsed New York date labels; a
+        # timezone change on read cannot recover the original day.
+        # Give only this series a new namespace; keep equity cache keys.
+        namespace = "price-v3-fx" if yahoo_symbol == FX_SYMBOL else "price-v2"
         identity = json.dumps(
-            ["price-v2", provider, symbol, yahoo_symbol, chart_range],
+            [namespace, provider, symbol, yahoo_symbol, chart_range],
             sort_keys=True)
         return hashlib.sha256(identity.encode()).hexdigest()
 
@@ -506,6 +510,9 @@ class RealMarket(MarketData):
         try:
             parsed = json.loads(payload)
             if not isinstance(parsed, dict):
+                return None
+            if yahoo_symbol == FX_SYMBOL and (provider != YAHOO_SOURCE
+                    or parsed.get("exchange_timezone") != LONDON_FX):
                 return None
             zone = self._trusted_zone(
                 parsed.get("exchange_timezone"), provider,

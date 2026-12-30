@@ -207,8 +207,11 @@ class QualityTests(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1] / 'server.py').read_text()
         tree = ast.parse(source)
         nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef)
-                 and n.name in ('report', 'timestamp')]
-        namespace = {'datetime': datetime, 'urlsplit': urlsplit, 'Report': Report}
+                 and n.name in ('report', 'timestamp', '_missing_item_strings',
+                                '_missing_item_details', '_price_history_status',
+                                '_technical_analysis_list')]
+        namespace = {'datetime': datetime, 'urlsplit': urlsplit, 'Report': Report,
+                     'json': json}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), 'server.py', 'exec'), namespace)
         model = Stub()
         snapshot = {'as_of': now(), 'positions': [dict(symbol='ACME', name='ACME', market='NASDAQ',

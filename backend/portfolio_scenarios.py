@@ -6,20 +6,21 @@ from __future__ import annotations
 import math
 from calendar import monthrange
 from dataclasses import dataclass
-from datetime import date, timezone
+from datetime import date, timedelta, timezone
 from decimal import Decimal
 from random import Random
 from statistics import stdev
 
 from common import decimal, stamp
-from price_history import YAHOO_SOURCE
+from price_history import FX_SYMBOL, YAHOO_SOURCE
+from market_sessions import LONDON_FX, last_completed_session
 
 HORIZONS = (12, 60, 120)
 TRAILING_MONTHS = (1, 3, 6, 12, 36, 60, 120)
 RETURN_TOLERANCE = 1e-12  # Ignore roundoff on equal highs, recoveries and flat returns.
 BASE_CURRENCY = 'KRW'
-FX_SYMBOL = 'KRW=X'  # KRW per USD
 MONTH_END_LAG_DAYS = 7
+YAHOO_FX_DATE_POLICY = 'london_full_day_v1'
 LISTED_MARKETS = {'KOSPI', 'KOSDAQ', 'NYSE', 'NASDAQ', 'AMEX'}
 ASSUMPTIONS = (
     '과거 롤링은 오늘의 보유 종목과 평가금액 비중을 과거 각 시작점에 적용한 가상 결과입니다. '
@@ -28,6 +29,7 @@ ASSUMPTIONS = (
     '두 방법은 같은 과거 자료를 사용하며 경로 수를 늘려도 관측 이력은 늘어나지 않습니다.',
     '각 구간·경로의 시작에만 현재 비중을 적용합니다. 이후 리밸런싱 없이 종목별 성과에 따라 비중이 변합니다. '
     '배당은 조정종가에 반영합니다. USD 종목은 조정종가에 같은 월말 기준 USD/KRW를 곱해 원화로 환산합니다. '
+    'Yahoo USD/KRW는 런던 관측일이 모두 지난 뒤 2분의 유예를 적용해 완료 일봉만 사용하며, 월말 마지막 평일이 아직 완료되지 않으면 해당 월의 계산을 보류합니다. '
     '세금·거래비용·추가 입출금은 미반영입니다.',
     '손실은 기간 말 평가액이 시작 평가액보다 낮은 경우입니다. '
     '저장·수기 포트폴리오의 평가에는 이전에 관측되거나 입력한 가격이 쓰일 수 있습니다.',
@@ -83,7 +85,7 @@ def _month_label(month):
     return f'{year:04d}-{index + 1:02d}'
 
 
-def _month_end_levels(history, key, cutoff):
+def _month_end_levels(history, key, cutoff, *, completed_through=None):
     """Use the last dated session in each completed month, without filling gaps."""
     dates, values = history.get('dates'), history.get(key)
     if not isinstance(dates, list) or not isinstance(values, list) or len(dates) != len(values):
@@ -94,7 +96,7 @@ def _month_end_levels(history, key, cutoff):
             day = date.fromisoformat(text)
         except (TypeError, ValueError):
             continue
-        if day >= cutoff:
+        if day >= cutoff or (completed_through is not None and day > completed_through):
             continue
         month = _month(day)
         if month not in last or day >= last[month][0]:
@@ -105,7 +107,7 @@ def _month_end_levels(history, key, cutoff):
             and math.isfinite(value) and value > 0}
 
 
-def _price_levels(history, cutoff, *, symbol, currency, fx=False, trusted_source=YAHOO_SOURCE):
+def _price_levels(history, cutoff, *, symbol, currency, fx=False, trusted_source=YAHOO_SOURCE, report_at=None):
     if history.get('status') != 'ok':
         return {}, history.get('reason') or '가격 이력 공급 응답을 확보할 수 없습니다.'
     if history.get('source') != trusted_source:
@@ -121,10 +123,34 @@ def _price_levels(history, cutoff, *, symbol, currency, fx=False, trusted_source
         return {}, 'Yahoo 응답의 거래 통화 또는 상품 유형이 일치하지 않거나 확인되지 않습니다.'
     if not history.get('exchange_timezone'):
         return {}, '거래 시계열의 날짜 기준 시간대를 확인할 수 없습니다.'
+    # The FX collector uses London calendar dates, and only complete
+    # days are eligible at the report's OWN timestamp. A collection may
+    # finish after that timestamp, even across the midnight grace.
+    fx_bound = None
+    unfinished_fx_month = False
+    levels_cutoff = cutoff
+    if fx and trusted_source == YAHOO_SOURCE:
+        if history.get('exchange_timezone') != LONDON_FX or report_at is None:
+            return {}, 'USD/KRW 런던 기준 관측일 또는 보고서 기준 시각을 확인할 수 없습니다.'
+        fx_bound = last_completed_session(LONDON_FX, report_at)
+        # The previous UTC month may have ended while its final London
+        # weekday candle is still inside its publication grace. Do NOT
+        # substitute an earlier observation within the seven-day lag
+        # for that month: its endpoint has not had time to complete.
+        # After that weekday can be complete, the normal holiday/data
+        # lag policy applies. A weekend month-end needs only Friday.
+        last_weekday = cutoff - timedelta(days=1)
+        while last_weekday.weekday() >= 5:
+            last_weekday -= timedelta(days=1)
+        if fx_bound < last_weekday:
+            unfinished_fx_month = True
+            levels_cutoff = last_weekday.replace(day=1)
     key = 'closes' if fx else 'adjusted_closes'
     if not history.get(key):
         return {}, 'USD/KRW 종가가 없습니다.' if fx else 'Yahoo 배당·분할 조정종가가 없습니다.'
-    levels = _month_end_levels(history, key, cutoff)
+    levels = _month_end_levels(history, key, levels_cutoff, completed_through=fx_bound)
+    if unfinished_fx_month:
+        return levels, '마지막 완료월의 마지막 평일 USD/KRW 일봉이 아직 런던 기준으로 완료되지 않았습니다.'
     return levels, None if levels else '기준일 이전 완료월의 유효한 월말 관측이 없습니다.'
 
 
@@ -298,7 +324,8 @@ def scenario_report(snapshot, report_as_of, *, status='unavailable', reason=None
         'settings': {'block_months': settings.block_months, 'paths': settings.paths,
                      'seed': settings.seed, 'min_rolling_windows': settings.min_rolling_windows,
                      'min_bootstrap_months': list(settings.min_bootstrap_months),
-                     'month_end_lag_days': MONTH_END_LAG_DAYS},
+                     'month_end_lag_days': MONTH_END_LAG_DAYS,
+                     'yahoo_fx_date_policy': YAHOO_FX_DATE_POLICY},
         'horizons': [_horizon(n, _unavailable('unavailable'), _unavailable('unavailable')) for n in HORIZONS],
     }
 
@@ -354,7 +381,7 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
     if any(row.get('currency') == 'USD' for row in positions):
         fx_history = fx_history or {}
         fx_levels, fx_reason = _price_levels(fx_history, cutoff, symbol=FX_SYMBOL, currency=BASE_CURRENCY,
-                                             fx=True, trusted_source=trusted_source)
+                                             fx=True, trusted_source=trusted_source, report_at=report_at)
         missing = _missing_months(required, fx_levels)
         result['fx_source'] = _source_summary('USD/KRW', fx_history, fx_levels, fx_reason or (
             f'환율 월말 관측 누락 ({missing})' if missing else None))

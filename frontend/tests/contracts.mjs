@@ -9,7 +9,7 @@ const temp=path.join(root,'src/lib',`data.contracts.${process.pid}.mjs`);
 try {
  const source=fs.readFileSync(path.join(root,'src/lib/data.ts'),'utf8');
  fs.writeFileSync(temp,ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
- const {portfolioReviewSchema,agentRoles,reportSchema,snapshotSchema,mainReportComplete,reportHeadline,usageLines,sectionDiagnostics,packetSchema,labels,formattedAt,won,researchMissingItems,sectionStatusLabel,TECHNICAL_ANALYSIS_DISCLAIMER,collectionDiagnosticLines,crossReviewDiagnosticLines,sourceNatureLabel,collectionStatusSchema,crossReviewDiagnosticSchema}=await import(pathToFileURL(temp));
+ const {portfolioReviewSchema,agentRoles,reportSchema,snapshotSchema,mainReportComplete,reportHeadline,usageLines,sectionDiagnostics,packetSchema,prepareImportPacket,labels,formattedAt,won,researchMissingItems,sectionStatusLabel,TECHNICAL_ANALYSIS_DISCLAIMER,collectionDiagnosticLines,crossReviewDiagnosticLines,sourceNatureLabel,collectionStatusSchema,crossReviewDiagnosticSchema}=await import(pathToFileURL(temp));
  const at='2026-11-16T00:00:00Z';
  const sourceRow={id:'Efixture',provider:'fixture',title:'fixture',content:'fixture only',url:'https://example.com',kind:'financial',period_end:'2026-09-30',primary:true};
  const stage={status:'failed',report:{summary:'fixture',findings:[],conflicts:[],watchlist:[],limitations:[]}};
@@ -148,6 +148,44 @@ try {
    technical_analysis: {RKLB: {status: "ok", data_points: 220}}});
  assert.equal(mainReportComplete(fullyComplete), true);
  assert.equal(reportHeadline(fullyComplete), "보고서 완료");
+ // The import boundary preserves the structured missing-item category
+ // despite the display schema's string transformation. Price-history
+ // arrays (JSON POST shape) retain cache metadata and nullable symbols.
+ const coverage = {section:"coverage",symbol:"RKLB",reason:"미충족 주제: risk"};
+ const imported = prepareImportPacket({report:{...fullyComplete,
+   missing_items:[coverage],diagnostics:{missing_items:[coverage]},
+   price_history_status:{RKLB:{status:"ok",symbol:"RKLB",yahoo_symbol:null,
+     data_points:220,cached:true,cache_age_seconds:3600,
+     cache_fetched_at:at,warnings:["TTL 안 시세 캐시 사용"]}}}}).report;
+ assert.deepEqual(imported.missing_items,["RKLB: 미충족 주제: risk"]);
+ assert.deepEqual(imported.missing_items_detail,[{...coverage,field:"report",index:0},
+   {...coverage,field:"diagnostics",index:0}]);
+ assert.deepEqual(imported.price_history_status[0].warnings,["TTL 안 시세 캐시 사용"]);
+ assert.equal(imported.price_history_status[0].cache_age_seconds,3600);
+ assert.equal(imported.price_history_status[0].yahoo_symbol,null);
+ assert.equal(mainReportComplete(imported),true);
+ assert.deepEqual(prepareImportPacket({report:imported}).report,imported);
+ assert.throws(()=>prepareImportPacket({report:{...fullyComplete,
+   missing_items:[...Array.from({length:200},()=>coverage),"genuine missing"]}}), /최대 200개/);
+ assert.throws(()=>prepareImportPacket({report:{...fullyComplete,
+   price_history_status:{RKLB:{symbol:"RKLB",status:null}}}}), /가격 이력 진단/);
+ assert.throws(()=>prepareImportPacket({report:{...fullyComplete,
+   price_history_status:{RKLB:{symbol:"SPCX",status:"ok"}}}}), /가격 이력 진단/);
+ assert.throws(()=>prepareImportPacket({report:{...fullyComplete,
+   missing_items:[{section:"macro",reason:123}]}}), /누락 진단 항목/);
+ assert.throws(()=>prepareImportPacket({report:{...fullyComplete,
+   price_history_status:{RKLB:{symbol:"RKLB",status:"missing",currency:123}}}}), /가격 이력 진단/);
+ assert.throws(()=>prepareImportPacket({report:{...fullyComplete,
+   warnings:[...Array.from({length:300},()=>"정보"),"수집 실패"]}}), /최대 300개/);
+ assert.throws(()=>prepareImportPacket({report:{...fullyComplete,
+   diagnostics:{collection_status:{status:"unknown",entries:[]}}}}), /진단 형식/);
+ const collision = prepareImportPacket({report:{...fullyComplete,
+   missing_items:[coverage,"RKLB: 미충족 주제: risk"]}}).report;
+ assert.equal(collision.missing_items_detail.length,1);
+ assert.equal(collision.missing_items_detail[0].index,0);
+ assert.equal(collision.missing_items.length,2);
+ assert.equal(mainReportComplete(prepareImportPacket({report:{...fullyComplete,
+   diagnostics:{section_status:{macro:{status:"partial"}}}}}).report),false);
  // Section diagnostics render in display order with Korean labels and
  // keep each section's own status/reason/missing items.
  const mixed = reportSchema.parse({...report,

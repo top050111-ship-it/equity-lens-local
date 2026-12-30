@@ -111,6 +111,16 @@ class RepairPortfolioScopeTests(unittest.TestCase):
                 repaired = repair_result(self.previous, self.model, snapshot=current)
                 self.assertNotIn('portfolio_scenarios', repaired)
 
+    def test_legacy_fx_scenario_is_excluded_even_if_weights_match(self):
+        old = scenarios(self.valued)
+        del old['settings']['yahoo_fx_date_policy']
+        self.previous['portfolio_scenarios'] = old
+        original = deepcopy(self.previous)
+        repaired = repair_result(self.previous, self.model, snapshot=self.valued)
+        self.assertEqual(self.previous, original)
+        self.assertNotIn('portfolio_scenarios', repaired)
+        self.assertTrue(any('USD/KRW 런던 기준' in warning for warning in repaired['warnings']))
+
     def test_noop_does_not_write_new_context_or_request_reviews(self):
         repaired = repair_result(self.previous, self.model, snapshot=self.valued)
         self.model.reset_mock()

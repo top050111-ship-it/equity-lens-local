@@ -84,6 +84,32 @@ class CrossReviewHostedTests(unittest.TestCase):
                 AUDIT_LOG.c.event == "admin_role_synced")).scalars().all()
         self.assertEqual(details, ["demoted", "promoted"])
 
+    def test_existing_admin_session_loses_privileges_before_next_sign_in(self):
+        from hosted.app import create_app
+        from hosted.tests.test_hosted import Visitor
+        first = self.sign_in()
+        # Same database and existing cookie, deployed with an updated
+        # allowlist. Requests must be denied before any new sign-in.
+        changed = replace(self.settings, admin_emails=frozenset())
+        demoted_store = Store(changed)
+        self.addCleanup(demoted_store.engine.dispose)
+        app = create_app(changed, demoted_store)
+        visitor = Visitor(app, "owner")
+        visitor.client.cookies.set(changed.cookie_name, first)
+        self.assertEqual(visitor.get("/admin").status_code, 403)
+        self.assertEqual(visitor.post("/admin/invites", {
+            "email": "other@example.test"}).status_code, 403)
+        self.assertEqual(visitor.get("/session").json()["role"], "member")
+        self.assertEqual(self.account()["role"], "admin")
+        # Own-data access remains available, but adding the email back
+        # to the allowlist does not elevate a newly demoted member
+        # session until they explicitly sign in again.
+        member = self.sign_in(demoted_store)
+        restored = Visitor(create_app(self.settings, self.store), "owner")
+        restored.client.cookies.set(self.settings.cookie_name, member)
+        self.assertEqual(restored.get("/admin").status_code, 403)
+        self.assertEqual(restored.get("/session").json()["role"], "member")
+
     def test_session_cap_revocation_cancels_jobs(self):
         capped = Store(replace(self.settings, max_sessions_per_account=1))
         self.addCleanup(capped.engine.dispose)
