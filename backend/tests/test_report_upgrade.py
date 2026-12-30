@@ -9,6 +9,7 @@ from common import NetworkError, evidence, reset_provider_gate
 from diagnostics import summarize_report
 from evidence_grounding import causal_scope_issues, citation_issues, interpretation_issues
 from price_history import get_price_history
+from price_history_sources import reset_channel_circuits
 from research_render import technical_summary
 from research_runtime import attach_technical_analysis, build_section_status
 from server import _technical_analysis_list
@@ -21,6 +22,10 @@ class ReportUpgradeTests(unittest.TestCase):
         # must not rest Yahoo for the next.
         reset_provider_gate()
         self.addCleanup(reset_provider_gate)
+        # Same for the alternate-channel circuit breaker: these tests
+        # mock at request level, below the breaker.
+        reset_channel_circuits()
+        self.addCleanup(reset_channel_circuits)
     def test_financial_periods_can_be_compared_but_amounts_must_stay_with_their_period(self):
         sources = [
             evidence('SEC', basis, 'https://example.com/filing', {

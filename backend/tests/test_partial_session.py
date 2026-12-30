@@ -15,7 +15,8 @@ from common import NetworkError
 from market_sessions import LONDON_FX, NEW_YORK, SEOUL, current_session, last_completed_session, session_close_epoch
 from price_history import FX_SYMBOL, FX_CACHE_VERSION, PriceHistoryUnavailable, get_price_history, parse_yahoo_chart
 from portfolio_scenarios import _month_end_levels
-from price_history_sources import fetch_nasdaq, fetch_naver, fetch_naver_us, read_import
+from price_history_sources import (fetch_nasdaq, fetch_naver, fetch_naver_us,
+                                   read_import, reset_channel_circuits)
 from technical_analysis import analyze_technical
 
 FRIDAY = date(2026, 12, 18)
@@ -268,6 +269,14 @@ class YahooPartialBarTests(TestCase):
 
 class ProviderConsistencyTests(TestCase):
     """Every provider excludes the same still-open session, explicitly."""
+
+    def setUp(self):
+        # The alternate-channel circuit breaker is process-wide: a 409 or
+        # timeout recorded by an earlier test (mocked or, before the
+        # offline-fixture fixes, a real egress refusal on CI) must not
+        # fail these request-level mocks fast for ten minutes.
+        reset_channel_circuits()
+        self.addCleanup(reset_channel_circuits)
 
     def test_naver_kr_excludes_partial_until_1530_seoul(self):
         xml = ('<?xml version="1.0" encoding="euc-kr"?><protocol>'
