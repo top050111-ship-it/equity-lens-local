@@ -11,6 +11,7 @@ only an all-channel failure stays a partial/gap warning.
 import os
 import sys
 import unittest
+from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -322,7 +323,7 @@ def sec_doc(symbol='VOO'):
 class EtfDocumentChannelTests(ChannelCase):
     def test_issuer_403_then_dynamic_sec_497k_completes(self):
         def fetch(url, **kwargs):
-            if 'vanguard.com' in url:
+            if urlparse(url).hostname and urlparse(url).hostname.endswith('vanguard.com'):
                 raise OfficialError('IR', 'HTTP_403')
             if url.endswith('company_tickers.json'):
                 return {'0': {'cik_str': 36405, 'ticker': 'VOO',
@@ -443,7 +444,7 @@ class EtfDocumentChannelTests(ChannelCase):
         # skip_official_documents disables only the automatic SEC
         # channel; a user-specified document is still attempted.
         def fetch(url, **kwargs):
-            if 'example.com' in url:
+            if urlparse(url).hostname == 'example.com':
                 return sec_doc('QQQM')
             raise AssertionError(url)
 
