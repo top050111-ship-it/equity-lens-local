@@ -7,11 +7,68 @@ import unittest
 from unittest.mock import patch
 
 from agents import Model
-from codex_provider import ModelOutputError, ModelSettingsError, check_codex_ready, command
+from codex_provider import (ModelOutputError, ModelSettingsError, check_codex_ready,
+                            command, response_error, run_codex)
 from diagnostics import ConnectionProbe
 
 
 class CodexProviderTests(unittest.TestCase):
+    def test_transient_rate_limit_waits_once_within_call_budget(self):
+        waits = []
+        calls = []
+        def fake(args, **kwargs):
+            if args[1:] == ['login', 'status']:
+                return subprocess.CompletedProcess(args, 0, 'Logged in using ChatGPT', '')
+            calls.append(kwargs['timeout'])
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(args, 1, '', 'rate limit; Retry-After: 75')
+            Path(args[args.index('--output-last-message') + 1]).write_text('{"ok":true}')
+            return subprocess.CompletedProcess(args, 0, '', '')
+        diagnostic = {}
+        with patch('codex_provider.command', return_value=['/mock/codex']), \
+                patch('codex_provider.subprocess.run', side_effect=fake):
+            answer = run_codex('default', 'instructions', '{}', {}, 900, diagnostic,
+                               sleep=waits.append)
+        self.assertEqual(answer, '{"ok":true}')
+        self.assertEqual(waits, [75.0])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(diagnostic['rate_limit_retries'], 1)
+        self.assertEqual(diagnostic['limit_kind'], 'rate_limit')
+
+    def test_hard_usage_limit_is_not_retried(self):
+        self.assertEqual(response_error('rate limit exceeded').code, 'CODEX_RATE_LIMIT')
+        self.assertEqual(response_error('usage limit reached').code, 'CODEX_USAGE_LIMIT')
+        calls = []
+        def fake(args, **kwargs):
+            if args[1:] == ['login', 'status']:
+                return subprocess.CompletedProcess(args, 0, 'Logged in using ChatGPT', '')
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 1, '', 'usage limit reached')
+        with patch('codex_provider.command', return_value=['/mock/codex']), \
+                patch('codex_provider.subprocess.run', side_effect=fake):
+            with self.assertRaises(ModelOutputError) as raised:
+                run_codex('default', 'instructions', '{}', {}, 900, {},
+                          sleep=lambda _wait: self.fail('hard quota must not sleep'))
+        self.assertEqual(raised.exception.code, 'CODEX_USAGE_LIMIT')
+        self.assertEqual(len(calls), 1)
+
+    def test_rate_limit_wait_does_not_exceed_call_timeout(self):
+        calls = []
+        def fake(args, **kwargs):
+            if args[1:] == ['login', 'status']:
+                return subprocess.CompletedProcess(args, 0, 'Logged in using ChatGPT', '')
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 1, '', 'rate limit; Retry-After: 120')
+        diagnostic = {}
+        with patch('codex_provider.command', return_value=['/mock/codex']), \
+                patch('codex_provider.subprocess.run', side_effect=fake):
+            with self.assertRaises(ModelOutputError) as raised:
+                run_codex('default', 'instructions', '{}', {}, 90, diagnostic,
+                          sleep=lambda _wait: self.fail('retry would exceed the timeout'))
+        self.assertEqual(raised.exception.code, 'CODEX_USAGE_LIMIT')
+        self.assertEqual(diagnostic['rate_limit_retries'], 0)
+        self.assertEqual(len(calls), 1)
+
     def call(self):
         model = Model(backend='codex', model='default')
         reply = model._generate('구조를 확인한다.', {'evidence_id': 'PROBE'}, ConnectionProbe, 'probe')

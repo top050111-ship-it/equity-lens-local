@@ -372,7 +372,7 @@ def fetch_alternate(provider, symbol, yahoo_symbol, market, asset_type, timeout,
     return fetch_nasdaq(yahoo_symbol, asset_type, timeout, now)
 
 
-def fetch_naver_quote(yahoo_symbol, timeout=5, market=None):
+def fetch_naver_quote(yahoo_symbol, timeout=10, market=None):
     """Return same-listing price, currency and provider observation time."""
     symbol = yahoo_symbol.split('.')[0]
     providers = alternate_sources(symbol, yahoo_symbol)
@@ -496,7 +496,7 @@ def fetch_ecb_usd_krw(timeout=8, now=None):
     return parse_ecb_usd_krw(payload, now)
 
 
-def fetch_completed_close_quote(symbol, yahoo_symbol, market, asset_type, timeout=5, now=None):
+def fetch_completed_close_quote(symbol, yahoo_symbol, market, asset_type, timeout=15, now=None):
     """Last verified daily close when the quote endpoints are unavailable.
 
     The provider gives a date, not a precise trade time. The timestamp is

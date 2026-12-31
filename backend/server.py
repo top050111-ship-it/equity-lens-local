@@ -831,7 +831,7 @@ def run_job(current):
     try:
         run_env = {**os.environ, 'EQUITY_RUN_ID': current['id']}
         mode = current['mode']
-        timeout = int(os.getenv('EQUITY_JOB_TIMEOUT', '7200'))
+        timeout = int(os.getenv('EQUITY_JOB_TIMEOUT', '14400'))
         if not 120 <= timeout <= 21600:
             raise ValueError('invalid job timeout')
         directory = DATA

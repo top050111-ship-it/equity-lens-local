@@ -277,7 +277,7 @@ def generate(model, system, payload, output_type: type[Output], role, request_fn
 
         elif model.backend == 'codex':
             from codex_provider import run_codex
-            timeout = bounded_int('EQUITY_CODEX_TIMEOUT', 480, 10, 3600)
+            timeout = bounded_int('EQUITY_CODEX_TIMEOUT', 900, 10, 3600)
             wire = openai_schema(schema)
             event['settings'] = {'timeout': timeout, 'auth': 'chatgpt'}
             output = run_codex(model.model, system, serialized, wire, timeout, event)
