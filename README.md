@@ -127,6 +127,8 @@ Codex CLI 로그인 방식과 API 키를 사용하는 Responses API 방식은 �
 
 [Codex CLI](https://developers.openai.com/codex/cli/)를 설치한 뒤 `LLM_BACKEND=codex`, `LLM_MODEL=default`로 설정하세요. 터미널에서 `codex login`으로 ChatGPT 계정에 로그인하고 `codex login status`로 확인합니다. 서버가 설치된 실행 파일을 찾지 못하면 `command -v codex`로 경로를 확인하세요. 셸의 PATH에도 없다면 설치한 실행 파일의 위치를 확인해 `EQUITY_CODEX_EXECUTABLE`에 절대 경로를 넣습니다. `default`를 사용하면 CLI가 모델을 선택합니다. `python backend/doctor.py --model`은 선택한 모델에 연결해 JSON 응답을 확인합니다.
 
+느린 응답을 기다리는 기본 제한은 Codex 호출당 `EQUITY_CODEX_TIMEOUT=900`초, 전체 로컬 작업 `EQUITY_JOB_TIMEOUT=14400`초, Nasdaq 완료 일봉 요청당 15초입니다. 로컬 `.env`에 기존 값이 있으면 그 값이 우선하며 변경 뒤 서버를 다시 시작해야 합니다. Codex가 일시적인 요청 속도 제한을 반환하면 최소 60초 또는 명시된 `Retry-After`만큼 기다려 한 번 재시도합니다(호출당 제한 내에서만). 계정의 실제 사용량·크레딧 한도는 대기 시간 설정으로 늘어나지 않으므로 즉시 보류합니다. `EQUITY_BUDGET_MAX_SECONDS`나 호출 수 상한이 설정돼 있으면 그 상한도 별도로 적용됩니다.
+
 OpenAI Responses API로 일반 보고서를 만들 때는 다음처럼 설정하세요. 키는 자신의 컴퓨터에 있는 파일에 입력합니다. 아래 모델 이름은 기존 프로젝트 설정 예시이며, 현재 계정에서 실제로 사용 가능한 Responses API 및 구조화 출력 지원 모델로 바꿔야 합니다.
 
 ```dotenv

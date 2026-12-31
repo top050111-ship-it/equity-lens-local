@@ -580,7 +580,7 @@ test("report rendering keeps observation, evidence and partial reasons", () => {
   // Local console: findings render counterpoint/revisit/evidence, the
   // partial reasons and limitations stay visible, export keeps them.
   for (const marker of ["반대 설명", "재검토 조건", "근거 {f.evidence_ids.length}개 보기",
-                        "부분 완료 사유", "분석 한계 및 수집 경고",
+                        "부분 완료 원인", "세부 진단", "분석 한계 및 수집 경고",
                         "조건부 시나리오", "근거 기반 신뢰도"]) {
     assert.ok(console_.includes(marker), marker);
   }

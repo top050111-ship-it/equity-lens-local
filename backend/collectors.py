@@ -41,7 +41,7 @@ _BROWSER_HEADERS = {
 }
 # Longest Retry-After wait a collector call will sleep through. The
 # Yahoo worker subprocess is bounded by EQUITY_YAHOO_TIMEOUT (default
-# 30s), so a single wait must stay well below that. A longer
+# 45s), so a single wait must stay well below that. A longer
 # provider-specified Retry-After is NOT truncated to this cap: the
 # retry is abandoned and the circuit breaker rests the provider for
 # the full Retry-After (see common.request), so no request goes out
@@ -214,7 +214,7 @@ def _yahoo_fetch(symbol, news_count=8, *, news_only=False, emit=None):
             # never succeeds, doubles the request count against a
             # rate-limited provider, and can extend the limit window;
             # the fallback channels take over instead.
-            payload = request(url, timeout=8, attempts=2,
+            payload = request(url, timeout=12, attempts=2,
                               retry_rate_limit_without_header=False)
             rows = ((payload or {}).get('chart') or {}).get('result') or []
             info = rows[0]['meta'] if rows else {}
@@ -254,7 +254,7 @@ def _yahoo_fetch(symbol, news_count=8, *, news_only=False, emit=None):
         try:
             # RSS failure must not discard a quote already received.
             items = rss('Yahoo Finance', 'https://finance.yahoo.com/rss/headline?' + urlencode({'s': symbol}),
-                        limit=news_count, timeout=8)
+                        limit=news_count, timeout=12)
             for item in items:
                 item['symbols'] = [symbol]
             results.extend(items)
@@ -317,9 +317,9 @@ def _yahoo_worker(symbol, news_count=8, *, news_only=False):
     latest snapshot, so a quote already received is not discarded just
     because the RSS stage hung.
     """
-    timeout = 30.0
+    timeout = 45.0
     try:
-        timeout = float(os.getenv('EQUITY_YAHOO_TIMEOUT', '30'))
+        timeout = float(os.getenv('EQUITY_YAHOO_TIMEOUT', '45'))
         if not 5 <= timeout <= 120:
             raise ValueError('invalid Yahoo timeout')
         count = int(news_count)
@@ -376,7 +376,9 @@ def _try_naver_quote(symbol, market, items, warnings):
     try:
         alternate = _naver_quote_evidence(symbol, market)
     except NetworkError as exc:
-        detail = f'HTTP {exc.status}' if exc.status else exc.category or '연결 실패'
+        detail = (f'HTTP {exc.status} 후 공급처 회로차단 중'
+                  if exc.category == 'channel_circuit' else
+                  f'HTTP {exc.status}' if exc.status else exc.category or '연결 실패')
         return items, [*warnings, f'{symbol}: 네이버 대체 시세 실패 ({detail})']
     except ValueError:
         return items, [*warnings, f'{symbol}: 네이버 대체 시세의 응답·종목·통화·관측 시각 확인 실패']

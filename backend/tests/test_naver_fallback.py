@@ -110,6 +110,10 @@ class NaverFallbackTests(TestCase):
         self.assertEqual(updated['positions'][0]['price_url'], alternate['url'])
         self.assertEqual(updated['fx'], original['fx'])
 
+        # Isolate the unavailable-source scenario from the still-valid
+        # five-minute quote collected above.
+        reset_yahoo_cache()
+
         with (
             patch('collectors._yahoo_worker', return_value=([], ['proxy denied'])),
             patch('price_history_sources.request', side_effect=NetworkError(403)),

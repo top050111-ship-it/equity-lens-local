@@ -26,7 +26,8 @@ from market_sessions import (LONDON_FX, NEW_YORK, SEOUL,
 from price_history import (TOTAL_RETURN_CHART_RANGE, _cache_path,
                            _write_cache, cached_completed_close)
 from price_history_sources import (fetch_nasdaq, fetch_naver_quote,
-                                   fetch_naver_us, parse_ecb_usd_krw,
+                                   fetch_naver_us, fetch_completed_close_quote,
+                                   NAVER_US, NASDAQ, parse_ecb_usd_krw,
                                    reset_channel_circuits)
 from research_runtime import _fred_usd_krw, refresh_public_prices
 from tests.test_transfer import config, full
@@ -229,6 +230,53 @@ class CompletedCloseFallbackTests(TestCase):
         self.assertEqual(out['fx_refresh_status'], 'failed')
         self.assertTrue(any('저장 가격·시각 유지' in note
                             for note in out['snapshot_warnings']))
+
+    def test_repeated_refresh_keeps_bounded_failure_cache_in_one_process(self):
+        # A second collection in a persistent worker must not re-probe
+        # Yahoo before the negative cache expires. No source succeeds, so
+        # both valuations must remain explicit references.
+        with patch('collectors._yahoo_worker', return_value=(
+                [], ['Yahoo chart 시세 실패 (HTTP 429)'])) as worker, \
+                patch('collectors.fetch_naver_quote', side_effect=NetworkError(409)), \
+                patch('collectors.cached_completed_close', return_value=None), \
+                patch('research_runtime.fetch_completed_close_quote',
+                      side_effect=ValueError('Nasdaq: timeout')), \
+                patch('research_runtime.fetch_ecb_usd_krw',
+                      side_effect=NetworkError(503)):
+            first = refresh_public_prices(full(), config())
+            calls = worker.call_count
+            reset_provider_gate()  # isolate cache reuse from Yahoo's cooldown
+            second = refresh_public_prices(full(), config())
+        self.assertGreaterEqual(calls, 1)  # Yahoo cooldown may skip the FX worker
+        self.assertEqual(worker.call_count, calls)
+        self.assertEqual(first['positions'][0]['price_refresh_status'], 'failed')
+        self.assertEqual(second['positions'][0]['price_refresh_status'], 'failed')
+        self.assertEqual(second['fx_refresh_status'], 'failed')
+
+    def test_newer_nasdaq_close_supersedes_older_naver_close(self):
+        moment = datetime(2026, 12, 31, 5, 24, tzinfo=timezone.utc)
+        older = {'dates': ['2026-12-29'], 'closes': [118],
+                 'currency': 'USD', 'listing_identity_confirmed': True}
+        latest = {'dates': ['2026-12-30'], 'closes': [120], 'currency': 'USD'}
+        with patch('price_history_sources.fetch_alternate',
+                   side_effect=[older, latest]) as fetch:
+            close = fetch_completed_close_quote(
+                'ACME', 'ACME', 'NASDAQ', 'company', now=moment)
+        self.assertEqual([call.args[0] for call in fetch.call_args_list],
+                         [NAVER_US, NASDAQ])
+        self.assertEqual((close['provider'], close['session_date'], close['price'], close['fresh']),
+                         (NASDAQ, '2026-12-30', '120', True))
+
+    def test_older_verified_close_survives_newer_channel_timeout(self):
+        moment = datetime(2026, 12, 31, 5, 24, tzinfo=timezone.utc)
+        older = {'dates': ['2026-12-29'], 'closes': [118],
+                 'currency': 'USD', 'listing_identity_confirmed': True}
+        with patch('price_history_sources.fetch_alternate',
+                   side_effect=[older, NetworkError(0, category='timeout')]):
+            close = fetch_completed_close_quote(
+                'ACME', 'ACME', 'NASDAQ', 'company', now=moment)
+        self.assertEqual((close['provider'], close['session_date'], close['fresh']),
+                         (NAVER_US, '2026-12-29', True))
 
     # --- ECB / FRED FX channels ------------------------------------------
     def test_ecb_cross_rate_parse(self):
