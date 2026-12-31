@@ -376,7 +376,9 @@ def _try_naver_quote(symbol, market, items, warnings):
     try:
         alternate = _naver_quote_evidence(symbol, market)
     except NetworkError as exc:
-        detail = f'HTTP {exc.status}' if exc.status else exc.category or '연결 실패'
+        detail = (f'HTTP {exc.status} 후 공급처 회로차단 중'
+                  if exc.category == 'channel_circuit' else
+                  f'HTTP {exc.status}' if exc.status else exc.category or '연결 실패')
         return items, [*warnings, f'{symbol}: 네이버 대체 시세 실패 ({detail})']
     except ValueError:
         return items, [*warnings, f'{symbol}: 네이버 대체 시세의 응답·종목·통화·관측 시각 확인 실패']

@@ -505,6 +505,7 @@ def fetch_completed_close_quote(symbol, yahoo_symbol, market, asset_type, timeou
     Raw close is used only for valuation, never as an adjusted-return series.
     """
     failures = []
+    best_close = None
     for provider in alternate_sources(symbol, yahoo_symbol):
         try:
             series = fetch_alternate(provider, symbol, yahoo_symbol, market, asset_type, timeout, now)
@@ -532,15 +533,28 @@ def fetch_completed_close_quote(symbol, yahoo_symbol, market, asset_type, timeou
                    quote(yahoo_symbol, safe='') + '/historical')
             fetched_epoch = (now.timestamp() if isinstance(now, datetime)
                              else float(now) if now is not None else time.time())
-            return {'provider': provider, 'url': url, 'observed_at': at.isoformat(),
-                    'session_date': day.isoformat(), 'price': str(price),
-                    'currency': expected_currency,
-                    'fresh': completed_close_is_current(
-                        day, zone, fetched_epoch, fetched_epoch),
-                    'fetched_at': datetime.fromtimestamp(
-                        fetched_epoch, timezone.utc).isoformat()}
+            candidate = {'provider': provider, 'url': url, 'observed_at': at.isoformat(),
+                         'session_date': day.isoformat(), 'price': str(price),
+                         'currency': expected_currency,
+                         'fresh': completed_close_is_current(
+                             day, zone, fetched_epoch, fetched_epoch),
+                         'fetched_at': datetime.fromtimestamp(
+                             fetched_epoch, timezone.utc).isoformat()}
+            if day == through:
+                return candidate
+            # A lagging provider can mark an older bar current under the
+            # holiday/publication grace rule. Probe the next independent
+            # channel before concluding that the newer session did not
+            # trade; it may already carry the bound session's close.
+            if best_close is None or candidate['session_date'] > best_close['session_date']:
+                best_close = candidate
         except NetworkError as exc:
-            failures.append(provider + ': ' + (f'HTTP {exc.status}' if exc.status else str(exc.category)))
+            label = (f'HTTP {exc.status} 후 공급처 회로차단 중'
+                     if exc.category == 'channel_circuit' else
+                     f'HTTP {exc.status}' if exc.status else str(exc.category))
+            failures.append(provider + ': ' + label)
         except (ValueError, TypeError, KeyError, IndexError):
             failures.append(provider + ': 일봉 날짜·통화·종가 확인 실패')
+    if best_close is not None:
+        return best_close
     raise ValueError('; '.join(failures) or '동일 종목 일봉 대체 경로 없음')

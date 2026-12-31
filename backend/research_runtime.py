@@ -67,8 +67,10 @@ def _apply_completed_close(position, close, notes, *, note_style):
     previous_at, current_at = stamp(position.get('price_at')), stamp(at)
     if previous_at is not None and current_at is not None \
             and current_at < previous_at:
-        notes.append(position['symbol']
-                     + ': 제공처 가격 기준이 저장 시각보다 과거라 갱신 실패; 저장 가격 유지.')
+        notes.append(position['symbol'] + (
+            ': 수기 가격 기준 시각이 확인된 완료 일봉보다 늦어 저장 가격 유지; 입력 시각이 실제 가격 관측 시각인지 확인하세요.'
+            if position.get('price_source') == '사용자 입력' else
+            ': 제공처 가격 기준이 저장 시각보다 과거라 갱신 실패; 저장 가격 유지.'))
         return False
     provider = (close['provider'] + ' · ' + close['session_date']
                 + ' 완료 일봉 종가 참고치')
@@ -138,8 +140,13 @@ def refresh_public_prices(snapshot, config):
     configured a key. Original timestamps are retained on failure.
     """
     result = copy.deepcopy(snapshot)
-    from collectors import reset_yahoo_cache
-    reset_yahoo_cache()
+    # Keep the bounded quote/series caches and provider circuit breakers
+    # across repeated valuation calls in this process. A fresh app.py
+    # process has its own in-memory state; the on-disk completed-close
+    # cache is shared across report runs. The quote cache is only 300
+    # seconds and re-grades the
+    # original observation time on a hit; completed-close cache freshness
+    # is checked against the latest completed market session.
     notes = result.setdefault('snapshot_warnings', [])
     tasks = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -234,7 +241,10 @@ def refresh_public_prices(snapshot, config):
                     recent_public = (p.get('price_source') == '사용자 입력'
                                      and 0 <= (age_seconds(at) or 0) <= 900)
                     if not recent_public:
-                        notes.append(p['symbol'] + ': 제공처 가격 기준이 저장 시각보다 과거라 갱신 실패; 저장 가격 유지.')
+                        notes.append(p['symbol'] + (
+                            ': 수기 가격 기준 시각이 공개 시세보다 늦어 저장 가격 유지; 입력 시각이 실제 가격 관측 시각인지 확인하세요.'
+                            if p.get('price_source') == '사용자 입력' else
+                            ': 제공처 가격 기준이 저장 시각보다 과거라 갱신 실패; 저장 가격 유지.'))
                         continue
                 provider = source['provider'] if source['provider'] in (NAVER_KR, NAVER_US) else 'Yahoo Finance'
                 if provider in (NAVER_KR, NAVER_US):
@@ -346,7 +356,10 @@ def refresh_public_prices(snapshot, config):
                             + ' · ' + close['session_date']
                             + ' 기준환율 참고치 사용 (최신 기준일보다 오래된 환율입니다).')
             except Exception as exc:
-                notes.append('공개 USD/KRW 갱신 실패 (' + type(exc).__name__ + '); 저장 환율 참고치 사용.')
+                cause = str(exc).strip() if isinstance(exc, ValueError) else type(exc).__name__
+                if cause == 'older FX reference than manual rate' or cause == 'older FX quote':
+                    cause = '수기 환율 기준 시각이 공개 기준환율보다 늦음; 입력 시각 확인 필요'
+                notes.append('공개 USD/KRW 갱신 실패 (' + cause[:160] + '); 저장 환율 참고치 사용.')
     result['snapshot_warnings'] = list(dict.fromkeys(notes))
     return result
 

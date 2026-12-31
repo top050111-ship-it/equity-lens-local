@@ -9,7 +9,7 @@ const temp=path.join(root,'src/lib',`data.contracts.${process.pid}.mjs`);
 try {
  const source=fs.readFileSync(path.join(root,'src/lib/data.ts'),'utf8');
  fs.writeFileSync(temp,ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
- const {portfolioReviewSchema,agentRoles,reportSchema,snapshotSchema,mainReportComplete,reportHeadline,usageLines,sectionDiagnostics,packetSchema,prepareImportPacket,labels,formattedAt,won,researchMissingItems,sectionStatusLabel,TECHNICAL_ANALYSIS_DISCLAIMER,collectionDiagnosticLines,crossReviewDiagnosticLines,sourceNatureLabel,collectionStatusSchema,crossReviewDiagnosticSchema}=await import(pathToFileURL(temp));
+ const {portfolioReviewSchema,agentRoles,reportSchema,snapshotSchema,mainReportComplete,reportHeadline,usageLines,sectionDiagnostics,packetSchema,prepareImportPacket,labels,formattedAt,won,researchMissingItems,groupPartialReasons,sectionStatusLabel,TECHNICAL_ANALYSIS_DISCLAIMER,collectionDiagnosticLines,crossReviewDiagnosticLines,sourceNatureLabel,collectionStatusSchema,crossReviewDiagnosticSchema}=await import(pathToFileURL(temp));
  const at='2026-11-16T00:00:00Z';
  const sourceRow={id:'Efixture',provider:'fixture',title:'fixture',content:'fixture only',url:'https://example.com',kind:'financial',period_end:'2026-09-30',primary:true};
  const stage={status:'failed',report:{summary:'fixture',findings:[],conflicts:[],watchlist:[],limitations:[]}};
@@ -66,6 +66,15 @@ try {
    partial_reasons:["거시 수집이 부분 완료: FRED 수집 실패"]});
  assert.equal(mainReportComplete(partialReasons), false);
  assert.equal(reportHeadline(partialReasons), "부분 완료");
+ const grouped = groupPartialReasons([
+   "QNT: Yahoo chart 시세 실패 (HTTP 429)",
+   "QNT: Yahoo chart 시세 실패 (HTTP 429)",
+   "KRW=X: Yahoo chart 시세 실패 (HTTP 429)",
+   "QNT: Yahoo RSS 뉴스 실패 (HTTP 429)",
+   "기업 분석 실패: Codex 사용량 제한",
+ ]);
+ assert.deepEqual(grouped.map(group=>[group.key,group.reasons.length]),
+   [["prices",1],["fx",1],["news",1],["analysis",1]]);
  const preliminary = reportSchema.parse({...partialReasons, partial_reasons:[], preliminary:true});
  assert.equal(reportHeadline(preliminary), "부분 완료 · 기술적 분석 진행 중");
  // The panel's all-complete statement must share the same gate as the
@@ -110,6 +119,8 @@ try {
  assert.equal(refreshedSnapshot.fx_refresh_status,"failed");
  assert.equal(refreshedSnapshot.fx.midRate,1500);
  assert.equal(refreshedSnapshot.positions[0].price_refresh_status,"failed");
+ assert.equal(snapshotSchema.parse({...refreshedSnapshot,
+   fx_refresh_status:"completed_close"}).fx_refresh_status,"completed_close");
  const valueSnapshot = snapshotSchema.parse({as_of:at,valuation_at:at,basis:'value',
    calculated_equity_value_krw:'300000',positions:[{...hostedRow,value_krw:'300000',weight_pct:100}]});
  assert.deepEqual(valueSnapshot.positions.map(p=>[p.quantity,p.price,p.value_krw,p.weight_pct]),

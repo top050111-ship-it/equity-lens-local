@@ -65,7 +65,7 @@ const rawSnapshotSchema = z.object({
   as_of: timestamp, valuation_at: timestamp.optional(), calculated_equity_value_krw: number,
   positions: z.array(positionSchema).max(100), warnings: z.array(prose).max(200).default([]),
   valuation_status: z.enum(["recent_market_quotes","reference_only"]).optional(),
-  fx_refresh_status: z.enum(["quote","failed"]).optional(),
+  fx_refresh_status: z.enum(["quote","completed_close","failed"]).optional(),
   fx: z.object({midRate: number, validFrom: timestamp.nullable(), validUntil: timestamp.nullable(), source: short}).optional(),
   stream_status: short.optional(), scope: short.optional(), holdings_source: short.optional(), fallback_reason: prose.optional(), account_checked_at: timestamp.nullable().optional(),
 }).superRefine((s, ctx) => {
@@ -820,6 +820,26 @@ export function researchMissingItems(report: ResearchReport): string[] {
     ...researchRoles.flatMap(key => report[key].missing_items),
   ];
   return [...new Set(items)];
+}
+
+/** Group repeated diagnostics for display; keep every original reason available. */
+export function groupPartialReasons(reasons: string[]): {key: string; label: string; reasons: string[]}[] {
+  const groups = [
+    {key: "prices", label: "시세·가격", reasons: [] as string[]},
+    {key: "fx", label: "환율", reasons: [] as string[]},
+    {key: "news", label: "뉴스", reasons: [] as string[]},
+    {key: "analysis", label: "분석", reasons: [] as string[]},
+    {key: "other", label: "기타", reasons: [] as string[]},
+  ];
+  const byKey = Object.fromEntries(groups.map(group => [group.key, group]));
+  for (const reason of new Set(reasons)) {
+    const key = /Yahoo RSS 뉴스 실패|뉴스/.test(reason) ? "news" :
+      /KRW=X|USD\/KRW|환율/.test(reason) ? "fx" :
+      /Codex 사용량|기업 분석 실패|거시 연결 실패|모델 호출/.test(reason) ? "analysis" :
+      /시세|가격|일봉|Yahoo 공급처|Nasdaq|네이버 대체/.test(reason) ? "prices" : "other";
+    byKey[key].reasons.push(reason);
+  }
+  return groups.filter(group => group.reasons.length);
 }
 
 /** Find one ticker's technical analysis, or undefined when absent. */

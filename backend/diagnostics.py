@@ -229,7 +229,7 @@ def _warning_provider(warning, symbol=None, provider_hint=None):
         return provider_hint or '공식 재무 API'
     if any(marker in warning for marker in ('공시', '정기공시', '최근공시', '공식자료')):
         return provider_hint or '공식 공시'
-    if '시세' in warning or '환율' in warning:
+    if '시세' in warning or '가격' in warning or '환율' in warning or '일봉' in warning:
         return '시세·환율'
     if '뉴스' in warning or 'RSS' in upper:
         return '뉴스/RSS'

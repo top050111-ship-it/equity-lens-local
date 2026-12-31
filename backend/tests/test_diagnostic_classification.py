@@ -39,6 +39,13 @@ INFO_WARNINGS = [
 
 
 class InformationalClassificationTests(unittest.TestCase):
+    def test_saved_price_age_is_not_attributed_to_dart(self):
+        warning = '000660: 제공처 가격 기준이 저장 시각보다 과거라 갱신 실패; 저장 가격 유지.'
+        entry = classify_collection_warning(
+            warning, ['000660'], provider_hint='DART', assume_collection=True)
+        self.assertEqual((entry['symbol'], entry['provider'], entry['status']),
+                         ('000660', '시세·환율', 'failed'))
+
     def test_uncomputable_and_reference_notes_are_informational(self):
         for warning in INFO_WARNINGS:
             self.assertIsNone(classify_collection_warning(
