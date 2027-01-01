@@ -383,7 +383,7 @@ def report(raw):
         sources.append({k:s[k] for k in ('id','provider','title','content','url','kind','observed_at','retrieved_at','quality','content_scope','symbols',
                         'primary','period_start','period_end','basis','event_key','input_evidence_ids',
                         'document_date','observation_period','unit','scope','substitute_for',
-                        'completed_close','fresh','session_date','fallback_reason') if k in s})
+                        'completed_close','fresh','session_date','fallback_reason','valuation_reference') if k in s})
     ids={s['id'] for s in sources}
     if len(ids)!=len(sources) or len(sources)>3000:
         raise ValueError('source IDs')

@@ -399,6 +399,13 @@ class ScopeAndEvidenceTests(unittest.TestCase):
                               provider='네이버페이 증권', primary=None,
                               symbols=['TEST'], observed_at=old)])
         self.assertEqual(status['status'], 'partial')
+        delayed = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        status = self._status(
+            ['TEST: Yahoo chart 시세 실패 (HTTP_429)'],
+            [OFFICIAL, source('EQ', kind='quote', provider='네이버페이 증권',
+                              primary=None, symbols=['TEST'], observed_at=delayed,
+                              quality='오래된 관측 또는 휴장')])
+        self.assertEqual(status['status'], 'partial')
         # A completed close judged not-current never offsets either.
         status = self._status(
             ['TEST: Yahoo chart 시세 실패 (HTTP_429)'],

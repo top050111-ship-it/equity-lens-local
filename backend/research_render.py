@@ -295,7 +295,7 @@ def partial_summary_lines(result):
     preliminary (intermediate) save are present; coverage-topic gaps are
     named separately as a checklist, not silently dropped.
     """
-    from diagnostics import resolved_gap_reason
+    from diagnostics import cached_valuation_reference, resolved_gap_reason
     reasons = [str(reason) for reason in result.get('partial_reasons', [])
                if reason and not resolved_gap_reason(str(reason), result)]
     # Collection gaps are partial reasons even before the runtime
@@ -325,6 +325,19 @@ def partial_summary_lines(result):
         lines = ['분석 단계: 완료']
     else:
         lines = ['분석 단계: 부분 완료 — 아래 사유를 확인하세요.']
+    references = [(symbol, source['session_date']) for source in result.get('sources', [])
+                  if cached_valuation_reference(source) for symbol in source['symbols'] if isinstance(symbol, str)]
+    if references:
+        labels = [f'{symbol} {day}' for symbol, day in dict.fromkeys(references)]
+        lines += ['', '**시세 참고치** · 최신 시세를 확보하지 못해 확인된 저장 종가로 평가했습니다.',
+                  '- 종목 · 종가 기준일: ' + esc(', '.join(labels))]
+    if not result.get('preliminary'):
+        sections = result.get('section_status') or {}
+        missing_prices = (sections.get('price_history') or {}).get('missing_symbols') or []
+        missing_technical = (sections.get('technical_analysis') or {}).get('missing_symbols') or []
+        for label, symbols in (('가격 이력 미확보', missing_prices), ('기술 지표 미산출', missing_technical)):
+            if symbols:
+                lines += ['', f'- {label} {len(symbols)}종목 ({esc(", ".join(symbols))})']
     if reasons:
         reasons = list(dict.fromkeys(reasons))
         # A provider outage can generate dozens of per-symbol retry strings.

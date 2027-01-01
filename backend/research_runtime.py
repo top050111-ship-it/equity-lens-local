@@ -14,6 +14,7 @@ from common import decimal, now, stamp, age_seconds
 from broker import yahoo_symbol
 from collectors import yahoo, naver_matches_position, portfolio_bundle, macro_bundle
 from market_sessions import NEW_YORK, SEOUL, completed_close_is_current
+from price_history import cached_completed_close
 from price_history_sources import (ECB_ZONE, NAVER_KR, NAVER_US,
                                    fetch_completed_close_quote,
                                    fetch_ecb_usd_krw)
@@ -49,7 +50,7 @@ def _close_from_evidence(source):
             'fetched_at': source.get('fetched_at')}
 
 
-def _apply_completed_close(position, close, notes, *, note_style):
+def _apply_completed_close(position, close, notes, *, note_style, cached=False):
     """Value one position at a completed daily close; True when applied.
 
     ``note_style`` is 'already' when the collector already recorded
@@ -87,7 +88,7 @@ def _apply_completed_close(position, close, notes, *, note_style):
         price_url=close['url'], price_refresh_status='completed_close',
         price_session_date=close['session_date'],
         price_session_zone=_position_zone(position),
-        price_close_fetched_at=close.get('fetched_at'))
+        price_close_fetched_at=close.get('fetched_at'), price_close_cached=cached)
     return True
 
 
@@ -133,8 +134,8 @@ def refresh_public_prices(snapshot, config):
     cached completed daily close from the price-history cache, then
     a live completed-close fetch (Naver daily, Nasdaq historical).
     A current completed close (freshest obtainable) is informational
-    provenance, not a partial reason; an older close or a retained
-    saved price stays partial. USD/KRW follows the same principle:
+    provenance. A recent enough cached close remains a named valuation
+    reference during an outage. USD/KRW follows the same substitution order:
     Yahoo quote, cached completed close, ECB daily reference cross
     (keyless, official), then optional FRED DEXKOUS when the user
     configured a key. Original timestamps are retained on failure.
@@ -152,6 +153,7 @@ def refresh_public_prices(snapshot, config):
     with ThreadPoolExecutor(max_workers=3) as pool:
         for p in result['positions']:
             p['price_refresh_status'] = 'failed'
+            p.pop('price_close_cached', None)
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
                 tasks[pool.submit(yahoo, symbol, 0, allow_naver=naver_matches_position(p, symbol), market=p.get('market'), asset_type=p.get('asset_type'))] = (p, symbol)
@@ -167,7 +169,7 @@ def refresh_public_prices(snapshot, config):
                     if close['fresh']:
                         notes.extend(quote_warnings)
                         _apply_completed_close(p, close, notes,
-                                               note_style='already')
+                                               note_style='already', cached=True)
                         continue
                     # Older cached close: a live daily fetch may still
                     # hold the current session's close.
@@ -193,15 +195,21 @@ def refresh_public_prices(snapshot, config):
                     else:
                         notes.extend(quote_warnings)
                         _apply_completed_close(p, close, notes,
-                                               note_style='already')
+                                               note_style='already', cached=True)
                     continue
+                delayed_quote = None
+                check_cached_close = False
                 if source is not None:
                     quote_time = stamp(source.get('observed_at'))
                     quote_age = age_seconds(source.get('observed_at'))
                     saved_time = stamp(p.get('price_at'))
-                    if (quote_time is None or quote_age is None or not 0 <= quote_age <= 7 * 86400
-                            or (quote_age > 900 and saved_time is not None and quote_time < saved_time)):
+                    if quote_time is None or quote_age is None or not 0 <= quote_age <= 900:
                         quote_warnings = [*quote_warnings, p['symbol'] + ': 공개 시세 시각이 오래됐거나 미확인; 완료 일봉 대체 조회.']
+                        check_cached_close = True
+                        if (quote_time is not None and quote_age is not None
+                                and 900 < quote_age <= 7 * 86400
+                                and (saved_time is None or quote_time >= saved_time)):
+                            delayed_quote = source
                         source = None
                 if source is None:
                     # Quote/basic and daily-series endpoints can fail
@@ -211,22 +219,37 @@ def refresh_public_prices(snapshot, config):
                         notes.extend(quote_warnings)
                         notes.append(p['symbol'] + ': 공개 시세 응답 없음; 저장 가격·시각 유지.')
                         continue
-                    try:
-                        close = fetch_completed_close_quote(p['symbol'], symbol, p.get('market'),
-                                                            p.get('asset_type'))
-                    except ValueError as exc:
-                        notes.extend(quote_warnings)
-                        notes.append(p['symbol'] + ': 공개 시세 응답 없음; 대체 완료 일봉도 확인 실패 (' +
-                                     str(exc) + '); 저장 가격·시각 유지.')
+                    # A delayed quote also masks the cache-only fallback inside
+                    # yahoo(). Check that cache before probing another provider.
+                    cached = cached_completed_close(p['symbol'], symbol, p.get('market'),
+                                                   asset_type=p.get('asset_type')) if check_cached_close else None
+                    close = cached
+                    if close is None or not close['fresh']:
+                        try:
+                            live = fetch_completed_close_quote(p['symbol'], symbol, p.get('market'),
+                                                               p.get('asset_type'))
+                        except ValueError as exc:
+                            if close is None and delayed_quote is None:
+                                notes.extend(quote_warnings)
+                                notes.append(p['symbol'] + ': 공개 시세 응답 없음; 대체 완료 일봉도 확인 실패 (' +
+                                             str(exc) + '); 저장 가격·시각 유지.')
+                                continue
+                            quote_warnings.append(p['symbol'] + ': 대체 완료 일봉 확인 실패 (' + str(exc) + ').')
+                        else:
+                            if close is None or live['session_date'] >= close['session_date']:
+                                close = live
+                    if close is not None and close.get('fresh'):
+                        _apply_completed_close(p, close, notes, note_style='info', cached=close is cached)
                         continue
-                    if close.get('fresh'):
-                        _apply_completed_close(p, close, notes,
-                                               note_style='info')
-                    else:
+                    if close is not None and (delayed_quote is None
+                            or stamp(close['observed_at']) >= stamp(delayed_quote['observed_at'])):
                         notes.extend(quote_warnings)
-                        _apply_completed_close(p, close, notes,
-                                               note_style='partial')
-                    continue
+                        _apply_completed_close(p, close, notes, note_style='partial', cached=close is cached)
+                        continue
+                    source = delayed_quote
+                    if source is None:
+                        continue
+                    notes.extend(quote_warnings)
                 record = json.loads(source['content'])
                 at = source.get('observed_at')
                 price = decimal(record['regularMarketPrice'])
@@ -521,6 +544,7 @@ def build_section_status(result, portfolio=None, macro=None, *, expected_symbols
     sections = {}
     missing = []
     checklist = []
+    company_collection_reason = None
 
     for name, bundle in (('portfolio', portfolio), ('macro', macro)):
         if bundle is None:
@@ -564,10 +588,17 @@ def build_section_status(result, portfolio=None, macro=None, *, expected_symbols
         if bundle.get('warnings'):
             entry['warnings'] = list(bundle['warnings'])
         sections['collection_' + name] = entry
-        if count == 0:
+        if name == 'portfolio' and entry['status'] != 'completed':
+            if not count or bundle.get('collection_error'):
+                company_collection_reason = entry['reason']
+            else:
+                valuation_warnings = set(bundle.get('valuation_warnings') or [])
+                company_collection_reason = next(
+                    (warning for warning in gap_warnings if warning not in valuation_warnings), None)
+        if count == 0 or bundle.get('collection_error'):
             missing.append({'section': 'collection_' + name,
                             'reason': entry.get('reason', '수집된 출처 없음')})
-        else:
+        if count:
             for warning in gap_warnings:
                 missing.append({'section': 'collection_' + name, 'reason': warning})
 
@@ -619,12 +650,9 @@ def build_section_status(result, portfolio=None, macro=None, *, expected_symbols
         # stage itself is the company section.
         companies_status = _stage_status(result.get('portfolio'))['status']
     companies_entry = {'status': companies_status, 'companies': companies}
-    collection_portfolio = sections.get('collection_portfolio')
-    if companies_status == 'completed' and collection_portfolio \
-            and collection_portfolio['status'] != 'completed':
+    if companies_status == 'completed' and company_collection_reason:
         companies_entry = {'status': 'partial', 'companies': companies,
-                           'reason': '기업 자료 수집이 부분 완료: ' +
-                                     str(collection_portfolio.get('reason', '수집 경고'))}
+                           'reason': '기업 자료 수집이 부분 완료: ' + company_collection_reason}
     sections['companies'] = companies_entry
 
     synthesis = _stage_status(result.get('synthesis'))
@@ -839,7 +867,9 @@ def run_technical_agent(snapshot, sources, config=None, price_history_fn=None, *
             volumes = collected.get('volumes')
             dates = collected.get('dates') or []
             if not isinstance(closes, list) or not closes:
-                technical[symbol] = {'status': 'missing', 'reason': 'no price history'}
+                reason = '가격 이력 응답에 유효한 종가가 없습니다.'
+                technical[symbol] = {'status': 'missing', 'reason': reason}
+                price_history_status[symbol].update(status='missing', data_points=0, as_of=None, reason=reason)
                 continue
             if not isinstance(volumes, list) or len(volumes) != len(closes):
                 volumes = None
@@ -1069,6 +1099,7 @@ def attach_usage(result, model, calls):
 
 def collect_research(model, snapshot, config, *, on_base_report=None):
     scenario = _scenario_placeholder(snapshot, config, now())
+    expected_symbols = [p['symbol'] for p in snapshot.get('positions', [])]
     guard = getattr(model, 'budget_guard', None)
     budget_preflight = None
     if guard is not None:
@@ -1112,28 +1143,28 @@ def collect_research(model, snapshot, config, *, on_base_report=None):
         if on_base_report is not None and not price_sections.done():
             # Intermediate save: explicitly preliminary, never complete,
             # and the comparison baseline must not advance on it.
-            result['preliminary'] = True
-            # record_section_status folds preliminary into complete=False;
-            # that must not latch: restore the pre-save value so the
-            # final record below judges completeness on the finished
-            # sections, not on the intermediate save.
-            complete_before = result.get('complete')
-            record_section_status(result, portfolio, macro, expected_symbols=[p['symbol'] for p in snapshot.get('positions', [])])
+            preliminary = copy.deepcopy(result)
+            preliminary['preliminary'] = True
+            record_section_status(preliminary, portfolio, macro, expected_symbols=expected_symbols)
             try:
-                on_base_report(result)
-            finally:
-                result['preliminary'] = False
-                result['complete'] = complete_before
+                on_base_report(preliminary)
+            except OSError as exc:
+                print('중간 보고서 저장 실패 (' + type(exc).__name__ + '); 최종 보고서 저장을 계속합니다.', flush=True)
+            result['preliminary'] = False
         try:
             result.update(price_sections.result())
         except Exception as exc:
             reason = '기술적 분석 실행 실패 (' + type(exc).__name__ + ')'
             result['technical_analysis'] = {
-                row['symbol']: {'status': 'missing', 'reason': reason}
-                for row in snapshot.get('positions', []) if row.get('symbol')
+                symbol: {'status': 'missing', 'reason': reason} for symbol in expected_symbols
+            }
+            result['price_history_status'] = {
+                symbol: _price_history_status_entry({'symbol': symbol, 'reason': reason,
+                    'yahoo_symbol': _yahoo_symbol_for(symbol, snapshot, config)})
+                for symbol in expected_symbols
             }
             if scenario['status'] == 'pending':
                 result['portfolio_scenarios'] = {**scenario, 'status': 'unavailable',
                                                  'reason': '가격 이력 처리 실패 (' + type(exc).__name__ + ')'}
-    record_section_status(result, portfolio, macro, expected_symbols=[p['symbol'] for p in snapshot.get('positions', [])])
+    record_section_status(result, portfolio, macro, expected_symbols=expected_symbols)
     return result

@@ -377,6 +377,7 @@ def _read_cache(path: Path, yahoo_symbol: str, chart_range: str,
                 "instrument_type": record.get("instrument_type"), "exchange_timezone": zone_name,
                 "complete_through": complete_through,
                 "partial_session_excluded": partial if isinstance(partial, str) else None,
+                "listing_identity_confirmed": record.get("listing_identity_confirmed") is True,
                 "volumes": [float(v) for v in volumes] if volumes is not None else None}
     except (OSError, ValueError, TypeError):
         return None  # corrupt/unreadable cache is a miss, never an error
@@ -392,6 +393,7 @@ def _write_cache(path: Path, symbol: str, yahoo_symbol: str, chart_range: str,
                   "closes": parsed["closes"], "volumes": parsed["volumes"],
                   "adjusted_closes": parsed.get("adjusted_closes"),
                   "currency": parsed.get("currency"), "meta_symbol": parsed.get("meta_symbol"),
+                  "listing_identity_confirmed": parsed.get("listing_identity_confirmed") is True,
                   "instrument_type": parsed.get("instrument_type"),
                   "exchange_timezone": parsed.get("exchange_timezone"),
                   "complete_through": parsed["complete_through"],
@@ -655,10 +657,13 @@ def cached_completed_close(symbol, yahoo_symbol=None, market=None, *,
             _check_identity(record, symbol, yahoo_sym, market)
         except ValueError:
             continue
-        currency = record.get("currency") or record.get("inferred_currency")
-        if not currency:
-            continue
         provider = record["provider"]
+        currency = record.get("currency")
+        # Valuation needs the same listing evidence as a live close.
+        # Unnamed or inferred-currency series are still readable for indicators.
+        if (not currency or (provider == NAVER_US and not record['listing_identity_confirmed'])
+                or (provider == YAHOO_SOURCE and not record.get('meta_symbol'))):
+            continue
         zone = expected_exchange_timezone(provider, yahoo_sym, market)
         day = date.fromisoformat(record["dates"][-1])
         bound = last_completed_session(zone, now_epoch)

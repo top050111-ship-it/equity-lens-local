@@ -241,6 +241,16 @@ class PartialHonestyTests(unittest.TestCase):
         self.assertFalse(result['complete'])
         self.assertIn('FRED 수집 실패 (HTTP_429)', result['partial_reasons'])
 
+    def test_price_refresh_gap_does_not_relabel_verified_company_analysis(self):
+        result = complete_result()
+        warning = 'TEST: 대체 완료 일봉 확인 실패 (Nasdaq: timeout); 저장된 완료 종가 참고치를 사용합니다.'
+        bundle = {'sources': [source('x')], 'warnings': [warning], 'valuation_warnings': [warning]}
+        record_section_status(result, bundle, {'sources': [source('y')], 'warnings': []})
+        self.assertEqual(result['section_status']['collection_portfolio']['status'], 'partial')
+        self.assertEqual(result['portfolio']['section_status'], 'completed')
+        self.assertFalse(result['complete'])
+        self.assertIn(warning, result['partial_reasons'])
+
     def test_clean_run_stays_complete(self):
         result = complete_result()
         record_section_status(result, {'sources': [source('x')], 'warnings': []},

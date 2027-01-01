@@ -25,14 +25,16 @@ def source(text):
 
 
 class PreliminaryLatchTests(unittest.TestCase):
-    def test_preliminary_save_does_not_latch_complete_false(self):
+    def test_preliminary_save_failure_does_not_discard_final_report(self):
         saved = Event()
         preliminary = {}
 
         def on_base_report(result):
             preliminary.update(complete=result['complete'],
                                preliminary=result['preliminary'])
+            result['portfolio']['section_status'] = 'failed'
             saved.set()
+            raise OSError('transient write failure')
 
         dates = [(date(2025, 1, 1) + timedelta(days=i)).isoformat()
                  for i in range(220)]
@@ -56,6 +58,7 @@ class PreliminaryLatchTests(unittest.TestCase):
                 on_base_report=on_base_report)
         self.assertEqual(preliminary, {'complete': False, 'preliminary': True})
         self.assertFalse(result['preliminary'])
+        self.assertEqual(result['portfolio']['section_status'], 'completed')
         self.assertTrue(result['complete'], result.get('partial_reasons'))
 
 

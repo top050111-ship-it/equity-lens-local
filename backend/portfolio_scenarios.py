@@ -347,9 +347,13 @@ def _calculate_horizons(rows, weights, settings):
         if history < minimum:
             monte_carlo = _unavailable('insufficient_history', f'연속 공통 이력 {history}개월 / 최소 {minimum}개월')
         else:
-            monte_carlo = _distribution(_bootstrap_factors(rows, months, settings), weights, months)
-            if months > 12:
-                monte_carlo['note'] = f'관측 {history}개월의 블록 반복 가정 · 장기 시장 변화 미반영'
+            try:
+                monte_carlo = _distribution(_bootstrap_factors(rows, months, settings), weights, months)
+            except ArithmeticError:
+                monte_carlo = _unavailable('unavailable', '모의 경로의 수익률이 계산 가능한 범위를 벗어났습니다.')
+            else:
+                if months > 12:
+                    monte_carlo['note'] = f'관측 {history}개월의 블록 반복 가정 · 장기 시장 변화 미반영'
         horizons.append(_horizon(months, rolling, monte_carlo))
     return horizons
 
