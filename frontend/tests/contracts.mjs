@@ -71,10 +71,11 @@ try {
    "QNT: Yahoo chart 시세 실패 (HTTP 429)",
    "KRW=X: Yahoo chart 시세 실패 (HTTP 429)",
    "QNT: Yahoo RSS 뉴스 실패 (HTTP 429)",
+   "^HSI: 수집 실패 (Yahoo RSS 뉴스 실패 포함)",
    "기업 분석 실패: Codex 사용량 제한",
  ]);
  assert.deepEqual(grouped.map(group=>[group.key,group.reasons.length]),
-   [["prices",1],["fx",1],["news",1],["analysis",1]]);
+   [["prices",1],["fx",1],["news",1],["macro",1],["analysis",1]]);
  const preliminary = reportSchema.parse({...partialReasons, partial_reasons:[], preliminary:true});
  assert.equal(reportHeadline(preliminary), "부분 완료 · 기술적 분석 진행 중");
  // The panel's all-complete statement must share the same gate as the
@@ -262,6 +263,11 @@ try {
    diagnostics: {missing_items: ["가격 이력 부족"]}});
  assert.deepEqual(researchMissingItems(missing),
    ["거시 수집 부분 완료","SYNETF 공시","가격 이력 부족"]);
+ const checklist = reportSchema.parse({...missing, missing_items: ["QNT: 미충족 주제: 하방 위험"],
+   missing_items_detail: [{field:"report",index:0,section:"coverage",symbol:"QNT",reason:"미충족 주제: 하방 위험"}],
+   checklist_items: [{section:"coverage",symbol:"QNT",reason:"미충족 주제: 하방 위험"}]});
+ assert.deepEqual(researchMissingItems(checklist), ["거시 수집 부분 완료","가격 이력 부족","SYNETF 공시"]);
+ assert.equal(checklist.checklist_items[0].symbol, "QNT");
  // Usage lines: a measured local cost is shown as measured (not
  // 미측정), and no usage record at all stays explicitly unmeasured.
  const localUsage = reportSchema.parse({...legacy, usage: {backend: "ollama",

@@ -133,16 +133,14 @@ class ChannelOffsetTests(unittest.TestCase):
                      primary=None),)),
             # An unrelated official feed/series never offsets a
             # macro datum: a BOK headline is not a KRW=X rate, a
-            # generic FRED series is not ^GSPC, and ^HSI has no
-            # registered substitute at all.
+            # generic FRED series is not ^GSPC. News alone is also
+            # insufficient when the only requested index failed.
             ([], [OFFICIAL], ['KRW=X: Yahoo chart 시세 실패 (HTTP_429)'],
              (source('EBOK', kind='news', provider='Bank of Korea 정책',
                      primary=None),)),
             ([], [OFFICIAL], ['^GSPC: 수집 실패 (HTTP_429)'], (FRED,)),
             ([], [OFFICIAL], ['^HSI: 수집 실패 (HTTP_429)'],
-             (source('ESPX', kind='indicator', provider='FRED',
-                     primary=None, substitute_for='^GSPC',
-                     content='{"series_id": "SP500"}'),)),
+             (source('ENEWS', kind='news', provider='Yahoo Finance', primary=None),)),
             # A FRED series / official feed failure is not offset by
             # other official feeds succeeding.
             ([], [OFFICIAL], ['DGS10: 수집 실패 (HTTP_429)'], (FRED,)),
@@ -164,6 +162,24 @@ class ChannelOffsetTests(unittest.TestCase):
                 warning, ['TEST'], sources=[OFFICIAL, FRED]), warning)
             self.assertIsNone(collection_offset_reason(
                 warning, ['TEST'], sources=[OFFICIAL, FRED]), warning)
+
+    def test_korean_rss_warning_matches_only_the_same_issuers_official_source(self):
+        official = {**OFFICIAL, 'provider': 'DART', 'symbols': ['000660']}
+        for ticker in ('000660.KS', '000660.KQ'):
+            warning = f'{ticker}: Yahoo RSS 뉴스 실패 (HTTP 429) · GDELT 대체도 확보 못함 (timeout)'
+            self.assertTrue(informational_collection_warning(warning, ['000660'], sources=[official]))
+            self.assertFalse(informational_collection_warning(warning, ['000660'], sources=[OFFICIAL]))
+
+    def test_macro_warning_is_not_duplicated_as_portfolio_failure_on_read(self):
+        warning = '^HSI: 수집 실패 (Yahoo Finance ^HSI: Yahoo RSS 뉴스 실패 (HTTP 429))'
+        from diagnostics import collection_status_for_result
+        result = {'sources': [OFFICIAL, FRED], 'warnings': [warning], 'research_v2': {
+            'source_groups': {'portfolio': ['EOFF'], 'macro': ['EFRED']}}}
+        self.assertEqual(collection_status_for_result(result)['status'], 'completed')
+        result['research_v2']['source_groups']['macro'] = []
+        status = collection_status_for_result(result)
+        self.assertEqual(status['status'], 'partial')
+        self.assertEqual([(entry['scope'], entry['reason']) for entry in status['entries']], [('macro', warning)])
 
     def test_attached_pattern_reproduction_completes(self):
         # The recurring partial pattern: uncomputable ratios, RSS and

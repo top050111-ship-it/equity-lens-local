@@ -76,6 +76,67 @@ class ReportPriceProvenanceTests(TestCase):
         self.assertIn('갱신 실패', out['positions'][0]['price_quality'])
         self.assertEqual(out['fx_refresh_status'], 'failed')
 
+    def test_manual_korean_report_completes_despite_supplemental_provider_outages(self):
+        from market_sessions import SEOUL, SESSION_CLOSE_GRACE_SECONDS, last_completed_session, session_close_epoch
+        from tests.test_diagnostic_classification import EmptySynthesisModel
+
+        symbols = ('000660', '005930')
+        form = ManualInput(positions=[dict(symbol=symbol, market='KOSPI', quantity=1, price=50)
+                                      for symbol in symbols], quote_at=now())
+        day = last_completed_session(SEOUL)
+        close_at = session_close_epoch(SEOUL, day) - SESSION_CLOSE_GRACE_SECONDS
+        closes = {symbol: {'provider': '네이버페이 증권',
+                           'url': f'https://m.stock.naver.com/domestic/stock/{symbol}/total',
+                           'observed_at': datetime.fromtimestamp(close_at, timezone.utc).isoformat(),
+                           'session_date': day.isoformat(), 'price': '120', 'currency': 'KRW',
+                           'fresh': True, 'fetched_at': now()} for symbol in symbols}
+        official = [evidence('DART', f'{symbol} 실적', 'https://dart.fss.or.kr/' + symbol,
+                             '매출 100 USD', now(), kind='financial', symbols=[symbol], primary=True)
+                    for symbol in symbols]
+        dossiers = {symbol: dict(symbol=symbol, asset_type='company', sector='general', records=[], metrics=[],
+                                 warnings=[], source_ids=[source['id']])
+                    for symbol, source in zip(symbols, official)}
+        macro_source = evidence('FRED', '금리 관측', 'https://fred.stlouisfed.org/series/DGS10',
+                                '가상의 금리 관측 자료이며 실제 데이터 아님', now(), kind='indicator', quality='최근 관측')
+        hsi_gap = ('^HSI: 수집 실패 (Yahoo Finance ^HSI: Yahoo 공급처 회로차단 중 (HTTP 429) · '
+                   '^HSI: Yahoo RSS 뉴스 실패 (HTTP 429))')
+        dates = [(day - timedelta(days=n)).isoformat() for n in range(220, -1, -1)]
+        history = {'status': 'ok', 'closes': [110 + n / 10 for n in range(len(dates))], 'dates': dates,
+                   'data_points': len(dates), 'as_of': dates[-1]}
+
+        def yahoo_news(symbol, **_kwargs):
+            return [], [f'{symbol}: Yahoo RSS 뉴스 실패 (HTTP 429; 공급처 회로차단 중)']
+
+        settings = {**config(), 'portfolio_scenarios': {'enabled': False}}
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            envelope = save_manual(root, form, None)
+            raw = envelope['snapshot']
+            with patch('research_runtime.yahoo', return_value=([], [])), \
+                    patch('research_runtime.fetch_completed_close_quote', side_effect=lambda symbol, *_: closes[symbol]), \
+                    patch('collectors.yahoo', side_effect=yahoo_news), \
+                    patch('collectors.gdelt_news', side_effect=NetworkError(429)), \
+                    patch('official_sources.collect_official', return_value={
+                        'sources': official, 'dossiers': dossiers, 'warnings': []}), \
+                    patch('research_runtime.macro_bundle', return_value={'sources': [macro_source], 'warnings': [hsi_gap]}), \
+                    patch('price_history.get_price_history', return_value=history):
+                valued = value_snapshot(refresh_public_prices(raw, settings))
+                path = app.analyze_cycle(EmptySynthesisModel(), valued, settings, root)
+            result = json.loads(path.with_suffix('.json').read_text())
+            self.assertEqual([row['price'] for row in valued['positions']], ['120', '120'])
+            self.assertEqual(json.loads((root / 'manual' / 'portfolio.json').read_text()), envelope)
+            self.assertTrue(result['complete'], result['partial_reasons'])
+            self.assertTrue(server.report(result)['complete'])
+            self.assertIn('보조 거시 지표 미확보', path.read_text())
+            self.assertIn('GDELT 대체도 확보 못함', path.read_text())
+            result['missing_items'].insert(0, {'section': 'collection_macro', 'reason': hsi_gap})
+            reread = server.report(result)
+            checklist_slots = [row for row in reread['missing_items_detail']
+                               if row['field'] == 'report' and row.get('section') == 'coverage']
+            self.assertTrue(checklist_slots)
+            for row in checklist_slots:
+                self.assertEqual(reread['missing_items'][row['index']], f"{row['symbol']}: {row['reason']}")
+
     def test_newer_daily_close_has_own_provenance_never_live_quote(self):
         original = full()
         original['positions'][0]['price_at'] = '2020-01-01T00:00:00+00:00'

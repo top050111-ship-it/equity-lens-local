@@ -56,8 +56,8 @@ def _apply_completed_close(position, close, notes, *, note_style, cached=False):
     ``note_style`` is 'already' when the collector already recorded
     the informational note (cached close), 'info' for a fresh live
     close, and 'partial' for an older close that keeps the report
-    partial. A later manually entered price is never overwritten by
-    an older close.
+    partial. During public refresh a current close or a verified cached
+    close can replace a manual value in the report snapshot.
     """
     price = decimal(close['price'])
     at = close['observed_at']
@@ -66,8 +66,10 @@ def _apply_completed_close(position, close, notes, *, note_style, cached=False):
             or not close.get('session_date')):
         raise ValueError('invalid completed close')
     previous_at, current_at = stamp(position.get('price_at')), stamp(at)
+    manual_reference = (position.get('price_source') == '사용자 입력'
+                        and (close.get('fresh') is True or cached))
     if previous_at is not None and current_at is not None \
-            and current_at < previous_at:
+            and current_at < previous_at and not manual_reference:
         notes.append(position['symbol'] + (
             ': 수기 가격 기준 시각이 확인된 완료 일봉보다 늦어 저장 가격 유지; 입력 시각이 실제 가격 관측 시각인지 확인하세요.'
             if position.get('price_source') == '사용자 입력' else

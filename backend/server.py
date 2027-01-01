@@ -579,10 +579,6 @@ def report(raw):
             normalised[key] = entry
         return normalised
     details, missing_blocking = _missing_item_details(raw, raw_diag)
-    if details:
-        # Existing API consumers still receive string[] missing_items.
-        # The typed companion makes a read/import/read round trip lossless.
-        result['missing_items_detail'] = details
 
     def _deep_missing_incomplete(items):
         return isinstance(items, list) and any(
@@ -598,16 +594,21 @@ def report(raw):
         result['partial_reasons'] = [
             reason for reason in result['partial_reasons']
             if not resolved_gap_reason(reason, raw)]
-    if isinstance(result.get('missing_items'), list):
-        result['missing_items'] = [
-            item for item in result['missing_items']
-            if not resolved_gap_reason(item, raw)]
     _diag = result.get('diagnostics')
+    for field, container in (('report', result), ('diagnostics', _diag)):
+        if not isinstance(container, dict) or not isinstance(container.get('missing_items'), list):
+            continue
+        retained = [(index, item) for index, item in enumerate(container['missing_items'])
+                    if not resolved_gap_reason(item, raw)]
+        container['missing_items'] = [item for _, item in retained]
+        positions = {old: new for new, (old, _) in enumerate(retained)}
+        # Keep each typed row bound to its displayed string after a resolved
+        # reason is removed from a saved report.
+        details = [entry if entry['field'] != field else {**entry, 'index': positions[entry['index']]}
+                   for entry in details if entry['field'] != field or entry['index'] in positions]
+    if details:
+        result['missing_items_detail'] = details
     if isinstance(_diag, dict):
-        if isinstance(_diag.get('missing_items'), list):
-            _diag['missing_items'] = [
-                item for item in _diag['missing_items']
-                if not resolved_gap_reason(item, raw)]
         if isinstance(_diag.get('section_status'), dict):
             _diag['section_status'] = _normalise_sections(_diag['section_status'])
     if isinstance(result.get('section_status'), dict):

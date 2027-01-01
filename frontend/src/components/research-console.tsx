@@ -31,6 +31,8 @@ function StatusBadge({status,label}:{status:SectionDiagnostic["status"],label?:s
 function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
   const rows = sectionDiagnostics(report);
   const missing = researchMissingItems(report);
+  const checklist = [...new Set((report.checklist_items ?? [])
+    .map(item => item.symbol ? `${item.symbol}: ${item.reason}` : item.reason))];
   const collectionLines = collectionDiagnosticLines(report);
   const crossReviewLines = crossReviewDiagnosticLines(report);
   const partialGroups = groupPartialReasons(report.partial_reasons);
@@ -68,9 +70,15 @@ function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
       )}
       {!!missing.length && (
         <details className="mt-2 text-xs leading-5 text-slate-500">
-          <summary>전체 부족 항목 ({missing.length}개) 보기</summary>
+          <summary>필수 자료·분석 누락 ({missing.length}건) 보기</summary>
           <ul className="list-disc pl-5">{missing.map((reason, index) =>
             <li key={index}>{reason}</li>)}</ul>
+        </details>
+      )}
+      {!!checklist.length && (
+        <details className="mt-2 text-xs leading-5 text-slate-500">
+          <summary>후속 확인 체크리스트 ({checklist.length}건) 보기</summary>
+          <ul className="list-disc pl-5">{checklist.map(reason => <li key={reason}>{reason}</li>)}</ul>
         </details>
       )}
       {!!collectionLines.length && (
@@ -96,7 +104,7 @@ function SectionDiagnosticsPanel({report}:{report:ResearchReport}) {
         ))}
       </div>
       {!missing.length && mainReportComplete(report) && (
-        <p className="mt-2 text-xs text-slate-500">모든 섹션이 완료되었습니다. 부족한 항목이 없습니다.</p>
+        <p className="mt-2 text-xs text-slate-500">필수 자료 수집과 분석이 완료되었습니다.</p>
       )}
     </section>
   );
