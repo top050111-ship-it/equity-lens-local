@@ -295,7 +295,8 @@ def partial_summary_lines(result):
     preliminary (intermediate) save are present; coverage-topic gaps are
     named separately as a checklist, not silently dropped.
     """
-    from diagnostics import cached_valuation_reference, resolved_gap_reason
+    from diagnostics import (cached_valuation_reference, optional_macro_warning,
+                             report_sources_for_scope, resolved_gap_reason)
     reasons = [str(reason) for reason in result.get('partial_reasons', [])
                if reason and not resolved_gap_reason(str(reason), result)]
     # Collection gaps are partial reasons even before the runtime
@@ -331,6 +332,12 @@ def partial_summary_lines(result):
         labels = [f'{symbol} {day}' for symbol, day in dict.fromkeys(references)]
         lines += ['', '**시세 참고치** · 최신 시세를 확보하지 못해 확인된 저장 종가로 평가했습니다.',
                   '- 종목 · 종가 기준일: ' + esc(', '.join(labels))]
+    macro_sources = report_sources_for_scope(result, 'macro')
+    supplemental = [warning for warning in result.get('warnings', [])
+                    if optional_macro_warning(warning, macro_sources)]
+    if supplemental:
+        lines += ['', '**보조 거시 지표 미확보** · 항셍지수',
+                  *('- ' + esc(warning) for warning in dict.fromkeys(supplemental))]
     if not result.get('preliminary'):
         sections = result.get('section_status') or {}
         missing_prices = (sections.get('price_history') or {}).get('missing_symbols') or []

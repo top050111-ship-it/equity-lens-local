@@ -205,7 +205,14 @@ def _provider_key(provider):
 
 
 def _warning_symbol(warning, symbols):
-    for symbol in symbols or ():
+    if not isinstance(warning, str):
+        return None
+    symbols = symbols or ()
+    head = warning.split(':', 1)[0]
+    korean_alias = re.fullmatch(r'([0-9][A-Z0-9]{5})\.(?:KS|KQ)', head)
+    if korean_alias and korean_alias[1] in symbols:
+        return korean_alias[1]
+    for symbol in symbols:
         if symbol and (warning.startswith(symbol + ':') or warning.startswith(symbol + ' ')):
             return symbol
     return None
@@ -285,8 +292,7 @@ def classify_collection_warning(warning, symbols=(), *, scope='portfolio',
 # is a completed collection with the substitute source on record.
 # An unrelated success never offsets: a macro feed cannot cover a
 # portfolio quote failure, a Bank of Korea headline cannot cover a
-# KRW=X rate, and a symbol with no registered substitute (``^HSI``)
-# stays partial when its only channel fails.  Offset evidence must
+# KRW=X rate. Offset evidence must
 # also be fresh (a stale quote/indicator/news item offsets nothing)
 # and must not be a user-specified URL excerpt, whose official
 # status is unverified.  Only when every channel for that datum
@@ -428,6 +434,16 @@ def _macro_datum_evidence(head, sources):
         if series and (series in substitutes or series in equivalents):
             return source
     return None
+
+
+def optional_macro_warning(warning, sources):
+    """Report the Hang Seng gap as supplemental when core observations arrived."""
+    if not isinstance(warning, str) or not warning.startswith((
+            '^HSI: 수집 실패 (', '^HSI: 거시 지표 수집 실패 (')):
+        return False
+    return (_channel_success(sources, None, ('indicator',)) is not None
+            or any(_macro_datum_evidence(symbol, sources) is not None
+                   for symbol in _MACRO_SUBSTITUTE_SERIES))
 
 
 def _feed_publisher(name):
@@ -574,7 +590,7 @@ def collection_offset_reason(warning, symbols=(), *, scope='portfolio', sources=
     # Macro datum failure: only the same datum's substitute/equivalent
     # series, the same publisher's feed, or a GDELT search recorded
     # for that feed offsets it.  Unrelated official feeds and series
-    # do not, and a symbol with no substitute (^HSI) stays partial.
+    # do not replace the requested datum.
     if scope == 'macro' and ('실패' in text or '거부' in text or '차단' in text):
         evidence = _macro_datum_evidence(head, sources)
         if evidence is not None:
@@ -611,6 +627,8 @@ def informational_collection_warning(warning, symbols=(), *, scope='portfolio',
     informational wording, or a channel failure offset by a substitute
     channel success evidenced in ``sources``."""
     if not isinstance(warning, str) or not warning.strip():
+        return True
+    if scope == 'macro' and optional_macro_warning(warning.strip(), sources):
         return True
     if classify_collection_warning(warning, symbols, scope=scope,
                                    assume_collection=True) is None:
@@ -680,6 +698,8 @@ def build_collection_status(portfolio=None, macro=None, *, symbols=(), dossiers=
             if not isinstance(warning, str) or (scope, warning) in seen_warnings:
                 continue
             seen_warnings.add((scope, warning))
+            if scope == 'macro' and optional_macro_warning(warning, bundle.get('sources', [])):
+                continue
             symbol = _warning_symbol(warning, bundle_symbols)
             entry = classify_collection_warning(
                 warning, bundle_symbols, scope=scope,
@@ -811,6 +831,8 @@ def collection_status_for_result(result):
         entry['provider'] = str(entry.get('provider') or '기타')
         entry['reason'] = str(entry.get('reason') or '')
         entry.setdefault('warning', None)
+        if entry['scope'] == 'portfolio' and entry['symbol'] is None:
+            entry['symbol'] = _warning_symbol(entry.get('warning') or entry['reason'], symbols)
         try:
             entry['sources'] = max(0, int(entry.get('sources') or 0))
         except (TypeError, ValueError, OverflowError):
@@ -880,17 +902,24 @@ def collection_status_for_result(result):
                     marker in warning for marker in _ANALYSIS_NOTE_MARKERS):
                 continue
             add(classify_collection_warning(warning, symbols, scope='portfolio'))
+    scoped_warnings = {entry.get('warning') for entry in entries if isinstance(entry.get('warning'), str)}
     for warning in result.get('warnings') or []:
         if isinstance(warning, str) and any(
                 marker in warning for marker in _ANALYSIS_NOTE_MARKERS):
             continue
-        add(classify_collection_warning(warning, symbols, scope='portfolio'))
+        if isinstance(warning, str) and warning not in scoped_warnings:
+            scope = _infer_gap_scope(warning, symbols)
+            add(classify_collection_warning(warning, symbols if scope == 'portfolio' else (), scope=scope))
     sources = result.get('sources') or []
     # Saved-report re-judgement: a stored gap that current
     # classification treats as informational, or that a substitute
     # channel's delivered source offsets, resolves retroactively.
     # The entry stays on record as a success naming the offset; a gap
     # with no substitute evidence stays partial/failed.
+    macro_sources = report_sources_for_scope(result, 'macro')
+    portfolio_sources = report_sources_for_scope(result, 'portfolio')
+    entries = [entry for entry in entries if not (entry['scope'] == 'macro' and optional_macro_warning(
+        entry.get('warning') or entry['reason'], macro_sources))]
     for entry in entries:
         if entry['status'] == 'success':
             continue
@@ -900,9 +929,10 @@ def collection_status_for_result(result):
         # a portfolio failure through the saved-report path.
         scope = entry['scope'] if entry['scope'] in ('portfolio', 'macro') \
             else 'portfolio'
+        scope_sources = macro_sources if scope == 'macro' else portfolio_sources
         offset = collection_offset_reason(
             text, symbols if scope == 'portfolio' else (),
-            scope=scope, sources=sources)
+            scope=scope, sources=scope_sources)
         if offset is not None:
             entry['status'] = 'success'
             if '대체 채널 확보로 수집 완료' not in entry['reason']:
@@ -910,7 +940,7 @@ def collection_status_for_result(result):
             entry['offset_by'] = offset
         elif informational_collection_warning(
                 text, symbols if scope == 'portfolio' else (),
-                scope=scope, sources=sources):
+                scope=scope, sources=scope_sources):
             entry['status'] = 'success'
             entry['reason'] += ' (정보성 고지로 재분류)'
             entry['offset_by'] = '정보성 고지'
@@ -1022,6 +1052,16 @@ def _deep_companies(result):
     return [c for c in deep.get('companies', []) if isinstance(c, dict)]
 
 
+def report_sources_for_scope(result, scope):
+    sources = result.get('sources') or []
+    deep = result.get('research_v2')
+    groups = deep.get('source_groups') if isinstance(deep, dict) else None
+    if isinstance(groups, dict) and isinstance(groups.get(scope), list):
+        ids = {item for item in groups[scope] if isinstance(item, str)}
+        return [source for source in sources if isinstance(source, dict) and source.get('id') in ids]
+    return sources
+
+
 def _infer_gap_scope(text, symbols):
     """Scope of a stored gap reason when the caller does not know it.
 
@@ -1055,7 +1095,6 @@ def resolved_gap_reason(reason, result, scope=None):
     text = reason.strip()
     companies = _deep_companies(result)
     symbols = [c.get('symbol') for c in companies if c.get('symbol')]
-    sources = result.get('sources') or []
     # Attempted-empty macro link, recorded as a stage/company reason.
     macro_open = [c for c in companies if c.get('macro_status') != 'ok']
     if macro_open and all(macro_link_attempted_empty(c) for c in macro_open):
@@ -1079,6 +1118,7 @@ def resolved_gap_reason(reason, result, scope=None):
     candidates = [re.sub(r' \(정보성 고지로 재분류\)$', '', c) for c in candidates]
     judged_scope = scope if scope in ('portfolio', 'macro') \
         else _infer_gap_scope(text, symbols)
+    sources = report_sources_for_scope(result, judged_scope)
     return any(
         informational_collection_warning(
             candidate, symbols if judged_scope == 'portfolio' else (),
@@ -1087,11 +1127,13 @@ def resolved_gap_reason(reason, result, scope=None):
 
 
 def checklist_items(result):
-    """Non-blocking checklist: unmet coverage topics and
-    attempted-empty macro links.  Kept apart from blocking
-    ``missing_items``; coverage rows also remain in ``missing_items``
-    for compatibility with existing consumers."""
-    items = []
+    """List unsettled topics, empty links, and supplemental index gaps.
+
+    Coverage rows also remain in ``missing_items`` for existing consumers.
+    """
+    macro_sources = report_sources_for_scope(result, 'macro')
+    items = [{'section': 'macro_observation', 'reason': warning}
+             for warning in result.get('warnings', []) if optional_macro_warning(warning, macro_sources)]
     for company in _deep_companies(result):
         symbol = company.get('symbol', '')
         if macro_link_attempted_empty(company):

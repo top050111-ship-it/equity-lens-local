@@ -417,6 +417,7 @@ export const reportSchema=z.object({
     }).slice(0, 100), z.array(priceHistoryStatusSchema)),
   missing_items: missingItemsSchema,
   missing_items_detail: z.array(missingItemDetailSchema).max(600).optional(),
+  checklist_items: z.array(missingItemDetailSchema).max(1200).optional().catch(undefined),
   partial_reasons: z.preprocess(value => Array.isArray(value)
     ? value.filter((reason): reason is string => typeof reason === "string").slice(0, 100)
       .map(reason => reason.slice(0, 10000))
@@ -813,10 +814,15 @@ export function usageLines(report: ResearchReport): string[] {
 }
 
 export function researchMissingItems(report: ResearchReport): string[] {
+  const coverageSlots = new Map((report.missing_items_detail ?? [])
+    .filter(item => item.section === "coverage" && item.field && item.index != null)
+    .map(item => [`${item.field}:${item.index}`,
+      (item.symbol ? `${item.symbol}: ${item.reason}` : item.reason).slice(0, 300)]));
   const items = [
     ...(report.partial_reasons ?? []),
-    ...(report.missing_items ?? []),
-    ...(report.diagnostics?.missing_items ?? []),
+    ...report.missing_items.filter((item, index) => coverageSlots.get(`report:${index}`) !== item),
+    ...(report.diagnostics?.missing_items ?? [])
+      .filter((item, index) => coverageSlots.get(`diagnostics:${index}`) !== item),
     ...researchRoles.flatMap(key => report[key].missing_items),
   ];
   return [...new Set(items)];
@@ -828,13 +834,15 @@ export function groupPartialReasons(reasons: string[]): {key: string; label: str
     {key: "prices", label: "시세·가격", reasons: [] as string[]},
     {key: "fx", label: "환율", reasons: [] as string[]},
     {key: "news", label: "뉴스", reasons: [] as string[]},
+    {key: "macro", label: "거시 지표", reasons: [] as string[]},
     {key: "analysis", label: "분석", reasons: [] as string[]},
     {key: "other", label: "기타", reasons: [] as string[]},
   ];
   const byKey = Object.fromEntries(groups.map(group => [group.key, group]));
   for (const reason of new Set(reasons)) {
-    const key = /Yahoo RSS 뉴스 실패|뉴스/.test(reason) ? "news" :
-      /KRW=X|USD\/KRW|환율/.test(reason) ? "fx" :
+    const key = /KRW=X|USD\/KRW|환율/.test(reason) ? "fx" :
+      /^\^[A-Z][A-Z0-9.-]*:/.test(reason) ? "macro" :
+      /Yahoo RSS 뉴스 실패|뉴스/.test(reason) ? "news" :
       /Codex 사용량|기업 분석 실패|거시 연결 실패|모델 호출/.test(reason) ? "analysis" :
       /시세|가격|일봉|Yahoo 공급처|Nasdaq|네이버 대체/.test(reason) ? "prices" : "other";
     byKey[key].reasons.push(reason);
