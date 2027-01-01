@@ -85,6 +85,16 @@ class ScenarioCalculationTests(unittest.TestCase):
                             self.assertAlmostEqual(method[metric], growth**12 - 1, places=12)
                         self.assertEqual(method['loss_frequency'], int(growth < 1))
 
+    def test_monte_carlo_numeric_failure_preserves_rolling_and_historical_risk(self):
+        with patch('portfolio_scenarios._bootstrap_factors', side_effect=OverflowError):
+            report = self.calculate(snapshot(), {'005930': synthetic_history(180)})
+        self.assertEqual(report['status'], 'partial')
+        self.assertTrue(report['historical_risk'])
+        for row in report['horizons']:
+            self.assertEqual(row['rolling']['status'], 'ok')
+            self.assertEqual(row['monte_carlo']['status'], 'unavailable')
+            self.assertIn('계산 가능한 범위', row['monte_carlo']['reason'])
+
     def test_current_valuation_weights_drift_without_monthly_rebalancing(self):
         valued = snapshot(('005930', 'KRW', 25, 10), ('000660', 'KRW', 75, 1))
         dates = month_ends(12)

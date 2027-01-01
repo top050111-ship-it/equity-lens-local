@@ -115,7 +115,7 @@ _COLLECTION_INFO_EXACT = frozenset({
     # Summary disclosure that the displayed valuation is a reference
     # figure.  The underlying gap (unverified manual price, failed FX
     # refresh, stale quote) is always recorded as its own per-symbol /
-    # per-currency warning and keeps blocking on its own; this
+    # per-currency warning and judged on its own; this
     # sentence alone must not double-count it forever.
     '표시 평가금액은 최신 시장 시세·환율을 모두 검증한 금액이 아닌 참고치입니다.',
     '저장·가져온 평가금액의 현재 시세 또는 환율을 모두 검증할 수 없어 참고치로 표시합니다.',
@@ -129,8 +129,8 @@ _COLLECTION_INFO_PATTERNS = tuple(re.compile(pattern) for pattern in (
     # obtainable session, judged in market_sessions) is provenance,
     # not a collection gap. These patterns match only the exact
     # informational wording the producers emit for that case; the
-    # older-close wording (누락/참고치) stays partial, and any failure
-    # marker in the same string still wins above.
+    # older-close wording (누락/참고치) needs separate evidence, and
+    # any failure marker in the same string still wins above.
     r'[^\s:]+: 실시간 시세 대신 .+ · [0-9]{4}-[0-9]{2}-[0-9]{2} 완료 일봉 종가(?: 참고치)? 사용 \(.+\)\.',
     r'[^\s:]+: [0-9]{4}-[0-9]{2}-[0-9]{2} 완료 일봉 종가 기준 평가 \(.+\)',
     r'USD/KRW: 실시간 환율 대신 .+ · [0-9]{4}-[0-9]{2}-[0-9]{2} 기준환율 사용 \(.+\)\.',
@@ -321,6 +321,14 @@ def _is_user_supplied(source):
     return '사용자 지정' in str(source.get('provider') or '')
 
 
+def cached_valuation_reference(source):
+    return (isinstance(source, dict) and source.get('kind') == 'quote'
+            and source.get('completed_close') is True and source.get('fresh') is False
+            and source.get('valuation_reference') is True
+            and source.get('provider') in ('Yahoo Finance', '네이버페이 증권', '네이버페이 증권(미국)', 'Nasdaq')
+            and isinstance(source.get('session_date'), str) and bool(_source_symbols(source)))
+
+
 def _source_fresh(source):
     """Delivered evidence is current enough to offset a failure.
 
@@ -338,8 +346,7 @@ def _source_fresh(source):
     kind = source.get('kind')
     if kind in _OFFICIAL_KINDS:
         return True
-    if kind == 'quote' and source.get('completed_close') \
-            and source.get('fresh') is False:
+    if kind == 'quote' and (source.get('fresh') is False or quality.startswith('오래된 관측')):
         return False
     if kind == 'indicator' and quality:
         return quality == '최근 관측'
@@ -513,6 +520,24 @@ def collection_offset_reason(warning, symbols=(), *, scope='portfolio', sources=
     if _FALLBACK_NOTE.match(text):
         return _fallback_note_offset(text, scope, sources)
     symbol = _warning_symbol(text, symbols)
+    if scope == 'portfolio':
+        for source in sources:
+            if not cached_valuation_reference(source):
+                continue
+            ticker = symbol if symbol in _source_symbols(source) else _warning_symbol(text, _source_symbols(source))
+            if ticker is None:
+                continue
+            quote_warning = text[len(ticker) + 1:].strip()
+            close_note = (quote_warning.startswith(('실시간 시세 누락으로 ', '실시간 시세 누락; '))
+                          and '완료 일봉 종가 참고치 사용' in quote_warning)
+            if close_note or quote_warning in (
+                    '완료 일봉 종가 참고치', 'Yahoo 시세 누락으로 네이버페이 증권 시세 사용',
+                    'Yahoo 시세 누락으로 네이버페이 증권(미국) 시세 사용') or quote_warning.startswith((
+                    '대체 완료 일봉 확인 실패 (',
+                    'Yahoo chart 시세 실패 (', 'Yahoo 공급처 회로차단 중 (',
+                    '네이버 대체 시세 실패 (', '네이버 대체 시세의 응답·종목·통화·관측 시각 확인 실패',
+                    '공개 시세 시각이 오래됐거나 미확인; 완료 일봉 대체 조회.')):
+                return '검증된 저장 종가로 참고 평가 (' + str(source['session_date']) + ')'
     official = _official_symbols(sources)
     head = text.split(':', 1)[0].strip()
     # ETF/fund prospectus substitute: emitted only after the SEC
@@ -561,7 +586,9 @@ def collection_offset_reason(warning, symbols=(), *, scope='portfolio', sources=
     # Quote channel failure with a substitute quote channel success
     # for the same symbol (Yahoo <-> Naver/Nasdaq completed close).
     if symbol and ('시세 실패' in text or '공개 시세 응답 없음' in text
-                   or '공개 시세 갱신 실패' in text):
+                   or '공개 시세 갱신 실패' in text
+                   or text.startswith((f'{symbol}: Yahoo 공급처 회로차단 중 (',
+                                       f'{symbol}: 네이버 대체 시세의 응답·종목·통화·관측 시각 확인 실패'))):
         substitute = _channel_success(sources, symbol, ('quote',))
         if substitute is not None:
             return '대체 시세 채널 확보 (' + str(substitute.get('provider') or '시세') + ')'

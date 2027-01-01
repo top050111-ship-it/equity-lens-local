@@ -16,20 +16,23 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import app
 import collectors
+import server
 from broker import value_snapshot
 from common import NetworkError, evidence, now, reset_provider_gate
-from diagnostics import classify_collection_warning
+from diagnostics import classify_collection_warning, collection_offset_reason
 from market_sessions import (LONDON_FX, NEW_YORK, SEOUL,
                              completed_close_is_current,
                              last_completed_session, session_close_epoch)
-from price_history import (TOTAL_RETURN_CHART_RANGE, _cache_path,
-                           _write_cache, cached_completed_close)
+from price_history import (DEFAULT_CHART_RANGE, TOTAL_RETURN_CHART_RANGE, PriceHistoryUnavailable,
+                           _cache_path, _write_cache, cached_completed_close)
 from price_history_sources import (fetch_nasdaq, fetch_naver_quote,
                                    fetch_naver_us, fetch_completed_close_quote,
                                    NAVER_US, NASDAQ, parse_ecb_usd_krw,
                                    reset_channel_circuits)
 from research_runtime import _fred_usd_krw, refresh_public_prices
+from tests.test_research import FixtureModel, bundles
 from tests.test_transfer import config, full
 
 
@@ -127,6 +130,21 @@ class CompletedCloseFallbackTests(TestCase):
             self.assertIsNone(cached_completed_close(
                 'ACME', 'ACME', 'NASDAQ', cache_dir=directory))
 
+    def test_unnamed_naver_daily_series_is_not_a_verified_valuation_close(self):
+        moment = datetime(2026, 12, 31, 5, 24, tzinfo=timezone.utc).timestamp()
+        day = last_completed_session(NEW_YORK, moment).isoformat()
+        parsed = {'dates': [day], 'closes': [120], 'volumes': None,
+                  'currency': 'USD', 'complete_through': day}
+        with TemporaryDirectory() as directory:
+            path = _cache_path(Path(directory), 'ACME', '1y')
+            _write_cache(path, 'ACME', 'ACME', '1y', parsed, moment, NAVER_US)
+            self.assertIsNone(cached_completed_close('ACME', 'ACME', 'NASDAQ',
+                                                     cache_dir=directory, now=moment))
+            _write_cache(path, 'ACME', 'ACME', '1y', {**parsed, 'listing_identity_confirmed': True},
+                         moment, NAVER_US)
+            close = cached_completed_close('ACME', 'ACME', 'NASDAQ', cache_dir=directory, now=moment)
+            self.assertEqual(close['price'], '120')
+
     # --- end-to-end refresh ---------------------------------------------
     def _snapshot_two_positions(self):
         sample = full()
@@ -176,7 +194,7 @@ class CompletedCloseFallbackTests(TestCase):
                 classify_collection_warning(warning, assume_collection=True),
                 warning)
 
-    def test_stale_cache_close_stays_partial_and_tries_live_channel(self):
+    def test_stale_cache_close_tries_live_channel_and_keeps_fx_warning(self):
         stale_day = (last_completed_session(NEW_YORK)
                      - timedelta(days=3)).isoformat()
         closes = {
@@ -207,7 +225,112 @@ class CompletedCloseFallbackTests(TestCase):
         self.assertEqual(out['positions'][0]['price'], '118')
         gaps = [w for w in out['warnings']
                 if classify_collection_warning(w, assume_collection=True)]
-        self.assertTrue(gaps)
+        self.assertTrue(any('환율' in warning for warning in gaps))
+
+    def test_repeated_provider_outage_completes_reports_with_verified_close_cache(self):
+        original = full()
+        original['positions'][0].update(symbol='TEST', price_at='2020-01-01T00:00:00+00:00')
+        _, portfolio, macro = bundles()
+        bound = last_completed_session(NEW_YORK)
+        prior_day = next(bound - timedelta(days=n) for n in range(1, 8)
+                         if (bound - timedelta(days=n)).weekday() < 5)
+        dates = [(prior_day - timedelta(days=n)).isoformat() for n in range(220, -1, -1)
+                 if (prior_day - timedelta(days=n)).weekday() < 5]
+        parsed = {'dates': dates, 'closes': [118.0] * len(dates), 'volumes': [1000] * len(dates),
+                  'currency': 'USD', 'meta_symbol': 'TEST', 'instrument_type': 'EQUITY',
+                  'exchange_timezone': NEW_YORK, 'complete_through': dates[-1]}
+        fx_quote = evidence('Yahoo Finance', 'USD/KRW', 'https://finance.yahoo.com/quote/KRW=X/',
+                            {'regularMarketPrice': 1400, 'currency': 'KRW'}, now(),
+                            kind='quote', structured=True)
+
+        def quote(symbol, *_args, **_kwargs):
+            return ([fx_quote], []) if symbol == 'KRW=X' else ([], [f'{symbol}: Yahoo chart 시세 실패 (HTTP 429)'])
+
+        def alternate(provider, *_args, **_kwargs):
+            if provider == NAVER_US:
+                raise NetworkError(409)
+            raise NetworkError(0, category='timeout')
+
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {'EQUITY_PRICE_HISTORY_CACHE': directory}), \
+                patch('collectors._run_yahoo_worker', side_effect=quote), \
+                patch('collectors.fetch_naver_quote', side_effect=NetworkError(409)), \
+                patch('price_history_sources.fetch_alternate', side_effect=alternate), \
+                patch('price_history.fetch_alternate', side_effect=alternate), \
+                patch('price_history._default_fetch', side_effect=PriceHistoryUnavailable('HTTP 429')), \
+                patch('official_sources.collect_official', return_value=portfolio), \
+                patch('research_runtime.macro_bundle', return_value=macro):
+            cache = _cache_path(Path(directory), 'TEST', DEFAULT_CHART_RANGE)
+            _write_cache(cache, 'TEST', 'TEST', DEFAULT_CHART_RANGE, parsed,
+                         session_close_epoch(NEW_YORK, prior_day) + 30, 'Yahoo Finance chart')
+            for index in range(2):
+                with self.subTest(run=index + 1):
+                    valued = value_snapshot(refresh_public_prices(original, config()))
+                    path = app.analyze_cycle(FixtureModel(), valued, config(), Path(directory))
+                    raw = json.loads(path.with_suffix('.json').read_text())
+                    self.assertTrue(raw['complete'], raw['partial_reasons'])
+                    self.assertTrue(server.report(raw)['complete'])
+                    self.assertEqual(raw['price_history_status']['TEST']['status'], 'ok')
+                    self.assertEqual(raw['technical_analysis']['TEST']['status'], 'ok')
+                    text = path.read_text()
+                    self.assertIn('분석 단계: 완료', text)
+                    self.assertIn(f'종가 기준일: TEST {prior_day}', text)
+                    self.assertIn('대체 완료 일봉 확인 실패', text)
+            with patch('price_history.get_price_history', return_value={'status': 'missing', 'reason': '일봉 이력 없음'}):
+                path = app.analyze_cycle(FixtureModel(), valued, config(), Path(directory))
+            raw = json.loads(path.with_suffix('.json').read_text())
+            self.assertEqual(raw['collection_status']['status'], 'completed')
+            self.assertFalse(server.report(raw)['complete'])
+            self.assertIn('일봉 이력 없음', raw['partial_reasons'])
+            cache.unlink()
+            collectors.reset_yahoo_cache()
+            valued = value_snapshot(refresh_public_prices(original, config()))
+            path = app.analyze_cycle(FixtureModel(), valued, config(), Path(directory))
+            raw = json.loads(path.with_suffix('.json').read_text())
+            self.assertFalse(server.report(raw)['complete'])
+            self.assertEqual(raw['price_history_status']['TEST']['status'], 'missing')
+
+    def test_delayed_quote_reuses_current_completed_close_without_a_live_probe(self):
+        original = full()
+        original['positions'][0]['price_at'] = '2020-01-01T00:00:00+00:00'
+        previous_session = last_completed_session(NEW_YORK).isoformat()
+        close = _close('Yahoo Finance', previous_session, '121', 'USD')
+        delayed = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        quote = evidence('Yahoo Finance', 'ACME 시세', 'https://finance.yahoo.com/quote/ACME/',
+                         {'regularMarketPrice': 119, 'currency': 'USD'}, delayed,
+                         kind='quote', structured=True)
+        fx_quote = evidence('Yahoo Finance', 'USD/KRW', 'https://finance.yahoo.com/quote/KRW=X/',
+                            {'regularMarketPrice': 1400, 'currency': 'KRW'}, now(),
+                            kind='quote', structured=True)
+        with patch('research_runtime.yahoo', side_effect=lambda symbol, *_args, **_kwargs:
+                   ([fx_quote if symbol == 'KRW=X' else quote], [])), \
+                patch('research_runtime.cached_completed_close', return_value=close) as cached, \
+                patch('research_runtime.fetch_completed_close_quote') as live:
+            out = value_snapshot(refresh_public_prices(original, config()))
+        cached.assert_called_once()
+        live.assert_not_called()
+        self.assertEqual(out['positions'][0]['price'], '121')
+        self.assertEqual(out['positions'][0]['price_refresh_status'], 'completed_close')
+        self.assertTrue(all(classify_collection_warning(w, assume_collection=True) is None
+                            for w in out['warnings']))
+
+    def test_stored_close_offsets_quote_channel_failure_only_when_current(self):
+        original = full()
+        with patch('collectors.yahoo', return_value=([], [])), \
+                patch('official_sources.collect_official', return_value={'sources': [], 'warnings': [], 'dossiers': {}}):
+            for lag in (0, 2):
+                with self.subTest(lag=lag):
+                    day = (last_completed_session(NEW_YORK) - timedelta(days=lag)).isoformat()
+                    original['positions'][0].update(
+                        price_at=now(), price_source=f'Yahoo Finance · {day} 완료 일봉 종가 참고치 · 저장 수량 기준',
+                        price_url='https://finance.yahoo.com/quote/ACME/', price_refresh_status='completed_close',
+                        price_session_date=day, price_session_zone=NEW_YORK,
+                        price_close_fetched_at=day + 'T22:00:00+00:00')
+                    bundle = collectors.portfolio_bundle(value_snapshot(original), config())
+                    self.assertIs(bundle['sources'][0]['fresh'], lag == 0)
+                    for warning in ('ACME: Yahoo 공급처 회로차단 중 (HTTP 429)',
+                                    'ACME: 네이버 대체 시세의 응답·종목·통화·관측 시각 확인 실패'):
+                        offset = collection_offset_reason(warning, ['ACME'], sources=bundle['sources'])
+                        self.assertEqual(bool(offset), lag == 0, warning)
 
     def test_no_cache_and_live_failure_retains_saved_price(self):
         def worker(symbol, news_count, *, news_only=False):

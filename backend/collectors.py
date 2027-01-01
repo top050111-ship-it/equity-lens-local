@@ -22,8 +22,9 @@ from defusedxml import ElementTree as ET
 from common import (NetworkError, evidence, plain, now, stamp, age_seconds, decimal,
                     freshness, provider_gate)
 from common import request as _transport_request
-from broker import yahoo_symbol
-from price_history import cached_completed_close
+from broker import fresh_completed_close_position, yahoo_symbol
+from market_sessions import NEW_YORK, SEOUL, last_completed_session
+from price_history import COMPLETED_CLOSE_MAX_LAG_DAYS, cached_completed_close
 from price_history_sources import (NAVER_KR, NAVER_US, NASDAQ, fetch_naver_quote,
                                    reset_channel_circuits)
 
@@ -1496,7 +1497,8 @@ def _symbol_news_fallback(sources, warnings, failures, lookback_hours):
 
 
 def portfolio_bundle(snapshot, config):
-    sources, warnings = [], list(snapshot['warnings'])
+    valuation_warnings = list(snapshot['warnings'])
+    sources, warnings = [], list(valuation_warnings)
     jobs = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         for p in snapshot['positions']:
@@ -1505,7 +1507,7 @@ def portfolio_bundle(snapshot, config):
             recorded = str(p.get('price_source') or '')
             base = recorded.removesuffix(' · 저장 수량 기준')
             close_reference = re.fullmatch(
-                r'(네이버페이 증권(?:\(미국\))?|Nasdaq|Yahoo Finance) · [0-9]{4}-[0-9]{2}-[0-9]{2} 완료 일봉 종가 참고치',
+                r'(네이버페이 증권(?:\(미국\))?|Nasdaq|Yahoo Finance) · ([0-9]{4}-[0-9]{2}-[0-9]{2}) 완료 일봉 종가 참고치',
                 base)
             provider = close_reference.group(1) if close_reference else base
             public_hosts = {'Yahoo Finance': {'finance.yahoo.com'},
@@ -1526,12 +1528,31 @@ def portfolio_bundle(snapshot, config):
                 except ValueError:
                     source_url = None
             if source_url and stamp(p.get('price_at')) and decimal(p.get('price')) > 0:
-                sources.append(evidence(provider, p['symbol'] + ' 시세', source_url,
+                quote_source = evidence(provider, p['symbol'] + ' 시세', source_url,
                                         f"{p['price']} {p['currency']}; {recorded}",
                                         p.get('price_at'), kind='quote', symbols=[p['symbol']],
                                         quality=p['price_quality'],
                                         content_scope=('완료 일봉 종가; 시각은 정규장 마감 참고 기준, 실제 체결시각 미제공'
-                                                       if close_reference else '저장 시세 관측값')))
+                                                       if close_reference else '저장 시세 관측값'))
+                if close_reference:
+                    session_date = close_reference.group(2)
+                    quote_source.update(completed_close=True, session_date=session_date,
+                                        fresh=session_date == p.get('price_session_date')
+                                        and fresh_completed_close_position(p))
+                    zone = p.get('price_session_zone')
+                    if (p.get('price_refresh_status') == 'completed_close'
+                            and p.get('price_close_cached') is True
+                            and session_date == p.get('price_session_date')
+                            and zone in (NEW_YORK, SEOUL) and stamp(p.get('price_close_fetched_at'))):
+                        close_at = stamp(session_date + 'T00:00:00+00:00')
+                        bound = last_completed_session(zone)
+                        if (not quote_source['fresh'] and close_at and close_at.weekday() < 5
+                                and 0 <= (bound - close_at.date()).days <= COMPLETED_CLOSE_MAX_LAG_DAYS):
+                            quote_source['valuation_reference'] = True
+                            quote_source['content_scope'] += ' · 확인된 캐시 종가로 평가한 참고치'
+                elif p.get('price_refresh_status') == 'failed':
+                    quote_source['fresh'] = False
+                sources.append(quote_source)
             try:
                 symbol = yahoo_symbol(p, config.get('yahoo_overrides'))
                 jobs[pool.submit(_labeled, yahoo, symbol, allow_naver=naver_matches_position(p, symbol), market=p.get('market'), asset_type=p.get('asset_type'))] = (symbol, p['symbol'], p.get('name'))
@@ -1560,7 +1581,8 @@ def portfolio_bundle(snapshot, config):
     sources.extend(official['sources'])
     warnings.extend(official['warnings'])
     return dict(sources=filter_evidence(sources, config['news_lookback_hours'], warnings), warnings=warnings,
-                dossiers=official['dossiers'], research_settings=config.get('research', {}),
+                dossiers=official['dossiers'], valuation_warnings=valuation_warnings,
+                research_settings=config.get('research', {}),
                 collected_at=now(), coverage='SEC·DART 공시 재무/본문 발췌, 코드 계산, 시세 및 뉴스 요약; 누락은 종목별 표시')
 
 
