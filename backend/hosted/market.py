@@ -5,7 +5,7 @@ from calendar import monthrange
 from datetime import date, timedelta
 from math import sin
 
-from common import evidence
+from common import evidence, stamp
 from price_history import YAHOO_SOURCE
 from .portfolio import SYNTHETIC_SOURCE
 
@@ -358,6 +358,11 @@ class RealMarket(MarketData):
             records = recent_records(records)
             out["sources"] += financial_evidence(
                 records, symbol, out.get("cik"))
+            if out.get("eps_listing_confirmed") and any(
+                    record["metric"] == "basic_eps" for record in records):
+                quote = self._cached_valuation_quote(row, at)
+                if quote:
+                    out["sources"].append(quote)
             metrics, calcs = compute_metrics(records, symbol, out["warnings"])
             out["sources"] += calcs
             out["sources"] += financial_summaries(records, symbol)
@@ -415,6 +420,38 @@ class RealMarket(MarketData):
         return portfolio, macro
 
     # -- daily prices ---------------------------------------------------
+    def _cached_valuation_quote(self, position, at):
+        """Reuse a completed raw close without adding a live price request."""
+        if not self.settings.price_configured or "yahoo" not in self.settings.price_providers:
+            return None
+        symbol, ticker = position["symbol"], _yahoo_symbol_for(position)
+        cutoff = stamp(at)
+        if cutoff is None:
+            return None
+        now_epoch = self.now_fn()
+        candidates = []
+        for chart_range in (DEFAULT_CHART_RANGE, TOTAL_RETURN_CHART_RANGE):
+            bars = self._cached_series(YAHOO_SOURCE, symbol, ticker, chart_range,
+                                       position["market"], now_epoch)
+            if (not bars or bars.get("meta_symbol") != ticker
+                    or bars.get("currency") != position["currency"]
+                    or bars.get("instrument_type") != "EQUITY"):
+                continue
+            day = bars["dates"][-1]
+            close_at = session_close_epoch(bars["exchange_timezone"], day)
+            if close_at <= min(bars["fetched_at"], cutoff.timestamp()):
+                candidates.append((close_at, day, bars["closes"][-1], chart_range))
+        if not candidates:
+            return None
+        close_at, day, price, chart_range = max(candidates, key=lambda row: row[0])
+        if any(row[0] == close_at and row[2] != price for row in candidates):
+            return None
+        return evidence(YAHOO_SOURCE, f"{symbol} 완료 일봉 종가", chart_url(ticker, chart_range),
+                        {"regularMarketPrice": price, "currency": position["currency"], "listing_symbol": ticker},
+                        datetime.fromtimestamp(close_at, timezone.utc).isoformat(), kind="quote", structured=True,
+                        symbols=[symbol], completed_close=True, session_date=day, valuation_reference=True,
+                        content_scope="공유 캐시에서 확인한 완료 일봉 일반 종가 · 정규장 마감 기준")
+
     def _price_key(self, provider, symbol, yahoo_symbol, chart_range):
         # FX v2 persisted already-parsed New York date labels; a
         # timezone change on read cannot recover the original day.

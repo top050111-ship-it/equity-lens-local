@@ -16,6 +16,8 @@ from pydantic import Field
 from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from portfolio_scenarios import rolling_scenario
+from research_render import render_deep_report
 from .identity import Identity, digest, verify_any
 from .observability import AlertDispatcher, evaluate_alerts, log_event
 from .jobs import Queue, periods, show_job, usage_in
@@ -186,7 +188,22 @@ class GlobalCapsInput(StrictModel):
 
 
 def public_report(row):
-    return {key: row[key] for key in ("id", "revision", "created_at", "snapshot", "basic", "summary", "deep")}
+    packet = {key: row[key] for key in ("id", "revision", "created_at", "snapshot", "basic", "summary", "deep")}
+    basic = packet["basic"]
+    if (scenario := rolling_scenario(basic.get("scenario"))) is not None:
+        packet["basic"] = {**basic, "scenario": scenario}
+    deep = packet["deep"]
+    if isinstance(deep, dict) and isinstance(deep.get("report"), dict):
+        original = deep["report"].get("portfolio_scenarios")
+        scenario = rolling_scenario(original)
+        if scenario is not None and scenario is not original:
+            report = {**deep["report"], "portfolio_scenarios": scenario}
+            packet["deep"] = {**deep, "report": report}
+            try:
+                packet["deep"]["markdown"] = render_deep_report(report, packet["snapshot"])
+            except (KeyError, TypeError, ValueError):
+                pass  # Older snapshots can lack fields needed to regenerate Markdown.
+    return packet
 
 
 def device_label(user_agent: str | None) -> str:
@@ -656,7 +673,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             existing = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"],
                                   REPORTS.c.revision == revision)).mappings().one_or_none()
             if existing:
-                return storage.decode_report(existing)
+                return public_report(storage.decode_report(existing))
             row = db.execute(select(PORTFOLIOS.c.data).where(PORTFOLIOS.c.owner_id == member["id"],
                                                                PORTFOLIOS.c.revision == revision)).scalar_one_or_none()
             if row is None:
@@ -670,7 +687,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             existing = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"],
                                   REPORTS.c.revision == revision)).mappings().one_or_none()
             if existing:
-                return storage.decode_report(existing)
+                return public_report(storage.decode_report(existing))
             if db.scalar(select(func.count()).select_from(REPORTS).where(REPORTS.c.owner_id == member["id"])) >= MAX_REPORTS:
                 raise Rejected(409, "report_limit")
             rate_check("report", principal, member["id"], REPORT_LIMITS)
@@ -707,8 +724,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     def read_report(report_id: UUID, request: Request, principal: Identity = Depends(identity)):
         with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
-            return storage.decode_report(
-                storage.owned(db, REPORTS, member["id"], str(report_id)))
+            return public_report(storage.decode_report(
+                storage.owned(db, REPORTS, member["id"], str(report_id))))
 
     @app.post(PREFIX + "/reports/{report_id}/export/{fmt}")
     def download_report(report_id: UUID, fmt: Literal["md", "json"], body: ExportConfirm,
@@ -719,8 +736,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         # is known to succeed, re-checked under the write gate.
         with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal)
-            report = storage.decode_report(
-                storage.owned(db, REPORTS, member["id"], str(report_id)))
+            report = public_report(storage.decode_report(
+                storage.owned(db, REPORTS, member["id"], str(report_id))))
         filename = f"equity-lens-{report_id}.{fmt}"
         response = (attachment(filename, render_report(report), "text/markdown")
                     if fmt == "md" else attachment(filename, report))
@@ -778,7 +795,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         with storage.transaction(read_only=True) as db:
             member = owner(db, request, principal, data_rights=True)
             owned_reports = db.execute(select(REPORTS).where(REPORTS.c.owner_id == member["id"])).mappings()
-            reports = [storage.decode_report(row) for row in owned_reports]
+            reports = [public_report(storage.decode_report(row)) for row in owned_reports]
             owned_jobs = db.execute(select(JOBS).where(JOBS.c.owner_id == member["id"])).mappings()
             jobs = [show_job(row) for row in owned_jobs]
             portfolio = db.execute(select(PORTFOLIOS.c.revision, PORTFOLIOS.c.data).where(

@@ -1,6 +1,6 @@
 import { Download, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { PortfolioReview, HistoricalRisk } from "../components/portfolio-review";
+import { PortfolioReview, HistoricalRisk, IssuerInputs } from "../components/portfolio-review";
 import { collectionDiagnosticLines, crossReviewDiagnosticLines,
   sourceNatureLabel, type CollectionStatus, type PortfolioScenarios,
   type ResearchCompany } from "@/lib/data";
@@ -62,19 +62,18 @@ function Distribution({method, reason}: {method: Method; reason: string | null})
   if (method.status !== "ok") return <><strong>계산 불가</strong><small>{method.reason || reason || "검증된 이력이 부족합니다."}</small></>;
   return <><strong>중앙값 {percent(method.median * 100)}</strong>
     <small>P10 {percent(method.p10 * 100)} · P90 {percent(method.p90 * 100)}</small>
-    <small>손실 비율 {percent(method.loss_frequency * 100)} · 표본 {method.sample_count.toLocaleString("ko-KR")}</small></>;
+    <small>과거 구간 중 손실 비율 {percent(method.loss_frequency * 100)} · {method.sample_count.toLocaleString("ko-KR")}구간</small></>;
 }
 
 function Scenarios({data}: {data: PortfolioScenarios}) {
   return <section className="card">
-    <div className="card-title"><h2>수익률 시나리오</h2><span className="tag">{data.currency}</span></div>
+    <div className="card-title"><h2>포트폴리오 과거 롤링 시뮬레이션</h2><span className="tag">{data.currency}</span></div>
     <HistoricalRisk rows={data.historical_risk}/>
-    <p>완료된 공통 월말 관측을 사용합니다. 과거 롤링과 모의 경로의 분포를 각각 표시합니다.</p>
-    <div className="table-wrap"><table className="scenarios"><thead><tr><th>기간</th><th>과거 롤링</th><th>몬테카를로</th></tr></thead>
-      <tbody>{data.horizons.map(row => <tr key={row.months}><th>{row.months / 12}년
+    <p>공통 월말 관측으로 한 달 간격의 과거 수익률 구간을 계산합니다. 서로 겹치는 구간은 독립 표본이 아닙니다.</p>
+    <div className="table-wrap"><table className="scenarios"><thead><tr><th scope="col">기간</th><th scope="col">과거 수익률 분포</th></tr></thead>
+      <tbody>{data.horizons.map(row => <tr key={row.months}><th scope="row">{row.months / 12}년
         <small>{row.return_basis === "cumulative" ? "누적" : "연환산"}</small></th>
         <td><Distribution method={row.rolling} reason={data.reason}/></td>
-        <td><Distribution method={row.monte_carlo} reason={data.reason}/></td>
       </tr>)}</tbody></table></div>
     {data.history_start && <p className="muted">공통 관측 {data.history_start}~{data.history_end} · {data.history_months}개월</p>}
     {data.coverage_pct !== null && <p className="muted">확인된 이력 비중 {percent(data.coverage_pct)}</p>}
@@ -108,6 +107,7 @@ function Deep({value}: {value: NonNullable<SavedReport["deep"]>}) {
         <p key={line} className="muted">{line}</p>)}
     </div>}
     <PortfolioReview raw={data.research_v2?.portfolio_review}/>
+    <IssuerInputs companies={data.research_v2?.companies}/>
     <div className="analysis-grid">
       {(["portfolio", "macro", "synthesis"] as const).map((key, index) => <article key={key}>
         <h3>{["기업·포트폴리오", "독립 거시", "종합 리서치"][index]}</h3>

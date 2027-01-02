@@ -406,6 +406,30 @@ class SharedCacheTests(Stage3Case):
 
 
 class PriceTests(Stage3Case):
+    def test_valuation_uses_ordinary_close_from_verified_cache_only(self):
+        day = date(2026, 12, 18)
+        at = datetime(2026, 12, 18, 22, tzinfo=timezone.utc)
+        payload = yahoo_payload(end=day, days=3)
+        bar = payload['chart']['result'][0]['indicators']
+        bar['adjclose'] = [{'adjclose': [70, 71, 72]}]
+        calls = []
+
+        def transport(url, **kwargs):
+            calls.append(url)
+            return payload
+
+        market = self.market(transport, now_fn=at.timestamp)
+        position = {'symbol': 'ACME', 'market': 'NASDAQ', 'currency': 'USD'}
+        with patch('hosted.public_data.epoch', lambda: int(at.timestamp())):
+            self.assertIsNone(market._cached_valuation_quote(position, at.isoformat()))
+            history = market.daily('ACME', yahoo_symbol='ACME', market='NASDAQ')
+            self.assertEqual(history['status'], 'ok')
+            quote = market._cached_valuation_quote(position, at.isoformat())
+            self.assertEqual(json.loads(quote['content'])['regularMarketPrice'], 102)
+            self.assertEqual(quote['session_date'], day.isoformat())
+            self.assertIsNone(market._cached_valuation_quote(position, (at - timedelta(hours=2)).isoformat()))
+        self.assertEqual(len(calls), 1)
+
     def test_partial_bar_excluded_and_final_close_refetched(self):
         # Friday 2026-12-18 10:00 New York: Thursday is the last
         # completed session, Friday's bar is still partial.

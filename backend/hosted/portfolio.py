@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from broker import value_snapshot
 from common import NetworkError
-from portfolio_scenarios import ScenarioSettings, calculate_scenarios, scenario_report
+from portfolio_scenarios import calculate_scenarios, scenario_report
 from research_render import portfolio_scenario_summary
 
 from .terms import DISCLAIMER
@@ -19,7 +19,6 @@ from .terms import DISCLAIMER
 MARKETS = {"KOSPI", "KOSDAQ", "NYSE", "NASDAQ", "AMEX"}
 NUMERIC = Annotated[Decimal, Field(gt=0, max_digits=24, decimal_places=10, allow_inf_nan=False)]
 PERCENT = Annotated[Decimal, Field(gt=0, le=100, max_digits=14, decimal_places=10, allow_inf_nan=False)]
-SCENARIO_SETTINGS = ScenarioSettings(paths=400)
 SYNTHETIC_SOURCE = "합성 가격 이력"
 
 
@@ -97,15 +96,13 @@ def basic_report(snapshot, history_source, at: str):
     positions = snapshot["positions"]
     weights = sorted((row["weight_pct"] for row in positions), reverse=True)
     if snapshot["calculated_equity_value_krw"] is None:
-        scenario = scenario_report(snapshot, at, reason="전체 원화 평가금액이 없어 수익률 시나리오를 계산할 수 없습니다.",
-                                   settings=SCENARIO_SETTINGS)
+        scenario = scenario_report(snapshot, at, reason="전체 원화 평가금액이 없어 롤링 수익률을 계산할 수 없습니다.")
     else:
         try:
             histories, fx, source = history_source.scenarios(snapshot, at)
-            scenario = calculate_scenarios(snapshot, histories, fx, at, SCENARIO_SETTINGS, trusted_source=source)
+            scenario = calculate_scenarios(snapshot, histories, fx, at, trusted_source=source)
         except (NetworkError, TimeoutError, ValueError, OSError, TypeError, KeyError):
-            scenario = scenario_report(snapshot, at, reason="시세 또는 환율 이력을 확인할 수 없습니다.",
-                                       settings=SCENARIO_SETTINGS)
+            scenario = scenario_report(snapshot, at, reason="시세 또는 환율 이력을 확인할 수 없습니다.")
     return {"as_of": snapshot["as_of"], "report_at": at, "valuation_source": "사용자 입력",
             "total_krw": snapshot["calculated_equity_value_krw"], "position_count": len(positions),
             "top_symbol": max(positions, key=lambda row: row["weight_pct"])["symbol"],

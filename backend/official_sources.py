@@ -612,6 +612,9 @@ class SEC:
             payload = self.get(SEC_BASE + "/submissions/CIK" + cik + ".json")
             if str(payload.get("cik", "")).lstrip("0") != str(int(cik)):
                 raise OfficialError("SEC", "SUBMISSIONS_CIK_MISMATCH")
+            tickers = payload.get('tickers')
+            out['eps_listing_confirmed'] = (isinstance(tickers, list) and tickers == [symbol]
+                                            and cfg.get('issuer_symbol', symbol) == symbol)
             recent = payload.get("filings", {}).get("recent", {})
             rows = []
             for i, form in enumerate(recent.get("form", [])):
@@ -904,6 +907,8 @@ class DART:
     def collect(self, symbol, cfg):
         corp = self.resolve(cfg.get("issuer_symbol", symbol), cfg.get("corp_code"))
         out = {"sources": [], "records": [], "warnings": [], "filings": [], "corp_code": corp}
+        out['eps_listing_confirmed'] = (symbol.endswith('0') and cfg.get('issuer_symbol', symbol) == symbol
+                                        and not cfg.get('corp_code'))
         try:
             regular, cut = self.listing(corp, True)
         except Exception as exc:

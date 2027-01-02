@@ -12,7 +12,7 @@ import server
 from broker import Toss, value_snapshot
 from common import NetworkError
 from manual_portfolio import ManualInput, save_manual
-from portfolio_scenarios import FX_SYMBOL, ScenarioSettings, _bootstrap_factors, calculate_scenarios
+from portfolio_scenarios import FX_SYMBOL, ScenarioSettings, calculate_scenarios, rolling_scenario
 from price_history import (DEFAULT_CHART_RANGE, TOTAL_RETURN_CHART_RANGE, YAHOO_SOURCE,
                            PriceHistoryUnavailable, get_price_history)
 from tests.test_agents_quality import M, P, Stub
@@ -21,7 +21,7 @@ from tests.test_transfer import config, full
 
 VALUATION_AT = '2025-02-01T00:00:00+00:00'
 REPORT_AT = '2025-02-01T00:03:00+00:00'
-SETTINGS = ScenarioSettings(paths=32)
+SETTINGS = ScenarioSettings()
 
 
 def month_ends(returns, end=date(2025, 1, 31)):
@@ -78,38 +78,38 @@ class ScenarioCalculationTests(unittest.TestCase):
                 self.assertEqual(report['currency'], 'KRW')
                 for row in report['horizons']:
                     self.assertEqual(row['return_basis'], 'cumulative' if row['months'] == 12 else 'cagr')
-                    self.assertEqual(row['rolling']['sample_count'], 181 - row['months'])
-                    self.assertEqual(row['monte_carlo']['sample_count'], SETTINGS.paths)
-                    for method in (row['rolling'], row['monte_carlo']):
-                        for metric in ('median', 'p10', 'p90'):
-                            self.assertAlmostEqual(method[metric], growth**12 - 1, places=12)
-                        self.assertEqual(method['loss_frequency'], int(growth < 1))
+                    rolling = row['rolling']
+                    self.assertEqual(rolling['sample_count'], 181 - row['months'])
+                    for metric in ('median', 'p10', 'p90'):
+                        self.assertAlmostEqual(rolling[metric], growth**12 - 1, places=12)
+                    self.assertEqual(rolling['loss_frequency'], int(growth < 1))
 
-    def test_monte_carlo_numeric_failure_preserves_rolling_and_historical_risk(self):
-        with patch('portfolio_scenarios._bootstrap_factors', side_effect=OverflowError):
-            report = self.calculate(snapshot(), {'005930': synthetic_history(180)})
-        self.assertEqual(report['status'], 'partial')
-        self.assertTrue(report['historical_risk'])
-        for row in report['horizons']:
-            self.assertEqual(row['rolling']['status'], 'ok')
-            self.assertEqual(row['monte_carlo']['status'], 'unavailable')
-            self.assertIn('계산 가능한 범위', row['monte_carlo']['reason'])
+    def test_legacy_distributions_are_projected_without_recalculating_returns(self):
+        for observed, status in ((60, 'partial'), (34, 'unavailable'), (143, 'completed')):
+            with self.subTest(observed=observed):
+                report = self.calculate(snapshot(), {'005930': synthetic_history(observed)})
+                legacy = {**report, 'version': 1, 'status': 'completed',
+                          'settings': {**report['settings'], 'paths': 4000, 'seed': 2026},
+                          'assumptions': ['몬테카를로 모의 결과'],
+                          'horizons': [{**row, 'monte_carlo': {'status': 'ok'}} for row in report['horizons']]}
+                projected = rolling_scenario(legacy)
+                self.assertEqual(projected['status'], status)
+                self.assertEqual(projected, report)
+                self.assertEqual(legacy['version'], 1)
 
     def test_current_valuation_weights_drift_without_monthly_rebalancing(self):
         valued = snapshot(('005930', 'KRW', 25, 10), ('000660', 'KRW', 75, 1))
         dates = month_ends(12)
         prices = {'005930': daily_history(dates, [100, 200] + [400] * 11),
                   '000660': daily_history(dates, [100, 50] + [25] * 11)}
-        settings = ScenarioSettings(paths=4, block_months=12, min_rolling_windows=1,
-                                    min_bootstrap_months=(12, 60, 144))
-        row = self.calculate(valued, prices, settings=settings)['horizons'][0]
-        for method in (row['rolling'], row['monte_carlo']):
-            self.assertAlmostEqual(method['median'], 0.25 * 4 + 0.75 * 0.25 - 1)
-            self.assertEqual(method['loss_frequency'], 0)
+        settings = ScenarioSettings(min_rolling_windows=1)
+        rolling = self.calculate(valued, prices, settings=settings)['horizons'][0]['rolling']
+        self.assertAlmostEqual(rolling['median'], 0.25 * 4 + 0.75 * 0.25 - 1)
+        self.assertEqual(rolling['loss_frequency'], 0)
 
     def test_distribution_uses_terminal_loss_and_interpolated_percentiles(self):
         history = daily_history(month_ends(13), [100] + [200] * 12 + [100])
-        settings = ScenarioSettings(paths=4, min_rolling_windows=2)
+        settings = ScenarioSettings(min_rolling_windows=2)
         rolling = self.calculate(snapshot(), {'005930': history}, settings=settings)['horizons'][0]['rolling']
         self.assertEqual(rolling['sample_count'], 2)
         self.assertEqual(rolling['loss_frequency'], 0.5)
@@ -125,7 +125,7 @@ class ScenarioCalculationTests(unittest.TestCase):
         prices = daily_history([*dates, '2025-01-15', '2025-02-01', '2025-02-28'],
                                [100] * 12 + [110, 500, 500, 900], currency='USD', ticker='ACME')
         report = self.calculate(snapshot(('ACME', 'USD', 100, 1)), {'ACME': prices}, fx,
-                                ScenarioSettings(paths=4, min_rolling_windows=1))
+                                ScenarioSettings(min_rolling_windows=1))
         self.assertEqual(report['last_completed_month'], '2025-01')
         self.assertEqual((report['history_start'], report['history_end'], report['history_months']), ('2024-01', '2025-01', 12))
         self.assertEqual(report['price_sources'][0]['last_date'], '2025-01-31')
@@ -173,15 +173,7 @@ class ScenarioCalculationTests(unittest.TestCase):
         self.assertEqual(result["status"], "unavailable")
         self.assertIn("런던 기준 관측일", result["fx_source"]["reason"])
 
-    def test_bootstrap_seed_reproduces_whole_vectors_and_contiguous_blocks(self):
-        rows = [(2.0, 0.5), (0.5, 2.0)] * 8
-        settings = ScenarioSettings(block_months=2, paths=32, seed=11)
-        draw = list(_bootstrap_factors(rows, 3, settings))
-        self.assertEqual(draw, list(_bootstrap_factors(rows, 3, settings)))
-        self.assertEqual(set(draw), {(2.0, 0.5), (0.5, 2.0)})
-        self.assertEqual(set(_bootstrap_factors(rows, 4, settings)), {(1.0, 1.0)})
-        self.assertNotEqual(draw, list(_bootstrap_factors(rows, 3, ScenarioSettings(block_months=2, paths=32, seed=12))))
-
+    def test_rolling_reproduces_the_same_distribution_for_fixed_history(self):
         prices = synthetic_history(60)
         prices['adjusted_closes'] = [100 + (i % 4) * 10 + i for i in range(61)]
         self.assertEqual(self.calculate(snapshot(), {'005930': prices}), self.calculate(snapshot(), {'005930': prices}))
@@ -198,16 +190,6 @@ class ScenarioCalculationTests(unittest.TestCase):
                     self.assertEqual(rolling['sample_count'], count)
                     self.assertEqual('p10' in rolling, expected == 'ok')
                     self.assertEqual('loss_frequency' in rolling, expected == 'ok')
-
-    def test_bootstrap_history_minima_and_long_window_note(self):
-        for index, minimum in enumerate((36, 60, 144)):
-            short = self.calculate(snapshot(), {'005930': synthetic_history(minimum - 1)})['horizons'][index]['monte_carlo']
-            self.assertEqual(short['status'], 'insufficient_history')
-            self.assertEqual(short['sample_count'], 0)
-            enough = self.calculate(snapshot(), {'005930': synthetic_history(minimum)})['horizons'][index]['monte_carlo']
-            self.assertEqual(enough['status'], 'ok')
-            if index:
-                self.assertIn('블록 반복 가정', enough['note'])
 
     def test_new_listing_caps_common_history_without_omitting_it(self):
         valued = snapshot(('005930', 'KRW', 60, 2), ('000660', 'KRW', 40, 1))
@@ -240,7 +222,7 @@ class ScenarioCalculationTests(unittest.TestCase):
         self.assertEqual(report['coverage_pct'], 60)
         self.assertIn('2025-01', report['fx_source']['reason'])
         self.assertEqual(report['status'], 'unavailable')
-        self.assertTrue(all(row['monte_carlo']['status'] == 'unavailable' for row in report['horizons']))
+        self.assertTrue(all(row['rolling']['status'] == 'unavailable' for row in report['horizons']))
 
     def test_incomplete_or_unverified_valuation_cannot_be_renormalized(self):
         prices = {'005930': synthetic_history(180)}
@@ -357,10 +339,10 @@ class ScenarioReportTests(unittest.TestCase):
         self.assertLess(packet['technical_analysis']['005930']['data_points'], raw['history_months'])
         self.assertEqual(server.report(packet)['portfolio_scenarios'], raw)
         text = (self.output / 'latest_report.md').read_text()
-        self.assertLess(text.index('## 최종 종합 분석'), text.index('### 포트폴리오 수익률 시나리오'))
-        self.assertLess(text.index('### 포트폴리오 수익률 시나리오'), text.index('## 에이전트 1'))
+        self.assertLess(text.index('## 최종 종합 분석'), text.index('### 포트폴리오 과거 롤링 시뮬레이션'))
+        self.assertLess(text.index('### 포트폴리오 과거 롤링 시뮬레이션'), text.index('## 에이전트 1'))
         self.assertIn('| 10년 연환산(CAGR) | 중앙값 12.68%', text)
-        self.assertIn('모델 경로 중 손실 비율', text)
+        self.assertIn('과거 구간 중 손실 비율', text)
 
     def test_price_failure_saves_partial_existing_report_and_explains_unavailability(self):
         source = self.output / 'frozen_portfolio.json'
@@ -379,7 +361,7 @@ class ScenarioReportTests(unittest.TestCase):
         self.assertIn('가격 공급 조회 실패 (NetworkError)', packet['portfolio_scenarios']['price_sources'][0]['reason'])
         text = (self.output / 'latest_report.md').read_text()
         self.assertIn('가격 공급 조회 실패 (NetworkError)', text)
-        self.assertIn('| 1년 누적 | 계산 불가 | 계산 불가 |', text)
+        self.assertIn('| 1년 누적 | 계산 불가 |', text)
 
     def test_disabled_scenario_keeps_short_technical_path(self):
         valued = snapshot(('ACME', 'USD', 100, 1))
@@ -415,8 +397,8 @@ class ScenarioReportTests(unittest.TestCase):
             path = app.analyze_cycle(FixtureModel(), valued, config(), self.output)
         text = path.read_text()
         self.assertIn('공시 기반 심층 리서치', text)
-        self.assertLess(text.index('분석 단계'), text.index('## 포트폴리오 수익률 시나리오'))
-        self.assertLess(text.index('## 포트폴리오 수익률 시나리오'), text.index('## 전회 대비 새 공시'))
+        self.assertLess(text.index('분석 단계'), text.index('## 포트폴리오 과거 롤링 시뮬레이션'))
+        self.assertLess(text.index('## 포트폴리오 과거 롤링 시뮬레이션'), text.index('## 전회 대비 새 공시'))
         self.assertIn('| 5년 연환산(CAGR) | 중앙값 12.68%', text)
 
     def test_calculation_failure_does_not_discard_technical_results(self):

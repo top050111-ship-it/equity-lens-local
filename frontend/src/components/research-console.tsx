@@ -10,7 +10,7 @@ import {Empty,EmptyHeader,EmptyTitle,EmptyDescription} from "@/components/ui/emp
 import {Skeleton} from "@/components/ui/skeleton";
 import {Toaster,toast} from "sonner";
 import {FinancialEvidence,FindingText} from "./report-evidence";
-import {PortfolioReview,HistoricalRisk} from "./portfolio-review";
+import {PortfolioReview,HistoricalRisk,IssuerInputs} from "./portfolio-review";
 import {PortfolioScenariosSection} from "./portfolio-scenarios";
 import {TechnicalAnalysisSection} from "./technical-analysis";
 import {AppShell} from "./app-shell";
@@ -266,6 +266,7 @@ export function ResearchConsole({demo=false,user}:{demo?:boolean,user?:string}){
    {r&&<div className="px-4 pt-4"><SectionDiagnosticsPanel report={r}/></div>}
    <Tabs value={role} onValueChange={v=>setRole(v as Role)}><TabsList variant="line" className="report-tabs">{agentRoles.map(key=><TabsTrigger key={key} value={key}>{labels[key].number} {labels[key].tab}</TabsTrigger>)}</TabsList>{researchRoles.map(key=><TabsContent key={key} value={key} className="report-content">{r?<><div className="summary-box"><span className="micro-label">{r[key].status==="failed"?"ANALYSIS UNAVAILABLE":"RESEARCH BRIEF"}{demo&&" · DEMO"}</span><p className="whitespace-pre-line">{r[key].report.summary}</p></div>
     {key==="portfolio"&&<PortfolioReview raw={r.research_v2?.portfolio_review} onSource={setSourceIds}/>}
+    {key==="portfolio"&&<IssuerInputs companies={r.research_v2?.companies} onSource={setSourceIds}/>}
     {key==="synthesis"&&r.portfolio_scenarios&&<>
       {!!r.research_v2?.link_repair&&<p>과거 경로와 시나리오는 복구 전 보고서 비중 기준입니다.</p>}
       <HistoricalRisk rows={r.portfolio_scenarios.historical_risk}/>

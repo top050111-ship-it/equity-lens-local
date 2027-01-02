@@ -15,6 +15,7 @@ from agents import EvidenceQuote, EvidenceReview, Finding, Report, ReviewDecisio
 from evidence_grounding import prohibited_expression_issues
 from deep_research import Insight, ResearchDraft, coverage, run_deep_research, validate_deep_result
 from research_render import render_deep_report
+from portfolio_scenarios import rolling_scenario
 from research_runtime import record_section_status, run_technical_agent
 
 from .jobs import StopWork
@@ -688,13 +689,13 @@ def deep_report(snapshot, base, market, call, deadline=None,
                     # call/quota ceiling, ...) names itself here even
                     # when the price deadline has not been reached.
                     _merge_stop_work_reasons(result)
-            result["portfolio_scenarios"] = base["scenario"]
     except StopWork as stop:
         if not stop.args or stop.args[0] != "deadline_partial":
             raise
         result = _deadline_partial_result(
             snapshot, portfolio, macro, DEADLINE_REASON)
-        result["portfolio_scenarios"] = base["scenario"]
+    if (scenario := rolling_scenario(base.get("scenario"))) is not None:
+        result["portfolio_scenarios"] = scenario
     validate_deep_result(result["research_v2"], {source["id"] for source in result["sources"]})
     # Honest provenance: synthetic only when the market actually
     # served fixtures; real-source reports must not claim either

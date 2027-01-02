@@ -20,7 +20,7 @@ from deep_research import (Insight, aggregate, analyze_issuer, as_finding, resea
                            synthesis_evidence, validate_deep_result)
 from remaining_fixes import linkage_issues, repair_synthesis
 from model_runtime import CODEX_USAGE_LIMIT, codex_usage_limited, runtime_info
-from portfolio_scenarios import YAHOO_FX_DATE_POLICY
+from portfolio_scenarios import YAHOO_FX_DATE_POLICY, rolling_scenario
 from research_runtime import attach_usage, record_section_status
 
 ISSUER_FIELDS = ('insights', 'quality_audit', 'source_budget', 'analyzed_source_ids',
@@ -88,7 +88,9 @@ def _reconcile_scope(result, snapshot, held, known):
     result['portfolio_context'] = {
         'holdings_as_of': snapshot['as_of'], 'holdings_source': snapshot.get('holdings_source', 'research'),
         'account_checked_at': snapshot.get('account_checked_at'), 'fallback_reason': snapshot.get('fallback_reason')}
-    scenario = result.get('portfolio_scenarios')
+    scenario = rolling_scenario(result.pop('portfolio_scenarios', None))
+    if scenario is not None:
+        result['portfolio_scenarios'] = scenario
     if scenario and scenario.get('status') != 'disabled':
         settings = scenario.get('settings')
         uses_fx = (scenario.get('fx_source') is not None
