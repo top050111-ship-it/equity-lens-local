@@ -3,6 +3,7 @@
 """Daily price history with independent sources and timestamped local data."""
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import math
@@ -205,6 +206,62 @@ def parse_yahoo_chart(payload, expected_zone=None) -> dict:
 def _data_dir() -> Path:
     data = os.getenv("EQUITY_DATA_DIR")
     return Path(data).expanduser().resolve() if data else Path(__file__).resolve().parent / "data"
+
+
+ROLLING_IMPORT_SOURCE = '사용자 롤링 CSV'
+
+
+def import_rolling_history(symbol, currency, market, report_at, *, import_dir=None):
+    """Read an explicit local total-return or FX series as of the report cutoff."""
+    if not _SYMBOL_RE.fullmatch(symbol):
+        return None
+    fx = symbol == FX_SYMBOL
+    zone = LONDON_FX if fx else SEOUL if market in ('KOSPI', 'KOSDAQ') else NEW_YORK
+    basis = 'usdkrw_close' if fx else 'dividend_split_adjusted'
+    folder = Path(import_dir) if import_dir is not None else _data_dir() / 'rolling_history_imports'
+    path = folder / (symbol + '.csv')
+    if not path.is_file():
+        return None
+    identity = {'symbol': symbol, 'currency': currency, 'timezone': zone, 'basis': basis}
+    cutoff = last_completed_session(zone, report_at)
+    levels = {}
+    try:
+        if path.stat().st_size > 5_000_000:
+            raise ValueError('CSV 크기 상한 초과')
+        with path.open(encoding='utf-8-sig', newline='') as stream:
+            reader = csv.DictReader(stream)
+            fields = reader.fieldnames or []
+            if len(fields) != 6 or set(fields) != {*identity, 'date', 'close'}:
+                raise ValueError('CSV 열 형식 불일치')
+            seen = set()
+            for row in reader:
+                if any(row[key] != value for key, value in identity.items()):
+                    raise ValueError('종목·통화·시간대·가격 기준 불일치')
+                try:
+                    day = date.fromisoformat(row['date'])
+                    value = float(row['close'])
+                except (ValueError, TypeError):
+                    raise ValueError('CSV 날짜 또는 종가 형식 확인 필요') from None
+                if day.isoformat() != row['date'] or day.weekday() >= 5 or day in seen:
+                    raise ValueError('날짜 형식·중복·거래일 확인 필요')
+                seen.add(day)
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError('유한한 양의 종가가 필요합니다.')
+                if day <= cutoff:
+                    levels[day] = value
+        if not levels:
+            raise ValueError('보고서 기준 시각까지 완료된 거래일 없음')
+    except (OSError, UnicodeError, csv.Error):
+        reason = 'CSV 읽기 또는 인코딩 오류'
+    except ValueError as exc:
+        reason = str(exc)
+    else:
+        days = sorted(levels)
+        field = 'closes' if fx else 'adjusted_closes'
+        return {'status': 'ok', 'symbol': symbol, 'currency': currency, 'source': ROLLING_IMPORT_SOURCE,
+                'exchange_timezone': zone, 'instrument_type': 'CURRENCY' if fx else 'EQUITY',
+                'dates': [day.isoformat() for day in days], field: [levels[day] for day in days]}
+    return {**_missing(symbol, symbol, reason, 0), 'source': ROLLING_IMPORT_SOURCE}
 
 
 def default_cache_dir() -> Path:

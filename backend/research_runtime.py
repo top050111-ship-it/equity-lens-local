@@ -928,7 +928,8 @@ def _run_price_sections(snapshot, sources, config, scenario, dossiers):
         return {**run_technical_agent(snapshot, sources, config, dossiers=dossiers),
                 'portfolio_scenarios': scenario}
 
-    from price_history import TOTAL_RETURN_CHART_RANGE, get_price_history, technical_price_window
+    from price_history import (TOTAL_RETURN_CHART_RANGE, YAHOO_SOURCE, get_price_history,
+                               import_rolling_history, technical_price_window)
 
     positions = {p['symbol']: p for p in snapshot.get('positions', [])}
     eligible, blocked = {}, {}
@@ -976,7 +977,19 @@ def _run_price_sections(snapshot, sources, config, scenario, dossiers):
                 fx_history = get_price_history(FX_SYMBOL, chart_range=TOTAL_RETURN_CHART_RANGE)
             except Exception as exc:
                 fx_history = {'status': 'missing', 'reason': '환율 공급 조회 실패 (' + type(exc).__name__ + ')'}
-        result['portfolio_scenarios'] = calculate_scenarios(snapshot, histories, fx_history, scenario['report_as_of'])
+        report_at = stamp(scenario['report_as_of'])
+        if report_at:
+            for symbol in eligible:
+                history = histories[symbol]
+                if history.get('source') != YAHOO_SOURCE or not history.get('adjusted_closes'):
+                    row = positions[symbol]
+                    imported = import_rolling_history(symbol, row['currency'], row.get('market'), report_at)
+                    if imported:
+                        histories[symbol] = imported
+            if fx_history is not None and (fx_history.get('status') != 'ok' or not fx_history.get('closes')):
+                fx_history = import_rolling_history(FX_SYMBOL, 'KRW', None, report_at) or fx_history
+        result['portfolio_scenarios'] = calculate_scenarios(snapshot, histories, fx_history, scenario['report_as_of'],
+                                                           allow_local_imports=True)
     except Exception as exc:
         result['portfolio_scenarios'] = {**scenario, 'status': 'unavailable',
                                          'reason': '시나리오 계산 실패 (' + type(exc).__name__ + ')'}

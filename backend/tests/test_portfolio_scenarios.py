@@ -2,7 +2,7 @@
 import json
 import unittest
 from calendar import monthrange
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -298,6 +298,36 @@ class ScenarioPriceHistoryTests(unittest.TestCase):
 
 
 class ScenarioReportTests(unittest.TestCase):
+    def test_yahoo_outage_recovers_rolling_from_local_adjusted_and_fx_csv(self):
+        imports = self.output / 'rolling_history_imports'
+        imports.mkdir()
+        files = (('ACME', 'USD', 'America/New_York', 'dividend_split_adjusted', 100, 1.01),
+                 (FX_SYMBOL, 'KRW', 'Europe/London', 'usdkrw_close', 1000, 1))
+        for symbol, currency, zone, basis, value, growth in files:
+            rows = ['date,close,symbol,currency,timezone,basis']
+            for i, value_date in enumerate(month_ends(180)):
+                day = date.fromisoformat(value_date)
+                while day.weekday() >= 5:
+                    day -= timedelta(days=1)
+                rows.append(f'{day},{value * growth ** i},{symbol},{currency},{zone},{basis}')
+            (imports / f'{symbol}.csv').write_text('\n'.join(rows) + '\n', encoding='utf-8')
+        outage = {'status': 'missing', 'reason': 'HTTP 429'}
+        with (patch.dict('os.environ', {'EQUITY_DATA_DIR': str(self.output)}),
+              patch('price_history.get_price_history', return_value=outage)):
+            path = app.analyze_cycle(Stub(), snapshot(('ACME', 'USD', 100, 1)), config(), self.output)
+            scenario = json.loads(path.with_suffix('.json').read_text())['portfolio_scenarios']
+            self.assertEqual(scenario['status'], 'completed')
+            self.assertEqual(scenario['coverage_pct'], 100)
+            self.assertEqual(scenario['fx_source']['source'], '사용자 롤링 CSV')
+            self.assertEqual(scenario['price_sources'][0]['source'], '사용자 롤링 CSV')
+            self.assertIn('| 5년 연환산(CAGR) | 중앙값 12.68%', path.read_text())
+            file = imports / 'ACME.csv'
+            file.write_text(file.read_text().replace('dividend_split_adjusted', 'raw'), encoding='utf-8')
+            broken = app.analyze_cycle(Stub(), snapshot(('ACME', 'USD', 100, 1)), config(), self.output)
+            bad = json.loads(broken.with_suffix('.json').read_text())['portfolio_scenarios']
+            self.assertEqual(bad['coverage_pct'], 0)
+            self.assertIn('가격 기준 불일치', bad['price_sources'][0]['reason'])
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
