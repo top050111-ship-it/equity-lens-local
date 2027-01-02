@@ -476,8 +476,9 @@ def report(raw):
         result['missing_items'] = _missing_item_strings(raw['missing_items'])[:200]
     if isinstance(raw.get('technical_analysis'), (dict, list)):
         result['technical_analysis'] = _technical_analysis_list(raw['technical_analysis'])
-    scenarios = raw.get('portfolio_scenarios')
-    if isinstance(scenarios, dict) and scenarios.get('version') == 1:
+    from portfolio_scenarios import rolling_scenario
+    scenarios = rolling_scenario(raw.get('portfolio_scenarios'))
+    if scenarios is not None:
         result['portfolio_scenarios'] = scenarios
     # Preserve diagnostics both when reading a generated file and when
     # importing a report already normalised by the browser's Zod schema.

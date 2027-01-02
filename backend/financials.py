@@ -17,6 +17,7 @@ SEC_TAGS = {
                 'us-gaap:Revenues', 'us-gaap:SalesRevenueNet', 'ifrs-full:Revenue'],
     'operating_income': ['us-gaap:OperatingIncomeLoss', 'ifrs-full:ProfitLossFromOperatingActivities'],
     'net_income': ['us-gaap:ProfitLoss', 'us-gaap:NetIncomeLoss', 'ifrs-full:ProfitLoss'],
+    'basic_eps': ['us-gaap:EarningsPerShareBasic', 'ifrs-full:BasicEarningsLossPerShare'],
     'gross_profit': ['us-gaap:GrossProfit', 'ifrs-full:GrossProfit'],
     'cost_of_revenue': ['us-gaap:CostOfRevenue'],
     'operating_cashflow': ['us-gaap:NetCashProvidedByUsedInOperatingActivities',
@@ -50,7 +51,7 @@ def sec_form_rank(record):
         return 2
     return 1 if record.get('form') in SEC_INTERIM_FORMS else 0
 LABELS = {'revenue': '매출액', 'operating_income': '영업이익', 'net_income': '당기순이익',
-          'gross_profit': '매출총이익', 'cost_of_revenue': '매출원가', 'operating_cashflow': '영업현금흐름',
+          'basic_eps': '기본주당이익', 'gross_profit': '매출총이익', 'cost_of_revenue': '매출원가', 'operating_cashflow': '영업현금흐름',
           'ppe_purchases': '유형자산 취득 현금유출', 'cash': '현금및현금성자산',
           'assets': '자산총계', 'liabilities': '부채총계', 'equity': '자본총계',
           'current_assets': '유동자산', 'current_liabilities': '유동부채', 'inventory': '재고자산'}
@@ -102,10 +103,11 @@ def sec_records(payload, symbol, currency='USD', cutoff=None):
     cutoff = cutoff or date.today().isoformat()
     candidates, warnings = defaultdict(list), []
     for metric, tags in SEC_TAGS.items():
+        unit = currency + '/shares' if metric == 'basic_eps' else currency
         for priority, full_tag in enumerate(tags):
             taxonomy, tag = full_tag.split(':', 1)
             units = payload.get('facts', {}).get(taxonomy, {}).get(tag, {}).get('units', {})
-            for row in units.get(currency, []):
+            for row in units.get(unit, []):
                 try:
                     end, filed = iso(row['end']).isoformat(), iso(row['filed']).isoformat()
                     if filed > cutoff or end > cutoff or row.get('form') not in SEC_FINANCIAL_FORMS:
@@ -118,14 +120,15 @@ def sec_records(payload, symbol, currency='USD', cutoff=None):
                     basis = 'instant' if metric in INSTANT and not start else duration_basis(start, end) if start else None
                     value = number(row.get('val'))
                     accession = str(row.get('accn', ''))
-                    if not basis or value is None or not re.fullmatch(r'\d{10}-\d{2}-\d{6}', accession):
+                    if (not basis or value is None or not re.fullmatch(r'\d{10}-\d{2}-\d{6}', accession)
+                            or (metric == 'basic_eps' and basis != 'annual')):
                         continue
-                    record = dict(symbol=symbol, metric=metric, value=value, unit=currency,
+                    record = dict(symbol=symbol, metric=metric, value=value, unit=unit,
                                   start=start or '', end=end, basis=basis, scope='consolidated',
                                   tag=full_tag, filed=filed, accession=accession, provider='SEC',
                                   form=row.get('form'),
                                   registration_statement=row.get('form') in SEC_REGISTRATION_FORMS)
-                    candidates[(metric, start or '', end, basis, currency)].append((priority, record))
+                    candidates[(metric, start or '', end, basis, unit)].append((priority, record))
                 except (ValueError, TypeError, KeyError):
                     continue
     records = []
@@ -170,6 +173,8 @@ def dart_records(rows, symbol, year, code, scope, currency='KRW'):
     start_y = date(year, 1, 1)
     chosen, warnings = {}, []
     for metric in SEC_TAGS:
+        if metric == 'basic_eps' and month != 12:
+            continue
         accepted = []
         for row in rows:
             sj = row.get('sj_div')
@@ -179,11 +184,14 @@ def dart_records(rows, symbol, year, code, scope, currency='KRW'):
                 continue
             account_id = str(row.get('account_id', '')).replace('ifrs-full_', 'ifrs-full:')
             allowed_ids = {t for t in SEC_TAGS[metric] if t.startswith('ifrs-full:')}
+            if metric == 'basic_eps' and clean_name(str(row.get('account_detail') or '')) not in (
+                    '', '-', '보통주', '보통주[구성요소]'):
+                continue
             # Operating income is a DART extension of IFRS.
             if metric == 'operating_income':
                 allowed_ids.add('dart:OperatingIncomeLoss')
                 account_id = account_id.replace('dart_', 'dart:')
-            score = 0 if account_id in allowed_ids else 1 if clean_name(row.get('account_nm')) in DART_NAMES[metric] else None
+            score = 0 if account_id in allowed_ids else 1 if clean_name(row.get('account_nm')) in DART_NAMES.get(metric, ()) else None
             if score is not None:
                 accepted.append((score, row))
         if not accepted:
@@ -204,7 +212,8 @@ def dart_records(rows, symbol, year, code, scope, currency='KRW'):
         def add(field, start, finish, basis):
             value = number(row.get(field))
             if value is not None:
-                result.append(dict(symbol=symbol, metric=metric, value=value, unit=currency,
+                unit = currency + '/shares' if metric == 'basic_eps' else currency
+                result.append(dict(symbol=symbol, metric=metric, value=value, unit=unit,
                                    start=start.isoformat() if start else '', end=finish.isoformat(),
                                    basis=basis, scope=scope, tag=row.get('account_id') or row.get('account_nm'),
                                    filed=filed, accession=rcp, provider='DART', amount_field=field))
@@ -271,6 +280,14 @@ def deduplicate_records(records):
     return result, warnings
 
 
+def fact_display(value, unit):
+    if unit.endswith('/shares'):
+        return f'{value} {unit}'
+    divisor, suffix = ('100000000', '억') if unit == 'KRW' else ('1000000', 'million')
+    amount = (decimal(value) / decimal(divisor)).quantize(decimal('0.01'))
+    return f'{amount} {suffix} {unit}'
+
+
 def financial_evidence(records, symbol, cik=None):
     """Group short facts by exact filing and period. Each value gets a real citation."""
     groups, sources = defaultdict(list), []
@@ -289,7 +306,7 @@ def financial_evidence(records, symbol, cik=None):
                                      if batch[0].get('registration_statement') else 'SEC 6-K 중간 재무공시; 정기보고서와 구분' if form in SEC_INTERIM_FORMS else None),
                         period_label=('3개월 단일분기' if basis=='quarter' else ('누적 '+str(((iso(end).year-iso(start).year)*12+iso(end).month-iso(start).month+1))+'개월' if basis=='ytd' else '연간' if basis=='annual' else '기말 시점')),
                         facts=[{**{k:r.get(k) for k in ('metric','value','tag','amount_field','source_row','source_header') if k in r or k == 'amount_field'},
-                                'display': (str((decimal(r['value'])/decimal('100000000')).quantize(decimal('0.01')))+' 억 '+unit) if unit=='KRW' else (str((decimal(r['value'])/decimal('1000000')).quantize(decimal('0.01')))+' million '+unit)} for r in batch])
+                                'display': fact_display(r['value'], unit)} for r in batch])
             content = json.dumps(body, ensure_ascii=False, separators=(',', ':'))
             if len(content) > 1500:
                 raise ValueError('financial evidence chunk too large')

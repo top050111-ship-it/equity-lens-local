@@ -1,10 +1,38 @@
-import {portfolioReviewSchema, type PortfolioScenarios} from "@/lib/data";
+import {issuerInputsSchema, portfolioReviewSchema, type PortfolioScenarios, type ResearchCompany} from "@/lib/data";
 import "./portfolio-review.css";
 
 const pct = (n: number) => n.toFixed(2) + "%";
 const signed = (n: number) => (n > 0 ? "+" : "") + n.toFixed(2);
 const fraction = (n: number) => pct(n * 100);
 const points = (n: number) => signed(n * 100) + "%p";
+
+export function IssuerInputs({companies, onSource}: {
+  companies?: ResearchCompany[]; onSource?: (ids: string[]) => void;
+}) {
+  const rows = (companies ?? []).flatMap(company => {
+    const input = issuerInputsSchema.safeParse(company.issuer_inputs);
+    return input.success ? [{symbol: company.symbol, ...input.data}] : [];
+  });
+  if (!rows.length) return null;
+  return <section className="portfolio-check" aria-label="가치평가와 하방 위험 점검">
+    <h3>가치평가와 하방 위험 점검</h3>
+    <p>공시·시세 자료와 코드 계산입니다. 해석의 검토 여부는 종목별 논점에 표시합니다.</p>
+    <div className="review-scroll"><table>
+      <thead><tr><th scope="col">종목</th><th scope="col">가격과 가치평가</th><th scope="col">하방 위험 근거</th></tr></thead>
+      <tbody>{rows.map(row => <tr key={row.symbol}>
+        <th scope="row">{row.symbol}</th>
+        {["valuation", "risk"].map(key => {
+          const item = key === "valuation" ? row.valuation : row.risk;
+          return <td key={key}>{item.text}{item.evidence_ids.length > 0 && (
+            <small>{onSource
+              ? <button type="button" onClick={() => onSource(item.evidence_ids)}>근거 {item.evidence_ids.length}건</button>
+              : `근거 ${item.evidence_ids.join(", ")}`}</small>
+          )}</td>;
+        })}
+      </tr>)}</tbody>
+    </table></div>
+  </section>;
+}
 
 export function PortfolioReview({raw, onSource}: {raw:unknown; onSource?:(ids:string[])=>void}) {
   if (raw === undefined) return null;

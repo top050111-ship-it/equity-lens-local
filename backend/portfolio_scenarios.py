@@ -8,7 +8,6 @@ from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, timedelta, timezone
 from decimal import Decimal
-from random import Random
 from statistics import stdev
 
 from common import decimal, stamp
@@ -25,9 +24,7 @@ LISTED_MARKETS = {'KOSPI', 'KOSDAQ', 'NYSE', 'NASDAQ', 'AMEX'}
 ASSUMPTIONS = (
     '과거 롤링은 오늘의 보유 종목과 평가금액 비중을 과거 각 시작점에 적용한 가상 결과입니다. '
     '서로 겹치는 구간은 독립 표본이 아닙니다.',
-    '몬테카를로는 관측된 월별 수익률 패턴이 반복된다는 가정으로 종목 전체의 연속 월 블록을 복원 추출합니다. '
-    '두 방법은 같은 과거 자료를 사용하며 경로 수를 늘려도 관측 이력은 늘어나지 않습니다.',
-    '각 구간·경로의 시작에만 현재 비중을 적용합니다. 이후 리밸런싱 없이 종목별 성과에 따라 비중이 변합니다. '
+    '각 구간의 시작에만 현재 비중을 적용합니다. 이후 리밸런싱 없이 종목별 성과에 따라 비중이 변합니다. '
     '배당은 조정종가에 반영합니다. USD 종목은 조정종가에 같은 월말 기준 USD/KRW를 곱해 원화로 환산합니다. '
     'Yahoo USD/KRW는 런던 관측일이 모두 지난 뒤 2분의 유예를 적용해 완료 일봉만 사용하며, 월말 마지막 평일이 아직 완료되지 않으면 해당 월의 계산을 보류합니다. '
     '세금·거래비용·추가 입출금은 미반영입니다.',
@@ -38,16 +35,11 @@ ASSUMPTIONS = (
 
 @dataclass(frozen=True)
 class ScenarioSettings:
-    block_months: int = 3
-    paths: int = 4000
-    seed: int = 2026
     min_rolling_windows: int = 24
-    min_bootstrap_months: tuple[int, int, int] = (36, 60, 144)
 
     def __post_init__(self):
-        if len(self.min_bootstrap_months) != len(HORIZONS) or min(
-                self.block_months, self.paths, self.min_rolling_windows, *self.min_bootstrap_months) <= 0:
-            raise ValueError('scenario settings must have positive counts for each horizon')
+        if type(self.min_rolling_windows) is not int or self.min_rolling_windows <= 0:
+            raise ValueError('minimum rolling windows must be a positive integer')
 
 
 DEFAULT_SETTINGS = ScenarioSettings()
@@ -259,21 +251,6 @@ def _rolling_factors(rows, months):
         yield _compound_columns(rows[start:start + months])
 
 
-def _bootstrap_factors(rows, months, settings):
-    """A draw selects one contiguous block of the panel for every asset."""
-    block = settings.block_months
-    available = len(rows) - block + 1
-    blocks = [_compound_columns(rows[start:start + block]) for start in range(available)]
-    full_blocks, remainder = divmod(months, block)
-    prefixes = [_compound_columns(rows[start:start + remainder]) for start in range(available)] if remainder else []
-    rng = Random(settings.seed)
-    for _ in range(settings.paths):
-        factors = [blocks[rng.randrange(available)] for _ in range(full_blocks)]
-        if remainder:
-            factors.append(prefixes[rng.randrange(available)])
-        yield _compound_columns(factors)
-
-
 def _percentile(ordered, probability):
     rank = (len(ordered) - 1) * probability
     lower = math.floor(rank)
@@ -299,9 +276,36 @@ def _unavailable(status, reason=None, count=0):
     return {'status': status, 'sample_count': count, 'reason': reason}
 
 
-def _horizon(months, rolling, monte_carlo):
+def _horizon(months, rolling):
     return {'months': months, 'return_basis': 'cumulative' if months == 12 else 'cagr',
-            'rolling': rolling, 'monte_carlo': monte_carlo}
+            'rolling': rolling}
+
+
+def _rolling_status(horizons):
+    completed = sum(row['rolling']['status'] == 'ok' for row in horizons)
+    return 'completed' if completed == len(HORIZONS) else 'partial' if completed else 'unavailable'
+
+
+def rolling_scenario(scenario):
+    """Project saved version 1 reports onto their existing rolling results."""
+    if not isinstance(scenario, dict):
+        return None
+    if scenario.get('version') == 2:
+        return scenario
+    if scenario.get('version') != 1:
+        return None
+    try:
+        settings = {key: scenario['settings'][key]
+                    for key in ('min_rolling_windows', 'month_end_lag_days', 'yahoo_fx_date_policy')
+                    if key in scenario['settings']}
+        horizons = [_horizon(row['months'], row['rolling']) for row in scenario['horizons']]
+        status = scenario['status']
+        if status not in ('pending', 'disabled'):
+            status = _rolling_status(horizons)
+    except (KeyError, TypeError):
+        return None
+    return {**scenario, 'version': 2, 'status': status, 'settings': settings,
+            'assumptions': list(ASSUMPTIONS), 'horizons': horizons}
 
 
 def scenario_report(snapshot, report_as_of, *, status='unavailable', reason=None, settings=DEFAULT_SETTINGS):
@@ -311,7 +315,7 @@ def scenario_report(snapshot, report_as_of, *, status='unavailable', reason=None
     valuation_at = stamp(snapshot.get('valuation_at'))
     explicit_total = snapshot.get('total_portfolio_value_krw') is not None
     return {
-        'version': 1, 'status': status, 'reason': reason,
+        'version': 2, 'status': status, 'reason': reason,
         'snapshot_as_of': holdings_at.isoformat() if holdings_at else None,
         'valuation_at': valuation_at.isoformat() if valuation_at else None,
         'report_as_of': report_at.isoformat() if report_at else None, 'currency': BASE_CURRENCY,
@@ -321,19 +325,17 @@ def scenario_report(snapshot, report_as_of, *, status='unavailable', reason=None
         'history_months': 0, 'history_start': None, 'history_end': None, 'history_limit': None,
         'price_sources': [], 'fx_source': None, 'historical_risk': [],
         'assumptions': list(ASSUMPTIONS),
-        'settings': {'block_months': settings.block_months, 'paths': settings.paths,
-                     'seed': settings.seed, 'min_rolling_windows': settings.min_rolling_windows,
-                     'min_bootstrap_months': list(settings.min_bootstrap_months),
+        'settings': {'min_rolling_windows': settings.min_rolling_windows,
                      'month_end_lag_days': MONTH_END_LAG_DAYS,
                      'yahoo_fx_date_policy': YAHOO_FX_DATE_POLICY},
-        'horizons': [_horizon(n, _unavailable('unavailable'), _unavailable('unavailable')) for n in HORIZONS],
+        'horizons': [_horizon(n, _unavailable('unavailable')) for n in HORIZONS],
     }
 
 
 def _calculate_horizons(rows, weights, settings):
     history = len(rows)
     horizons = []
-    for months, bootstrap_minimum in zip(HORIZONS, settings.min_bootstrap_months):
+    for months in HORIZONS:
         windows = max(0, history - months + 1)
         if history < months:
             rolling = _unavailable('insufficient_history', f'연속 공통 이력 {history}개월 / 필요 {months}개월')
@@ -343,24 +345,13 @@ def _calculate_horizons(rows, weights, settings):
         else:
             rolling = _distribution(_rolling_factors(rows, months), weights, months)
 
-        minimum = max(bootstrap_minimum, settings.block_months)
-        if history < minimum:
-            monte_carlo = _unavailable('insufficient_history', f'연속 공통 이력 {history}개월 / 최소 {minimum}개월')
-        else:
-            try:
-                monte_carlo = _distribution(_bootstrap_factors(rows, months, settings), weights, months)
-            except ArithmeticError:
-                monte_carlo = _unavailable('unavailable', '모의 경로의 수익률이 계산 가능한 범위를 벗어났습니다.')
-            else:
-                if months > 12:
-                    monte_carlo['note'] = f'관측 {history}개월의 블록 반복 가정 · 장기 시장 변화 미반영'
-        horizons.append(_horizon(months, rolling, monte_carlo))
+        horizons.append(_horizon(months, rolling))
     return horizons
 
 
 def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, settings=DEFAULT_SETTINGS, *,
                         trusted_source=YAHOO_SOURCE):
-    """Compute both methods from the same latest contiguous common history."""
+    """Roll the current holdings across the latest contiguous common history."""
     result = scenario_report(snapshot, report_as_of, settings=settings)
     report_at = stamp(result['report_as_of'])
     holdings_at = stamp(result['snapshot_as_of'])
@@ -458,8 +449,6 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
                            for months in TRAILING_MONTHS if months <= len(rows)]
     except ArithmeticError:
         return {**result, 'reason': '가격·환율 변동이 계산 가능한 범위를 벗어나 수익률 산출을 보류했습니다.'}
-    completed = sum(row[method]['status'] == 'ok' for row in horizons for method in ('rolling', 'monte_carlo'))
-    status = 'completed' if completed == 6 else 'partial' if completed else 'unavailable'
-    return {**result, 'status': status, 'horizons': horizons, 'historical_risk': historical_risk,
+    return {**result, 'status': _rolling_status(horizons), 'horizons': horizons, 'historical_risk': historical_risk,
             'history_months': len(rows),
             'history_start': _month_label(first), 'history_end': _month_label(latest), 'history_limit': limit}

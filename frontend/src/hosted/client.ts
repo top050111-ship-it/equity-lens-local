@@ -142,7 +142,7 @@ const validScenario = (value: unknown) => isRecord(value) &&
   (value.coverage_pct === null || isNumber(value.coverage_pct)) &&
   Array.isArray(value.horizons) && value.horizons.every(row =>
     isRecord(row) && isNumber(row.months) &&
-    validScenarioMethod(row.rolling) && validScenarioMethod(row.monte_carlo)) &&
+    validScenarioMethod(row.rolling)) &&
   Array.isArray(value.price_sources) && value.price_sources.every(source =>
     isRecord(source) && typeof source.symbol === "string") &&
   optional(value.fx_source, source => source === null ||

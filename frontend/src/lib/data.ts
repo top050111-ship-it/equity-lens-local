@@ -134,8 +134,11 @@ export const qualityAuditEntrySchema = z.object({
   confidence_reason: prose.optional(), reason: prose.optional(),
 }).passthrough();
 export type QualityAuditEntry = z.infer<typeof qualityAuditEntrySchema>;
+const issuerInputRow = z.object({text: prose, evidence_ids: ids});
+export const issuerInputsSchema = z.object({valuation: issuerInputRow, risk: issuerInputRow});
 const researchCompanySchema = z.object({
   symbol: short,
+  issuer_inputs: issuerInputsSchema.optional(),
   collection_status: z.array(collectionStatusEntrySchema).max(200).optional(),
   cross_review_diagnostic: crossReviewDiagnosticSchema.optional(),
   synthesis_selection_audit:
@@ -320,7 +323,6 @@ const scenarioMethod = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("ok"), sample_count: scenarioCount, median: z.number().finite(),
     p10: z.number().finite(), p90: z.number().finite(), loss_frequency: z.number().min(0).max(1),
-    note: prose.optional(),
   }),
   z.object({
     status: z.enum(["unavailable", "insufficient_history", "insufficient_windows"]),
@@ -372,7 +374,7 @@ export const portfolioReviewSchema = z.discriminatedUnion("status", [
 
 const portfolioScenariosSchema = z.object({
   historical_risk: historicalRiskSchema.optional().catch(undefined),
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
   status: z.enum(["completed", "partial", "unavailable", "disabled", "pending"]),
   reason: prose.nullable(), currency: short,
   snapshot_as_of: timestamp.nullable(), valuation_at: timestamp.nullable(), report_as_of: timestamp.nullable(),
@@ -381,16 +383,15 @@ const portfolioScenariosSchema = z.object({
   history_start: scenarioMonth, history_end: scenarioMonth, history_limit: prose.nullable(),
   price_sources: z.array(scenarioSource).max(100), fx_source: scenarioSource.nullable(),
   settings: z.object({
-    block_months: scenarioCount, paths: scenarioCount, seed: z.number().int(), min_rolling_windows: scenarioCount,
-    min_bootstrap_months: z.tuple([scenarioCount, scenarioCount, scenarioCount]), month_end_lag_days: scenarioCount,
+    min_rolling_windows: scenarioCount, month_end_lag_days: scenarioCount,
     yahoo_fx_date_policy: short.optional(),
   }),
   assumptions: z.array(prose).max(12),
   horizons: z.array(z.object({
     months: z.union([z.literal(12), z.literal(60), z.literal(120)]),
-    return_basis: z.enum(["cumulative", "cagr"]), rolling: scenarioMethod, monte_carlo: scenarioMethod,
+    return_basis: z.enum(["cumulative", "cagr"]), rolling: scenarioMethod,
   })).length(3),
-});
+}).transform(data => data.version === 1 ? {...data, assumptions: []} : data);
 export type PortfolioScenarios = z.infer<typeof portfolioScenariosSchema>;
 
 export const reportSchema=z.object({

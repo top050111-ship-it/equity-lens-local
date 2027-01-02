@@ -10,6 +10,7 @@ from typing import Literal
 from evidence_grounding import observation_choices, numeric_tokens, numeric_issues, interpretation_issues, evidence_scope_issues, prohibited_expression_issues, QualitativeText
 from common import now, stamp
 from broker import analysis_positions
+from issuer_metrics import add_issuer_inputs, risk_excerpt
 from model_runtime import CLOUD_BACKENDS, CODEX_USAGE_LIMIT, codex_usage_limited
 from remaining_fixes import equity_fund_rate_candidate, overseas_financing_rate_candidate
 
@@ -100,6 +101,8 @@ monitor는 다음 공시에서 확인할 수 있는 구체적인 지표·문구�
 공시 목록은 제출 사실만 뒷받침한다. 본문·실적·계약 내용을 목록 제목에서 추정하지 않는다.
 발췌본·기사요약에 없으면 확인 불가다. 표의 열·기간이 불명확하면 수치를 해석하지 않는다.
 부족한 밸류에이션·컨센서스·사업부 정보·가이던스·상품 구조를 채워 넣지 않는다.
+근거가 확보된 가격과 가치평가, 하방 위험은 첫 응답부터 독립된 주제로 검토한다. 보고 연간 EPS 배수의 기준을 밝히고, 비교 근거 없이 고평가·저평가를 단정하지 않는다. ETF 괴리율에는 같은 거래일의 주당 NAV와 시장 가격이 필요하다.
+하방 위험은 공시된 노출 또는 유동성·현금 유출의 관측을 구체적인 손실 경로와 연결한다. 어떤 조건에 위험이 현실화되는지, 반대 조건과 다음 공시 확인 사항을 설명한다. 유동비율 하나로 지급불능이나 추가 자금조달을 단정하지 않는다.
 목표주가·투자의견·예측 확률·가상의 실적·확인되지 않은 일정·수치를 만들지 않는다.
 시세 상승/하락에서 사업 펀더멘털 변화를 추론하지 않는다. 가격과 사업 가치 변화는 구별한다.
 각 evidence_id는 해당 논점 전체를 실제로 뒷받침해야 한다. 서로 반대되는 근거가 있으면 함께 보존한다.
@@ -118,7 +121,7 @@ def _evidence_byte_limit(profile, char_limit):
     return char_limit * 4
 
 
-def source_budget(sources,limit=24,char_limit=15000,*,profile=None):
+def source_budget(sources,limit=24,char_limit=15000,*,profile=None,priority_ids=()):
     """Round-robin by evidence class, not a newest-first slice dominated by quotes."""
     groups={k:[] for k in ('financial_summary','financial','calculation','filing_excerpt','news','indicator','quote','filing_index')}
     import os
@@ -156,10 +159,13 @@ def source_budget(sources,limit=24,char_limit=15000,*,profile=None):
             if items:
                 diverse.append(items.pop(0))
     groups['filing_excerpt'] = diverse + context
+    by_id = {source['id']: source for source in sources}
+    priority = [by_id[key] for key in dict.fromkeys(priority_ids) if key in by_id]
+    groups['priority'] = priority
     byte_limit = _evidence_byte_limit(profile, char_limit)
     selected=[];used=0;used_bytes=0;seen=set()
     while any(groups.values()) and len(selected)<limit:
-        order=['financial_summary','financial_summary','financial_summary']+[k for k in groups if k not in ('financial_summary','indicator')]+['indicator','indicator','indicator']
+        order=['priority'] * len(priority) + ['financial_summary'] * 3 + [k for k in groups if k not in ('priority','financial_summary','indicator')] + ['indicator'] * 3
         for kind in order:
             items=groups.get(kind,[])
             if not items or len(selected)>=limit:continue
@@ -200,6 +206,10 @@ def coverage(dossier,insights):
             status='자료 부족';reason='필요 재무계정 미확보: '+', '.join(sorted(needs[topic]-available))
         elif topic in needs and needs[topic] <= available:
             status='미충족';reason='필요 재무계정은 확보했으나 해당 주제의 검토 통과 해석 없음'
+        elif topic in dossier.get('issuer_inputs', {}):
+            item = dossier['issuer_inputs'][topic]
+            status = '미충족' if item['evidence_ids'] else '자료 부족'
+            reason = item['text'] + (' · 해당 주제의 검토 통과 해석 없음' if item['evidence_ids'] else '')
         else:status='미충족';reason='자료 미확보 또는 해당 주제의 검토 통과 논점 없음'
         result.append(dict(topic=topic,label=TOPIC_LABELS[topic],status=status,reason=reason))
     return result
@@ -256,10 +266,16 @@ def review_draft(model,draft,payload):
 
 def material_repair_topics(selected, accepted, asset_type):
     """Choose at most two uncovered topics with selected material evidence."""
-    from evidence_grounding import financial_rows
+    from evidence_grounding import financial_rows, source_json
     covered = {i['topic'] for i in accepted}
     available = {r.get('metric') for r in financial_rows(selected)}
     candidates = []
+    if any(s.get('kind') == 'calculation' and source_json(s).get('name') == 'reported_annual_pe'
+           for s in selected):
+        candidates.append('valuation')
+    if any(risk_excerpt(s) or (s.get('kind') == 'calculation' and source_json(s).get('name') in (
+            'fcf_ppe_proxy', 'current_ratio')) for s in selected):
+        candidates.append('risk')
     if asset_type != 'fund':
         for topic, required in (
                 ('growth', {'revenue'}), ('profitability', {'revenue', 'operating_income'}),
@@ -285,7 +301,11 @@ def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False
     from agents import failure, Report, to_dict
     symbol=position['symbol']
     pool=[s for s in sources if symbol in s.get('symbols',[]) or s['id'] in dossier.get('source_ids',[])]
-    selected,budget=source_budget(pool,int(settings.get('sources_per_company',24)),int(settings.get('evidence_char_budget',15000)),profile=settings.get('profile'))
+    inputs = dossier.get('issuer_inputs', {})
+    valuation_ids = inputs.get('valuation', {}).get('evidence_ids', [])
+    risk_ids = inputs.get('risk', {}).get('evidence_ids', [])
+    selected,budget=source_budget(pool,int(settings.get('sources_per_company',24)),int(settings.get('evidence_char_budget',15000)),
+                                  profile=settings.get('profile'), priority_ids=[*valuation_ids[:1], *risk_ids[:2]])
     payload={'as_of':settings.get('analysis_as_of') or now(),'positions':[position],'sources':selected,'warnings':dossier.get('warnings',[]),
              'asset_type':dossier.get('asset_type','company'),'sector':dossier.get('sector','general'),
              'sector_questions':(SECTOR_QUESTIONS.get('fund' if dossier.get('asset_type')=='fund' else dossier.get('sector'),SECTOR_QUESTIONS['general'])+
@@ -638,6 +658,7 @@ def run_deep_research(model,snapshot,portfolio,macro):
     from agents import checked_sources, safe_analyze, failure
     settings = research_settings(model, portfolio.get('research_settings', {}))
     positions=sorted(analysis_positions(snapshot),key=lambda p:p['weight_pct'],reverse=True)
+    portfolio = add_issuer_inputs(positions, portfolio, settings.get('analysis_as_of') or now())
     sources=checked_sources(portfolio['sources']+macro['sources'])
     # Macro input intentionally contains no holdings, company dossiers or account fields.
     macro_sources,macro_budget=source_budget(macro['sources'],32,int(settings.get('macro_char_budget',18000)),profile=settings.get('profile'))
@@ -754,6 +775,14 @@ def validate_deep_result(raw,ids):
         for row in company.get('records',[])+company.get('metrics',[]):
             if row.get('evidence_id') not in ids:raise ValueError('financial row references')
         if not set(company.get('source_ids',[]))<=ids:raise ValueError('company source references')
+        inputs = company.get('issuer_inputs')
+        if inputs is not None and (
+                not isinstance(inputs, dict) or inputs.keys() != {'valuation', 'risk'}
+                or any(not isinstance(row, dict) or not isinstance(row.get('text'), str)
+                       or not isinstance(row.get('evidence_ids'), list)
+                       or any(not isinstance(eid, str) or eid not in ids for eid in row['evidence_ids'])
+                       for row in inputs.values())):
+            raise ValueError('issuer valuation and downside references')
         # Optional diagnostics added after v2: absent in older reports,
         # structurally checked when present.
         entries=company.get('collection_status')

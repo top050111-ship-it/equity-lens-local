@@ -55,9 +55,9 @@ thead th{font-weight:650;background:#f3f6fa;color:#405570;font-size:.875rem;whit
 tbody th{font-weight:650}
 tbody tr:last-child td,tbody tr:last-child th{border-bottom:0}
 .editor table{min-width:43rem}
-.scenarios table,.scenarios{min-width:35rem}
+.scenarios{min-width:18rem}
 .scenarios small,td small,.sources{margin-top:.25rem;color:var(--muted)}
-.scenarios td{width:40%}
+.scenarios tbody th{white-space:nowrap;width:1%}
 .scenarios tbody td,.scenarios tbody th{vertical-align:top}
 .metrics{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:1rem;background:#fff;border-radius:.75rem;border:1px solid var(--line);gap:0}
 .metrics>div{padding:1.24rem;display:flex;flex-direction:column;min-width:0}

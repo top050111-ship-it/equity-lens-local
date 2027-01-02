@@ -233,7 +233,8 @@ def _yahoo_fetch(symbol, news_count=8, *, news_only=False, emit=None):
             # chartPreviousClose is the close before the chart window,
             # not the previous session's close: keep its own name.
             details = {'regularMarketPrice': price, 'chartPreviousClose': info.get('chartPreviousClose'),
-                       'regularMarketVolume': info.get('regularMarketVolume'), 'currency': info['currency']}
+                       'regularMarketVolume': info.get('regularMarketVolume'), 'currency': info['currency'],
+                       'listing_symbol': meta_symbol}
             results.append(evidence('Yahoo Finance', f'{symbol} 시세',
                 'https://finance.yahoo.com/quote/' + quote(symbol, safe='') + '/',
                 json.dumps(details, ensure_ascii=False), at, kind='quote', symbols=[symbol],
@@ -365,7 +366,7 @@ def _naver_quote_evidence(symbol, market=None):
         return None
     at = quote_row['observed_at']
     return evidence(quote_row['provider'], f'{symbol} 시세', quote_row['url'],
-                    {'regularMarketPrice': quote_row['price'], 'currency': quote_row['currency']},
+                    {'regularMarketPrice': quote_row['price'], 'currency': quote_row['currency'], 'listing_symbol': symbol},
                     at, kind='quote', symbols=[symbol], quality=freshness(at), structured=True,
                     content_scope='네이버페이 증권 공개 일반장 가격 관측값')
 
@@ -430,7 +431,7 @@ def _try_cached_close(symbol, market, asset_type, items, warnings):
         return items, warnings
     item = evidence(close['provider'], f'{symbol} 시세', close['url'],
                     {'regularMarketPrice': close['price'],
-                     'currency': close['currency']},
+                     'currency': close['currency'], 'listing_symbol': symbol},
                     close['observed_at'], kind='quote', symbols=[symbol],
                     quality='완료 일봉 종가 참고치', structured=True,
                     content_scope=('완료 일봉 종가; 시각은 정규장 마감 기준, '
@@ -1528,9 +1529,16 @@ def portfolio_bundle(snapshot, config):
                 except ValueError:
                     source_url = None
             if source_url and stamp(p.get('price_at')) and decimal(p.get('price')) > 0:
+                try:
+                    mapped = yahoo_symbol(p, config.get('yahoo_overrides'))
+                    listing = mapped if naver_matches_position(p, mapped) else None
+                except ValueError:
+                    listing = None
                 quote_source = evidence(provider, p['symbol'] + ' 시세', source_url,
-                                        f"{p['price']} {p['currency']}; {recorded}",
+                                        {'regularMarketPrice': p['price'], 'currency': p['currency'],
+                                         'listing_symbol': listing, 'source_note': recorded},
                                         p.get('price_at'), kind='quote', symbols=[p['symbol']],
+                                        structured=True,
                                         quality=p['price_quality'],
                                         content_scope=('완료 일봉 종가; 시각은 정규장 마감 참고 기준, 실제 체결시각 미제공'
                                                        if close_reference else '저장 시세 관측값'))

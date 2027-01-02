@@ -9,6 +9,7 @@ from deep_research import TOPIC_LABELS
 import json
 import re
 from evidence_grounding import observation_choices, source_json, FRED_LABELS
+from portfolio_scenarios import rolling_scenario
 
 
 def esc(value):
@@ -278,14 +279,13 @@ def update_changes(result,output,*,persist=True):
     return state
 
 
-def _scenario_cell(method, loss_label, status):
+def _scenario_cell(method, status):
     if method['status'] != 'ok':
         label = {'insufficient_history': '이력 부족', 'insufficient_windows': '표본 부족'}.get(method['status'])
         label = label or {'disabled': '꺼짐', 'pending': '조회 중'}.get(status, '계산 불가')
         return label + (' · ' + esc(method['reason']) if method.get('reason') else '')
-    text = (f"중앙값 {method['median']:.2%} · P10 {method['p10']:.2%} · P90 {method['p90']:.2%}"
-            f" · {loss_label} {method['loss_frequency']:.2%} ({method['sample_count']:,}개)")
-    return text + (' · ' + esc(method['note']) if method.get('note') else '')
+    return (f"중앙값 {method['median']:.2%} · P10 {method['p10']:.2%} · P90 {method['p90']:.2%}"
+            f" · 과거 구간 중 손실 비율 {method['loss_frequency']:.2%} ({method['sample_count']:,}구간)")
 
 
 def partial_summary_lines(result):
@@ -447,6 +447,23 @@ def portfolio_review_lines(review):
     return lines + ['']
 
 
+def issuer_input_lines(companies):
+    if not any(company.get('issuer_inputs') for company in companies):
+        return []
+    lines = ['## 가치평가와 하방 위험 점검', '',
+             '공시·시세 자료와 코드 계산을 표시합니다. 해석의 검토 여부는 종목별 논점에서 확인할 수 있습니다.', '',
+             '| 종목 | 가격과 가치평가 | 하방 위험 근거 |', '|---|---|---|']
+    for company in companies:
+        if 'issuer_inputs' not in company:
+            continue
+        cells = [esc(company['symbol'])]
+        for key in ('valuation', 'risk'):
+            item = company['issuer_inputs'][key]
+            cells.append(' '.join([esc(item['text']), *(evidence_ref(eid) for eid in item['evidence_ids'])]))
+        lines.append('| ' + ' | '.join(cells) + ' |')
+    return lines + ['']
+
+
 def historical_risk_lines(scenario, heading):
     rows = scenario.get('historical_risk')
     if not rows:
@@ -491,20 +508,19 @@ def historical_risk_lines(scenario, heading):
 
 
 def portfolio_scenario_summary(result, heading='##'):
-    scenario = result.get('portfolio_scenarios')
+    scenario = rolling_scenario(result.get('portfolio_scenarios'))
     if not scenario:
         return []
     lines = historical_risk_lines(scenario, heading)
     if (result.get('research_v2') or {}).get('link_repair'):
         lines.insert(0, '기존 보고서의 과거 경로와 시나리오를 재사용했습니다. 이번 보유 비중과 다를 수 있습니다.\n')
-    lines += [heading + ' 포트폴리오 수익률 시나리오', '',
-             '| 기간 | 과거 롤링 | 몬테카를로 |', '|---|---|---|']
+    lines += [heading + ' 포트폴리오 과거 롤링 시뮬레이션', '',
+             '| 기간 | 과거 수익률 분포 |', '|---|---|']
     for row in scenario['horizons']:
         basis = '누적' if row['return_basis'] == 'cumulative' else '연환산(CAGR)'
-        rolling = _scenario_cell(row['rolling'], '과거 구간 중 손실 비율', scenario['status'])
-        monte_carlo = _scenario_cell(row['monte_carlo'], '모델 경로 중 손실 비율', scenario['status'])
-        lines.append(f"| {row['months'] // 12}년 {basis} | {rolling} | {monte_carlo} |")
-    lines += ['', 'P10과 P90은 관측 구간 또는 모델 경로의 하위·상위 10% 경계입니다.', '']
+        rolling = _scenario_cell(row['rolling'], scenario['status'])
+        lines.append(f"| {row['months'] // 12}년 {basis} | {rolling} |")
+    lines += ['', 'P10과 P90은 과거 구간 수익률의 10백분위와 90백분위입니다. 각 구간은 한 달 간격으로 시작합니다.', '']
     if scenario['reason']:
         lines += ['**' + esc(scenario['reason']) + '**', '']
     coverage = scenario['coverage_pct']
@@ -523,9 +539,7 @@ def portfolio_scenario_summary(result, heading='##'):
     settings = scenario['settings']
     lines += [f"- 완료월 기준 UTC · 마지막 완료월 {esc(scenario['last_completed_month'] or '미확인')} · "
               f"월말 직전 {settings['month_end_lag_days']}일 이내의 마지막 가격·환율 관측 사용",
-              f"- 과거 롤링 최소 {settings['min_rolling_windows']}구간 · 몬테카를로 "
-              f"{settings['block_months']}개월 블록 / 기간별 {settings['paths']:,}경로 / 시드 {settings['seed']} · "
-              "1·5·10년 최소 이력 " + '·'.join(str(n) for n in settings['min_bootstrap_months']) + '개월']
+              f"- 기간별 최소 유효 구간 {settings['min_rolling_windows']}개"]
     sources = [('조정종가', source) for source in scenario['price_sources']]
     if scenario['fx_source']:
         sources.append(('환율', scenario['fx_source']))
@@ -761,6 +775,7 @@ def render_deep_report(result,snapshot):
         *partial_summary_lines(result),
         *valuation, '',
         *portfolio_review_lines(review),
+        *issuer_input_lines(deep['companies']),
         *portfolio_scenario_summary(result),
         '비중은 아래 시세 기준의 참고치입니다. 시세 갱신 실패 시 현재 비중이 아닙니다.', '',
         '| 종목 | 주식 내 비중(참고) | 시세 기준·상태 | 심층 분석 | 검토 통과 주제/대상 | 거시 연결 |','|---|---:|---|---|---:|---|']

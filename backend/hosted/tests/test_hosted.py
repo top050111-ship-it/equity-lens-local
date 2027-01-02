@@ -205,6 +205,9 @@ class HostedTests(unittest.TestCase):
     def test_duplicate_submission_snapshot_freeze_and_mock_models(self):
         alice = self.member("alice")
         report = self.report(alice)
+        rolling = report["basic"]["scenario"]
+        self.assertEqual(rolling["version"], 2)
+        self.assertTrue(all(set(row) == {"months", "return_basis", "rolling"} for row in rolling["horizons"]))
         self.assertEqual(self.enqueue(alice, report).status_code, 403)
         self.enable()
         self.assertEqual(self.enqueue(alice, report, "deep").status_code, 403)
@@ -236,6 +239,20 @@ class HostedTests(unittest.TestCase):
         rich = alice.get(f"/reports/{report['id']}").json()["deep"]["report"]
         self.assertTrue(all(rich["section_status"][stage]["status"] == "completed" for stage in
                             ("companies", "macro", "synthesis", "technical_analysis")))
+        self.assertEqual(rich["portfolio_scenarios"], rolling)
+
+    def test_saved_version_one_report_exposes_existing_rolling_results(self):
+        alice = self.member("alice")
+        report = self.report(alice)
+        rolling = report["basic"]["scenario"]
+        legacy = {**rolling, "version": 1, "settings": {**rolling["settings"], "paths": 400},
+                  "horizons": [{**row, "monte_carlo": {"status": "ok"}} for row in rolling["horizons"]]}
+        with self.store.transaction() as db:
+            owner_id = db.scalar(select(REPORTS.c.owner_id).where(REPORTS.c.id == report["id"]))
+            basic = self.store.encode_field(owner_id, "basic", {**report["basic"], "scenario": legacy},
+                                            row_id=report["id"])
+            db.execute(update(REPORTS).where(REPORTS.c.id == report["id"]).values(basic=basic))
+        self.assertEqual(alice.get(f"/reports/{report['id']}").json()["basic"]["scenario"], rolling)
 
     def test_atomic_quota_and_uncertain_lease(self):
         self.enable()
