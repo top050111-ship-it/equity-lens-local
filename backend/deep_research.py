@@ -7,7 +7,7 @@ import json
 import re
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
-from evidence_grounding import observation_choices, numeric_tokens, numeric_issues, interpretation_issues, evidence_scope_issues, prohibited_expression_issues, QualitativeText
+from evidence_grounding import observation_choices, replays_observations, numeric_tokens, numeric_issues, interpretation_issues, evidence_scope_issues, prohibited_expression_issues, QualitativeText
 from common import now, stamp
 from broker import analysis_positions
 from issuer_metrics import add_issuer_inputs, risk_excerpt
@@ -15,6 +15,9 @@ from model_runtime import CLOUD_BACKENDS, CODEX_USAGE_LIMIT, codex_usage_limited
 from remaining_fixes import equity_fund_rate_candidate, overseas_financing_rate_candidate
 
 TOPICS=('growth','profitability','cashflow','balance_sheet','business','capital_allocation','catalyst','risk','valuation','fund_structure')
+CORE_REVIEW_TOPICS = ('valuation', 'risk', 'balance_sheet', 'business')
+MAX_ISSUER_INSIGHTS = 5
+MAX_PUBLISHED_INSIGHTS = MAX_ISSUER_INSIGHTS + len(CORE_REVIEW_TOPICS)
 TOPIC_LABELS={'growth':'성장과 수요','profitability':'수익성과 이익의 질','cashflow':'현금흐름과 투자지출',
     'balance_sheet':'재무안정성','business':'사업·경쟁·고객','capital_allocation':'자본배분과 희석',
     'catalyst':'향후 확인할 이정표','risk':'하방 위험','valuation':'가격과 가치평가','fund_structure':'상품 구조'}
@@ -103,6 +106,7 @@ monitor는 다음 공시에서 확인할 수 있는 구체적인 지표·문구�
 부족한 밸류에이션·컨센서스·사업부 정보·가이던스·상품 구조를 채워 넣지 않는다.
 근거가 확보된 가격과 가치평가, 하방 위험은 첫 응답부터 독립된 주제로 검토한다. 보고 연간 EPS 배수의 기준을 밝히고, 비교 근거 없이 고평가·저평가를 단정하지 않는다. ETF 괴리율에는 같은 거래일의 주당 NAV와 시장 가격이 필요하다.
 하방 위험은 공시된 노출 또는 유동성·현금 유출의 관측을 구체적인 손실 경로와 연결한다. 어떤 조건에 위험이 현실화되는지, 반대 조건과 다음 공시 확인 사항을 설명한다. 유동비율 하나로 지급불능이나 추가 자금조달을 단정하지 않는다.
+재무안정성은 같은 기준일의 현금·유동성·부채를 근거로 단기 지급 여력과 확인되지 않은 만기·약정을 구분한다. 사업·경쟁·고객은 공시에 이름이 나온 제품·사업부·고객이나 계약의 노출을 설명한다. 시장점유율이나 원인 단정에는 별도의 근거가 필요하다.
 목표주가·투자의견·예측 확률·가상의 실적·확인되지 않은 일정·수치를 만들지 않는다.
 시세 상승/하락에서 사업 펀더멘털 변화를 추론하지 않는다. 가격과 사업 가치 변화는 구별한다.
 각 evidence_id는 해당 논점 전체를 실제로 뒷받침해야 한다. 서로 반대되는 근거가 있으면 함께 보존한다.
@@ -222,14 +226,15 @@ def review_draft(model,draft,payload):
     draft=ResearchDraft.model_validate(to_dict(draft))
     source_map={s['id']:s for s in payload['sources']}
     pairs=[];numeric_audit=[]
-    for index,insight in enumerate(draft.insights[:5]):
+    for index,insight in enumerate(draft.insights[:MAX_ISSUER_INSIGHTS]):
         if not insight.evidence_ids or not set(insight.evidence_ids) <= source_map.keys():
             numeric_audit.append({'item_id': f'REF{index}', 'accepted': False,
                                   'reason': '유효하지 않거나 누락된 출처를 가진 논점', 'quotes': []})
             continue
         cited=[source_map[e] for e in insight.evidence_ids if e in source_map]
-        problems = numeric_issues(insight.observation, cited)
-        problems += interpretation_issues(' '.join((insight.title,insight.observation))+'\n'+
+        observation = '' if replays_observations(insight.observation, cited) else insight.observation
+        problems = numeric_issues(observation, cited)
+        problems += interpretation_issues(' '.join((insight.title,observation))+'\n'+
             '\n'.join((insight.interpretation,insight.mechanism,insight.countercase)),
             cited,payload.get('asset_type'),insight.topic)
         problems += prohibited_expression_issues(
@@ -264,18 +269,39 @@ def review_draft(model,draft,payload):
     return kept,numeric_audit+audit,checked
 
 
-def material_repair_topics(selected, accepted, asset_type):
-    """Choose at most two uncovered topics with selected material evidence."""
-    from evidence_grounding import financial_rows, source_json
+def material_review_sources(sources, asset_type):
+    """Identify concrete sources for each priority topic before asking for interpretation."""
+    from evidence_grounding import source_json
+    found = {topic: [] for topic in CORE_REVIEW_TOPICS}
+    for source in sorted(sources, key=lambda row: row.get('period_end') or row.get('observed_at') or '', reverse=True):
+        kind = source.get('kind')
+        data = source_json(source) if kind in ('financial', 'financial_summary', 'calculation') else {}
+        name = data.get('name')
+        if name == 'reported_annual_pe':
+            found['valuation'].append(source)
+        if risk_excerpt(source) or name in ('current_ratio', 'fcf_ppe_proxy'):
+            found['risk'].append(source)
+        if asset_type == 'fund':
+            continue
+        if (name in ('current_ratio', 'liabilities_equity') or
+                data.get('basis') == 'instant' and data.get('scope') in ('CFS', 'consolidated') and
+                {row.get('metric') for row in data.get('facts', [])} & {'cash', 'current_assets', 'current_liabilities', 'liabilities'}):
+            found['balance_sheet'].append(source)
+        if (kind == 'filing_excerpt' and source.get('primary') is True and
+                re.search(r' · (?:business|event_summary) · 문자 \d+$', source.get('title', ''))):
+            found['business'].append(source)
+    return found
+
+
+def material_repair_topics(selected, accepted, asset_type, *, core=None):
+    """Choose uncovered topics with selected material evidence."""
+    from evidence_grounding import financial_rows
     covered = {i['topic'] for i in accepted}
     available = {r.get('metric') for r in financial_rows(selected)}
-    candidates = []
-    if any(s.get('kind') == 'calculation' and source_json(s).get('name') == 'reported_annual_pe'
-           for s in selected):
-        candidates.append('valuation')
-    if any(risk_excerpt(s) or (s.get('kind') == 'calculation' and source_json(s).get('name') in (
-            'fcf_ppe_proxy', 'current_ratio')) for s in selected):
-        candidates.append('risk')
+    core = core if core is not None else material_review_sources(selected, asset_type)
+    candidates = [topic for topic, sources in core.items() if sources and topic not in covered]
+    if candidates or len(accepted) > 1:
+        return candidates
     if asset_type != 'fund':
         for topic, required in (
                 ('growth', {'revenue'}), ('profitability', {'revenue', 'operating_income'}),
@@ -297,15 +323,22 @@ def material_repair_topics(selected, accepted, asset_type):
     return [topic for topic in dict.fromkeys(candidates) if topic not in covered][:2]
 
 
-def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False):
+def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False,reserved_calls=0):
     from agents import failure, Report, to_dict
+    from budget_guard import BudgetGuard
     symbol=position['symbol']
     pool=[s for s in sources if symbol in s.get('symbols',[]) or s['id'] in dossier.get('source_ids',[])]
+    asset_type = dossier.get('asset_type', 'company')
     inputs = dossier.get('issuer_inputs', {})
     valuation_ids = inputs.get('valuation', {}).get('evidence_ids', [])
     risk_ids = inputs.get('risk', {}).get('evidence_ids', [])
+    core_pool = material_review_sources(pool, asset_type)
+    priorities = [*valuation_ids[:1], *risk_ids[:2]]
+    if getattr(model, 'backend', None) in CLOUD_BACKENDS and not getattr(model, 'comparison_mode', False):
+        priorities.extend(core_pool[topic][0]['id'] for topic in ('balance_sheet', 'business') if core_pool[topic])
     selected,budget=source_budget(pool,int(settings.get('sources_per_company',24)),int(settings.get('evidence_char_budget',15000)),
-                                  profile=settings.get('profile'), priority_ids=[*valuation_ids[:1], *risk_ids[:2]])
+                                  profile=settings.get('profile'), priority_ids=priorities)
+    core = material_review_sources(selected, asset_type)
     payload={'as_of':settings.get('analysis_as_of') or now(),'positions':[position],'sources':selected,'warnings':dossier.get('warnings',[]),
              'asset_type':dossier.get('asset_type','company'),'sector':dossier.get('sector','general'),
              'sector_questions':(SECTOR_QUESTIONS.get('fund' if dossier.get('asset_type')=='fund' else dossier.get('sector'),SECTOR_QUESTIONS['general'])+
@@ -330,9 +363,11 @@ def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False
             diagnostic_draft={'verified':False,'report':to_dict(draft)}
             accepted,audit,report=review_draft(model,draft,payload)
             from agents import Model
+            guard = getattr(model, 'budget_guard', None)
+            room_for_review = not isinstance(guard, BudgetGuard) or guard.can_add_calls(2, reserved_calls)
             prefixes=('원문에 없는 수치','원문에 없는 날짜','관측 수치','누적·연간','출처 기간','사업용어 근거','표준 금리 전달','촉매의 선행 조건')
             repair=[a['reason'] for a in audit if not a['accepted'] and a['reason'].startswith(prefixes)]
-            if (not accepted and repair and isinstance(model,Model) and not payload.get('repair_notes')
+            if (not accepted and repair and isinstance(model,Model) and room_for_review and not payload.get('repair_notes')
                     and not codex_usage_limited(model, first_call)):
                 print('  - 근거 오류 보정:',symbol,'1/1 (수집·거시는 반복하지 않음)',flush=True)
                 first_draft=diagnostic_draft
@@ -342,7 +377,7 @@ def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False
                 diagnostic_draft={'verified':False,'report':to_dict(draft),'previous_attempt':first_draft}
                 accepted,audit,report=review_draft(model,draft,payload)
                 audit=prior_audit+[{**a,'item_id':'A1_'+a['item_id']} for a in audit]
-            elif (len(accepted) <= 1 and isinstance(model,Model)
+            elif (isinstance(model,Model)
                   and getattr(model,'backend',None) in CLOUD_BACKENDS
                   and not getattr(model,'comparison_mode',False)
                   and not payload.get('repair_notes') and not codex_usage_limited(model,first_call)):
@@ -350,15 +385,35 @@ def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False
                 # single bounded follow-up may add missing material topics,
                 # but only from already selected evidence, and only if the
                 # new claims pass the same independent gates.
-                targets = material_repair_topics(selected, accepted, payload['asset_type'])
-                if targets:
+                targets = material_repair_topics(selected, accepted, asset_type, core=core)
+                if targets and not room_for_review:
+                    notes.append('남은 종목·거시 연결의 기본 호출을 확보하기 위해 중요 주제 추가 검토를 보류했습니다.')
+                if targets and room_for_review:
                     request = {**copy.deepcopy(payload),'repair_target_topics':targets,
                                'repair_notes':[a['reason'] for a in audit if not a['accepted']][:4]}
+                    if all(core.get(topic) for topic in targets):
+                        ids = {source['id'] for topic in targets for source in core[topic][:3]}
+                        if 'valuation' in targets:
+                            ids.update(valuation_ids)
+                        if 'risk' in targets:
+                            ids.update(risk_ids)
+                        request['sources'] = [source for source in selected if source['id'] in ids]
+                        request['observation_choices'] = observation_choices(request['sources'])
                     prior_draft = diagnostic_draft
                     try:
                         extra_draft = ResearchDraft.model_validate(to_dict(model.research(request)))
-                        extra_draft.insights = [i for i in extra_draft.insights if i.topic in targets][:2]
-                        extra, extra_audit, extra_report = review_draft(model,extra_draft,payload)
+                        extra_draft.insights = [i for i in extra_draft.insights if i.topic in targets][:len(targets)]
+                        wrong_topic = []
+                        grounded = []
+                        for candidate in extra_draft.insights:
+                            topic_ids = {source['id'] for source in core.get(candidate.topic, [])}
+                            if topic_ids and not topic_ids.intersection(candidate.evidence_ids):
+                                wrong_topic.append({'item_id': f'TOPIC{len(wrong_topic)}', 'accepted': False,
+                                                    'reason': TOPIC_LABELS[candidate.topic] + ' · 주제를 뒷받침하는 출처를 인용하지 않음', 'quotes': []})
+                            else:
+                                grounded.append(candidate)
+                        extra_draft.insights = grounded
+                        extra, extra_audit, extra_report = review_draft(model,extra_draft,request)
                         from agents import is_similar_text, rebuild_summary
                         for insight, finding in zip(extra, extra_report.findings):
                             if (insight['topic'] not in {i['topic'] for i in accepted}
@@ -370,7 +425,7 @@ def analyze_issuer(model,position,dossier,sources,settings,*,usage_limited=False
                         diagnostic_draft = {'verified':False,'report':to_dict(extra_draft),'previous_attempt':prior_draft,
                                             'repair_target_topics':targets}
                         audit = [{**a,'item_id':'A0_'+a['item_id']} for a in audit] + [
-                            {**a,'item_id':'A1_'+a['item_id']} for a in extra_audit]
+                            {**a,'item_id':'A1_'+a['item_id']} for a in wrong_topic + extra_audit]
                     except Exception as exc:
                         from agents import error_code
                         notes.append('미충족 주제 추가 검토 미완료 ['+error_code(exc)+']; 기존 검토 결과 보존')
@@ -674,10 +729,12 @@ def run_deep_research(model,snapshot,portfolio,macro):
     collection=build_collection_status(
         portfolio,macro,symbols=[p['symbol'] for p in positions],dossiers=dossiers)
     details=[];company_stages=[];synthesis_stages=[]
-    for p in positions:
+    for index, p in enumerate(positions):
         symbol=p['symbol']
         dossier=dossiers.get(symbol,dict(symbol=symbol,asset_type='company',sector='general',records=[],metrics=[],warnings=['공식자료 수집 결과 없음'],source_ids=[]))
-        detail,stage=analyze_issuer(model,p,dossier,portfolio['sources'],settings,usage_limited=usage_limited)
+        reserve = 4 * (len(positions) - index - 1) + 2
+        detail,stage=analyze_issuer(model,p,dossier,portfolio['sources'],settings,usage_limited=usage_limited,
+                                    reserved_calls=reserve)
         detail['collection_status']=[entry for entry in collection['entries']
                                      if entry.get('symbol')==symbol]
         company_stages.append(stage)
@@ -764,7 +821,7 @@ def validate_deep_result(raw,ids):
         if company.get('macro_failure_code')=='EMPTY_SYNTHESIS' and (
                 company['macro_status']=='ok' or company.get('macro_links')):
             raise ValueError('inconsistent empty synthesis')
-        if len(company.get('insights',[]))>5:raise ValueError('insight limit')
+        if len(company.get('insights',[])) > MAX_PUBLISHED_INSIGHTS:raise ValueError('insight limit')
         for item in company.get('insights',[]):
             insight=Insight.model_validate(item)
             if not insight.evidence_ids or not set(insight.evidence_ids)<=ids:raise ValueError('deep insight references')

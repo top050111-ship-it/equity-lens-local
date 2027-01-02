@@ -167,6 +167,11 @@ class BudgetGuard:
                 'EQUITY_BUDGET_MAX_COST_USD를 조정하세요.')
         return status
 
+    def can_add_calls(self, count, reserve):
+        with self._lock:
+            cap = self.settings.get('max_calls')
+            return cap is None or self.calls + count + reserve <= cap
+
     def before_call(self):
         with self._lock:
             max_calls = self.settings.get('max_calls')

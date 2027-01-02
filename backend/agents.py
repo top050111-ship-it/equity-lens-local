@@ -697,7 +697,7 @@ claim은 선택한 두 근거가 보유 종목에 어떻게 연결되는지 조�
         targets = payload.get('repair_target_topics')
         if targets:
             fields['topic']['enum'] = list(targets)
-            schema['properties']['insights']['maxItems'] = min(2,len(targets))
+            schema['properties']['insights']['maxItems'] = len(targets)
         fields['counter_observation_id']['enum'] = ['']+[c['observation_id'] for c in choices]
         ids = fields['observation_ids']
         ids.update(minItems=1,maxItems=3)
@@ -715,7 +715,7 @@ claim은 선택한 두 근거가 보유 종목에 어떻게 연결되는지 조�
 반대 관측이 문서에 있으면 counter_observation_id에 선택하고, 가정으로 남으면 빈 문자열을 쓴다. 가정이 포함된 논점은 inference 또는 scenario로 쓴다. 원문에 직접 있는 사실만 fact다.
 재무 숫자만 있는 경우 사업 성과의 원인이나 경쟁 상황을 임의로 부여하지 않는다."""
         if targets:
-            prompt += '\n이 호출은 미충족 중요 주제만 다시 검토한다. repair_target_topics에서 최대 두 개를 선택한다. 해당 자료가 부족하면 빈 insights를 반환한다. 이미 통과한 주제를 반복하지 않는다.'
+            prompt += '\nrepair_target_topics에 있는 각 주제에서 근거가 충분한 논점을 최대 하나씩 제시한다. 자료가 부족한 주제는 건너뛴다. 이미 통과한 주제는 반복하지 않는다.'
         cloud_input = payload
         if getattr(self,'comparison_mode',False):
             cloud_input = {k:payload.get(k) for k in ('asset_type','sector','sector_questions','observation_choices')}
@@ -1248,6 +1248,26 @@ def has_symbol(text, symbol):
     return re.search(r'(?<![\w])' + re.escape(symbol) + r'(?![\w])', text, re.IGNORECASE) is not None
 
 
+def _issuer_authored_claim(claim, cited):
+    from evidence_grounding import replays_observations
+    prefix, separator, rest = claim.partition('\n해석: ')
+    _, marker, observation = prefix.partition('] 관측: ')
+    if not separator or not marker or not replays_observations(observation, cited):
+        return claim
+    return '해석: ' + rest
+
+
+def _review_text(item, cited, issuer_symbol):
+    claim = item.get('claim', '')
+    subject = item.get('subject', '')
+    if issuer_symbol:
+        subject = subject.removeprefix(issuer_symbol + ' · ')
+        claim = _issuer_authored_claim(claim, cited).removeprefix(f'[{issuer_symbol}] ')
+    text = ' '.join([subject, claim, *(str(item.get(key, '')) for key in
+                    ('portfolio_view', 'macro_view', 'assessment', 'counterpoint', 'revisit_when'))])
+    return text, claim
+
+
 def review_report(model, role, draft, payload, *, preserve_finding_variants=False):
     report = validate_references(draft, payload['sources'], preserve_finding_variants=preserve_finding_variants)
     items = ([{'item_id': 'F' + str(i), 'type': 'finding', **to_dict(f)}
@@ -1259,13 +1279,15 @@ def review_report(model, role, draft, payload, *, preserve_finding_variants=Fals
     # Cheap factual checks precede expensive semantic review. Never ask the
     # model to rescue an already-invalid number/date/financial-period claim.
     source_map={s['id']:s for s in payload['sources']}
+    issuer_symbol = payload['positions'][0]['symbol'] if preserve_finding_variants else None
     eligible=[];pre_audit=[]
     for item in items:
         cited=[source_map[e] for e in item['evidence_ids']]
-        text=' '.join(str(item.get(k,'')) for k in ('subject','claim','portfolio_view','macro_view','assessment','counterpoint','revisit_when'))
-        checks=numeric_issues(text,cited)+indicator_issues(item.get('subject','')+' '+item.get('claim',''),cited)+financial_period_issues(text,cited)+evidence_scope_issues(text,cited)+prohibited_expression_issues(text,cited)
+        text, claim = _review_text(item, cited, None)
+        authored, authored_claim = _review_text(item, cited, issuer_symbol)
+        checks=numeric_issues(authored,cited)+indicator_issues(item.get('subject','')+' '+claim,cited)+financial_period_issues(authored,cited)+evidence_scope_issues(text,cited)+prohibited_expression_issues(text,cited)
         checks += linkage_issues(role, item, cited)
-        checks += interpretation_issues(item.get('claim','')+'\n'+item.get('counterpoint',''),cited,payload.get('asset_type'))
+        checks += interpretation_issues(authored_claim+'\n'+item.get('counterpoint',''),cited,payload.get('asset_type'))
         counter = normalized(item.get('counterpoint',''))
         if counter and (counter==normalized(finding_takeaway(item.get('claim',''))) or
                         counter==normalized(item.get('revisit_when',''))):
@@ -1320,11 +1342,11 @@ def review_report(model, role, draft, payload, *, preserve_finding_variants=Fals
         reason = ''
         cited = [sources[eid] for eid in item['evidence_ids']]
         # A positive self-review cannot override deterministic source/date checks.
-        factual_text = ' '.join(str(item.get(k, '')) for k in
-            ('subject', 'claim', 'portfolio_view', 'macro_view', 'assessment', 'counterpoint', 'revisit_when'))
-        checks = numeric_issues(factual_text, cited)
+        factual_text, _ = _review_text(item, cited, None)
+        authored, _ = _review_text(item, cited, issuer_symbol)
+        checks = numeric_issues(authored, cited)
         checks += indicator_issues(item.get('subject', '') + ' ' + item.get('claim', ''), cited)
-        checks += financial_period_issues(factual_text,cited)
+        checks += financial_period_issues(authored,cited)
         checks += evidence_scope_issues(factual_text,cited)
         checks += prohibited_expression_issues(factual_text,cited)
         checks += linkage_issues(role, item, cited)

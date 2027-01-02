@@ -774,6 +774,12 @@ def observation_choices(sources):
             values = '; '.join(f'{LABELS.get(f["metric"], f["metric"])} {f["value"]} {data.get("unit", "")}'
                                for f in data['facts'])
             text = f'{start} ~ {end} / {data.get("basis")} / {data.get("scope")}: {values}.'
+        elif (kind == 'calculation' and data.get('name') == 'reported_annual_pe'
+              and len(data.get('inputs', [])) == 2):
+            price, eps = data['inputs']
+            text = (f'{data["label"]} {data["value"]} {data["unit"]}. '
+                    f'시장 가격 {price["value"]} {price["unit"]} ({price["observed_at"]}). '
+                    f'연결 연간 기본주당이익 {eps["value"]} {eps["unit"]} ({eps["end"]} 결산).')
         elif kind == 'calculation' and 'value' in data:
             text = (f'{data.get("start") or "시점"} ~ {data.get("end")} / {data.get("basis")} / '
                     f'{data.get("scope")}: {data.get("label", source["title"])} {data["value"]} {data.get("unit", "")}.')
@@ -790,6 +796,18 @@ def observation_choices(sources):
         if text.strip():
             choices.append({'observation_id': 'O' + str(len(choices)), 'evidence_id': source['id'], 'text': text})
     return choices
+
+
+def replays_observations(text, sources):
+    """Recognize the exact space-joined observations emitted by the selector."""
+    choices = sorted({row['text'] for row in observation_choices(sources)}, key=len, reverse=True)
+    remaining = text
+    while remaining:
+        match = next((part for part in choices if remaining == part or remaining.startswith(part + ' ')), None)
+        if match is None:
+            return False
+        remaining = remaining[len(match) + 1:]
+    return bool(text)
 
 
 def review_contradicts_support(reason):

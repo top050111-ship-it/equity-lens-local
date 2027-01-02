@@ -466,6 +466,8 @@ CSV를 사용하려면 `backend/data/price_history_imports/005930.csv`처럼 종
 
 `config.json`의 `"portfolio_scenarios": {"enabled": false}`로 이 섹션의 계산을 끌 수 있습니다. 저장 포트폴리오의 `--skip-price-refresh`는 평가용 현재 시세 갱신에만 적용합니다. 시나리오 실패는 다른 보고서 단계의 완료 상태에 영향을 주지 않습니다.
 
+로컬에서 장기 조정종가나 환율 조회에 실패하면 `backend/data/rolling_history_imports/<종목>.csv`를 사용할 수 있습니다. `EQUITY_DATA_DIR`를 설정했다면 해당 폴더의 `rolling_history_imports`를 사용합니다. 열은 `date,close,symbol,currency,timezone,basis`입니다. 주식과 ETF의 `close`는 배당·분할 조정종가이며 `basis`는 `dividend_split_adjusted`입니다. 거래 통화와 거래소 시간대(`Asia/Seoul` 또는 `America/New_York`)를 각 행에 표시합니다. `KRW=X.csv`에는 1 USD당 KRW 종가를 넣고 `symbol=KRW=X`, `currency=KRW`, `timezone=Europe/London`, `basis=usdkrw_close`를 사용합니다. 보고서에는 사용자 CSV 출처가 표시되며 같은 완료월·공통 이력 검사를 적용합니다.
+
 ## 9. 한계와 후속 과제
 
 - **가치평가와 하방 위험.** 종목·통화·관측 시각이 확인된 가격을 관측일 전에 공시된 연결 연간 기본 EPS로 나눠 PER 참고치를 표시합니다. 결산 후 주식분할 등으로 주당 기준이 달라질 수 있습니다. ETF 괴리율 산출에는 같은 거래일의 주당 NAV와 시장 가격이 필요합니다. 공식 공시의 위험요인과 유동비율·현금흐름 참고치는 근거와 기준 기간을 함께 표시합니다. 종목별 논점에서 손실 경로와 실제 검토 통과 여부를 확인할 수 있습니다.

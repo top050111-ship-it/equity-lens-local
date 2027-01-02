@@ -11,7 +11,7 @@ from decimal import Decimal
 from statistics import stdev
 
 from common import decimal, stamp
-from price_history import FX_SYMBOL, YAHOO_SOURCE
+from price_history import FX_SYMBOL, ROLLING_IMPORT_SOURCE, YAHOO_SOURCE
 from market_sessions import LONDON_FX, last_completed_session
 
 HORIZONS = (12, 60, 120)
@@ -99,10 +99,11 @@ def _month_end_levels(history, key, cutoff, *, completed_through=None):
             and math.isfinite(value) and value > 0}
 
 
-def _price_levels(history, cutoff, *, symbol, currency, fx=False, trusted_source=YAHOO_SOURCE, report_at=None):
+def _price_levels(history, cutoff, *, symbol, currency, fx=False, trusted_source=YAHOO_SOURCE, report_at=None, allow_local_imports=False):
     if history.get('status') != 'ok':
         return {}, history.get('reason') or '가격 이력 공급 응답을 확보할 수 없습니다.'
-    if history.get('source') != trusted_source:
+    imported = allow_local_imports and history.get('source') == ROLLING_IMPORT_SOURCE
+    if history.get('source') != trusted_source and not imported:
         detail = history.get('extended_history_reason')
         reason = 'USD/KRW 출처를 검증할 수 없습니다.' if fx else '배당·분할 조정종가를 검증할 수 없는 출처입니다.'
         return {}, reason + (f' 장기 조회 실패 ({detail}).' if detail else '')
@@ -121,7 +122,7 @@ def _price_levels(history, cutoff, *, symbol, currency, fx=False, trusted_source
     fx_bound = None
     unfinished_fx_month = False
     levels_cutoff = cutoff
-    if fx and trusted_source == YAHOO_SOURCE:
+    if fx and (trusted_source == YAHOO_SOURCE or imported):
         if history.get('exchange_timezone') != LONDON_FX or report_at is None:
             return {}, 'USD/KRW 런던 기준 관측일 또는 보고서 기준 시각을 확인할 수 없습니다.'
         fx_bound = last_completed_session(LONDON_FX, report_at)
@@ -350,7 +351,7 @@ def _calculate_horizons(rows, weights, settings):
 
 
 def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, settings=DEFAULT_SETTINGS, *,
-                        trusted_source=YAHOO_SOURCE):
+                        trusted_source=YAHOO_SOURCE, allow_local_imports=False):
     """Roll the current holdings across the latest contiguous common history."""
     result = scenario_report(snapshot, report_as_of, settings=settings)
     report_at = stamp(result['report_as_of'])
@@ -376,7 +377,8 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
     if any(row.get('currency') == 'USD' for row in positions):
         fx_history = fx_history or {}
         fx_levels, fx_reason = _price_levels(fx_history, cutoff, symbol=FX_SYMBOL, currency=BASE_CURRENCY,
-                                             fx=True, trusted_source=trusted_source, report_at=report_at)
+                                             fx=True, trusted_source=trusted_source, report_at=report_at,
+                                             allow_local_imports=allow_local_imports)
         missing = _missing_months(required, fx_levels)
         result['fx_source'] = _source_summary('USD/KRW', fx_history, fx_levels, fx_reason or (
             f'환율 월말 관측 누락 ({missing})' if missing else None))
@@ -403,7 +405,8 @@ def calculate_scenarios(snapshot, price_histories, fx_history, report_as_of, set
             reason = '보고서 기준 시각 이후의 가격 또는 환율이 평가금액에 포함되었습니다.'
             unknown_valuation = True
         if not reason:
-            levels, reason = _price_levels(history, cutoff, symbol=symbol, currency=currency, trusted_source=trusted_source)
+            levels, reason = _price_levels(history, cutoff, symbol=symbol, currency=currency, trusted_source=trusted_source,
+                                           allow_local_imports=allow_local_imports)
         missing = _missing_months(required, levels)
         if not reason and missing:
             reason = f'조정종가 월말 관측 누락 ({missing})'
